@@ -6,11 +6,12 @@
 // The phone swipe hint and the body.remote-mobile class (main.js):
 //
 // * A phone (mobile user agent) marks <body> `remote-mobile`, which
-//   remote-codex.css uses to drop the composer's chats and task-info
+//   remote-codex.css uses to drop the composer's chats and side-panel
 //   buttons; a desktop browser never gets the class.
 // * On the phone layout (< 900px) a phone shows one sticky
-//   "swipe-hint" notice telling the user to swipe between the panels,
-//   with a "Do not show this again" box.  Ticking the box removes the
+//   "swipe-hint" notice telling the user to swipe between the panels
+//   (the last of them the side panel, as #meta-panel is called), with
+//   a "Do not show this again" box.  Ticking the box removes the
 //   toast and records the choice in localStorage without telling the
 //   daemon (no `dismissNotice`); a page that finds the record shows no
 //   hint.  Closing the toast with its × records nothing.
@@ -82,7 +83,14 @@ async function runTests() {
         'hint renders',
       );
       assert.ok(/swipe left or right/i.test(toast.textContent));
-      assert.ok(/task info/i.test(toast.textContent));
+      assert.ok(
+        /the open files, and the side panel\./.test(toast.textContent),
+        'the hint names the side panel: ' + toast.textContent,
+      );
+      assert.ok(
+        !/task info/i.test(toast.textContent),
+        'the panel is no longer called Task info',
+      );
       const label = toast.querySelector('label.kiss-notification-opt-out');
       assert.strictEqual(label.textContent.trim(), 'Do not show this again');
       const box = toast.querySelector('.kiss-notification-opt-out-box');
@@ -168,8 +176,8 @@ async function runTests() {
   }
 
   {
-    // Closing the task-info drawer on a phone: the toggle is hidden, so
-    // focus goes to the footer's New chat button instead.
+    // Closing the side panel's drawer on a phone: the toggle is hidden,
+    // so focus goes to the footer's New chat button instead.
     const {win} = phonePage({ua: PHONE_UA, desktop: false});
     try {
       const doc = win.document;
@@ -179,6 +187,15 @@ async function runTests() {
         'drawer opens',
       );
       assert.strictEqual(doc.activeElement.id, 'meta-close');
+      // The drawer and the button that closes it say what they are.
+      assert.strictEqual(
+        doc.getElementById('meta-panel').getAttribute('aria-label'),
+        'Side panel',
+      );
+      assert.strictEqual(
+        doc.activeElement.getAttribute('aria-label'),
+        'Close side panel',
+      );
       doc.getElementById('meta-close').click();
       await waitFor(
         () => !doc.getElementById('meta-panel').classList.contains('open'),

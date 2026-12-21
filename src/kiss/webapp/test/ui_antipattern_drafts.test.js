@@ -10,11 +10,29 @@
 // discarding typed changes.  Each test fails on the old code.
 'use strict';
 
+/* global require, console, process */
+
 const assert = require('assert');
 const h = require('./ui_antipattern_harness');
 const {typeInto} = require('./simplify2_harness');
 
 const {test, report} = h.makeRunner();
+
+/**
+ * The open discard question of a custom-model edit, or null.  It is
+ * asked in the Settings sheet, right after the edit's Save / Cancel
+ * row, never in the notification area.
+ */
+function discardQuestion(win) {
+  assert.strictEqual(h.toast(win, 'settings-discard-model-edit'), null);
+  const asked = h.question(win, 'settings-discard-model-edit');
+  if (!asked) return null;
+  assert.ok(
+    asked.previousElementSibling.classList.contains('custom-model-actions'),
+    "the question sits right after the edit's Save / Cancel row",
+  );
+  return asked;
+}
 
 async function main() {
   await test('promptlet Add keeps the text until tricksData confirms; a rejection shows in the sheet', () => {
@@ -172,7 +190,11 @@ async function main() {
     let {win, box, generation, error} = page();
     list(win, ['exists']);
     assert.strictEqual(box.value, 'exists', "BUG: another's list took it");
-    h.send(win, {type: 'trickResult', generation, error: 'Duplicate promptlet'});
+    h.send(win, {
+      type: 'trickResult',
+      generation,
+      error: 'Duplicate promptlet',
+    });
     list(win, ['exists']);
     assert.strictEqual(box.value, 'exists');
     assert.strictEqual(error.textContent, 'Duplicate promptlet');
@@ -205,14 +227,14 @@ async function main() {
     h.click(win, h.byId(win, 'settings-panel-close'));
     const panel = h.byId(win, 'settings-panel');
     assert.ok(panel.classList.contains('open'), 'the sheet stays open');
-    const t = h.toast(win, 'settings-discard-model-edit');
+    const t = discardQuestion(win);
     assert.ok(t, 'the question is asked');
     assert.strictEqual(
-      t.querySelector('.kiss-notification-message').textContent,
+      t.querySelector('.inline-question-text').textContent,
       'The custom model "model-b" has unsaved changes.',
     );
-    const discard = h.toastButton(t, 'Discard changes');
-    const keep = h.toastButton(t, 'Keep editing');
+    const discard = h.questionButton(t, 'Discard changes');
+    const keep = h.questionButton(t, 'Keep editing');
     assert.ok(discard && keep, 'verb-labelled buttons');
     assert.strictEqual(
       win.document.activeElement,
@@ -232,13 +254,7 @@ async function main() {
     );
 
     h.click(win, h.byId(win, 'settings-panel-close'));
-    h.click(
-      win,
-      h.toastButton(
-        h.toast(win, 'settings-discard-model-edit'),
-        'Discard changes',
-      ),
-    );
+    h.click(win, h.questionButton(discardQuestion(win), 'Discard changes'));
     assert.ok(!panel.classList.contains('open'), 'Discard closes the sheet');
     assert.strictEqual(
       h.byId(win, 'custom-model-save-btn').style.display,
@@ -260,7 +276,7 @@ async function main() {
       win.document.querySelector(`[aria-label="Edit ${name}"]`);
     const endpoint = h.byId(win, 'cfg-custom-endpoint');
     const panel = h.byId(win, 'settings-panel');
-    const asked = () => h.toast(win, 'settings-discard-model-edit');
+    const asked = () => discardQuestion(win);
 
     // Asked about model-a, then model-a is saved instead of answered.
     h.click(win, pencil('model-a'));
@@ -305,7 +321,7 @@ async function main() {
     h.click(win, win.document.querySelector('.custom-model-edit-btn'));
     h.click(win, h.byId(win, 'settings-panel-close'));
     assert.ok(!h.byId(win, 'settings-panel').classList.contains('open'));
-    assert.ok(!h.toast(win, 'settings-discard-model-edit'));
+    assert.ok(!discardQuestion(win));
     win.close();
   });
 

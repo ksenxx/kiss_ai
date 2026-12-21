@@ -5,11 +5,13 @@
 
 // The active tab's label names the task the reader is looking at: the
 // tab's own task, or the neighbouring task scrolled into view. Each task
-// of the thread opens with its own task panel in the transcript, so
-// the label and the status row are what follow the reader. These
-// end-to-end tests drive the real page (chat.html + media/main.js) in
-// JSDOM, stub a deterministic layout for #output, scroll it like a user
-// would, and assert the label plus the token/budget/step metrics.
+// of the thread opens with its own task panel in the transcript and
+// tells its figures in its own Task Info line, so the label is what
+// follows the reader: the status row keeps describing the tab's own
+// task. These end-to-end tests drive the real page (chat.html +
+// media/main.js) in JSDOM, stub a deterministic layout for #output,
+// scroll it like a user would, and assert the label plus the
+// token/budget/step metrics of the status row and of a neighbour's line.
 
 'use strict';
 
@@ -17,6 +19,7 @@ const assert = require('assert');
 const {
   makePage: makeHarnessPage,
   send,
+  click,
   clickTab,
   stackOutputLayout,
   wheel,
@@ -72,14 +75,21 @@ function taskEvents(name) {
 }
 
 // The usage event a metered neighbour's transcript carries, and the
-// status row main.js renders from it (fmtTokens / fmtCost).
+// figures main.js renders from it (fmtTokens / fmtCost) in the rows of
+// that neighbour's Task Info line.
 const LAST_USAGE = {
   type: 'usage_info',
   total_tokens: 777,
   cost: '7.00',
   total_steps: 7,
 };
-const LAST_METRICS = {tokens: 'Tokens: 777', budget: 'Cost: $7.00', steps: 'Steps: 7'};
+const LAST_FIGURES = {tokens: '777', cost: '$7.00', steps: '7'};
+// The status row of the tab's own task as setup() replays it.
+const MAIN_METRICS = {
+  tokens: 'Tokens: 999',
+  budget: 'Cost: $0.50',
+  steps: 'Steps: 3',
+};
 
 // Builds a tab holding one main task, then splices in the neighbouring
 // tasks named by `prev` / `next` (each an array of task names, nearest
@@ -198,6 +208,23 @@ function taskEl(O, name) {
   return null;
 }
 
+/**
+ * The figures of the Task Info line of the neighbouring task in *el*.
+ * The line stands folded in that task's own region: a click on its
+ * header opens it, as the reader does.
+ */
+function figuresOf(win, el) {
+  const line = el.querySelector(':scope > .chat-line.task-info');
+  assert.ok(line, 'a neighbour has a Task Info line of its own');
+  if (line.classList.contains('collapsed')) click(win, line.firstElementChild);
+  const rows = {};
+  for (const item of line.querySelectorAll('.meta-list > .meta-item')) {
+    rows[item.querySelector('.meta-label').textContent] =
+      item.querySelector('.meta-value').textContent;
+  }
+  return {tokens: rows['Tokens:'], cost: rows['Cost:'], steps: rows['Steps:']};
+}
+
 function setHeight(el, h) {
   el.dataset.testHeight = String(h);
 }
@@ -293,24 +320,26 @@ function testFirstTaskNamedWhenScrolledToTop() {
   console.log('PASS the first task is named when the scroller hits the top');
 }
 
-// Metrics belong to the task on screen, and must snap back to the live
-// task's own numbers when the reader returns to it.
-function testMetricsFollowTheVisibleTask() {
-  const {win, O} = setupMeteredLast(300);
+// Every task of the thread tells its own metrics: the status row stays
+// the tab's own task's whichever task is on screen, and a neighbour's
+// stand in the Task Info line of its own region.
+function testEveryTaskTellsItsOwnMetrics() {
+  const {win, O, last} = setupMeteredLast(300);
 
   scrollToBottom(win, O);
   assert.strictEqual(shownTask(win), 'Last task');
-  assert.deepStrictEqual(metrics(win), LAST_METRICS);
+  assert.deepStrictEqual(
+    metrics(win),
+    MAIN_METRICS,
+    'the status row is not lent to the neighbour on screen',
+  );
+  assert.deepStrictEqual(figuresOf(win, last), LAST_FIGURES);
 
   scrollTo(win, O, 0);
   assert.strictEqual(shownTask(win), 'Main task');
-  assert.deepStrictEqual(metrics(win), {
-    tokens: 'Tokens: 999',
-    budget: 'Cost: $0.50',
-    steps: 'Steps: 3',
-  });
+  assert.deepStrictEqual(metrics(win), MAIN_METRICS);
   win.close();
-  console.log('PASS the status metrics follow the visible task');
+  console.log('PASS every task of the thread tells its own metrics');
 }
 
 // Every region of the thread opens with its own task panel: the tab's
@@ -498,9 +527,9 @@ function testHistoryClickPinsTheClickedTask() {
     'the clicked task is what the label names',
   );
   assert.strictEqual(
-    last.getBoundingClientRect().top,
+    last.firstElementChild.getBoundingClientRect().top,
     O.getBoundingClientRect().top,
-    'the clicked region sits at the top of the viewport',
+    "the clicked task's panel sits at the top of the viewport",
   );
   assert.ok(
     !posted.some(m => m.type === 'resumeSession'),
@@ -722,7 +751,7 @@ function testTabRoundTripNamesTheTabsOwnTaskAndMetrics() {
 
   scrollToBottom(win, O);
   assert.strictEqual(shownTask(win), 'Last task', 'reading the neighbour');
-  assert.deepStrictEqual(metrics(win), LAST_METRICS);
+  assert.deepStrictEqual(metrics(win), MAIN_METRICS, 'the own task\u2019s row');
 
   win._testApi.createNewTab();
   send(win, {
@@ -752,20 +781,27 @@ function testTabRoundTripNamesTheTabsOwnTaskAndMetrics() {
   );
   assert.deepStrictEqual(
     metrics(win),
-    {tokens: 'Tokens: 999', budget: 'Cost: $0.50', steps: 'Steps: 3'},
+    MAIN_METRICS,
     "the tab shows its own metrics, not the neighbour's nor the other tab's",
+  );
+  assert.deepStrictEqual(
+    figuresOf(win, last),
+    LAST_FIGURES,
+    'the neighbour came back with its own figures in its line',
   );
   win.close();
   console.log("PASS a tab round trip names the tab's own task and metrics");
 }
 
 // The live task keeps streaming while the reader studies a neighbour.
-// Its numbers belong to its own events, not to the ones on screen.
+// Its numbers belong to its own events: the status row shows them at
+// once, and the label and the neighbour's line stay as they are.
 function testLiveMetricsDoNotOverrideTheVisibleTask() {
-  const {win, O} = setupMeteredLast(600);
+  const {win, O, last} = setupMeteredLast(600);
 
   scrollToBottom(win, O);
   assert.strictEqual(shownTask(win), 'Last task');
+  assert.deepStrictEqual(figuresOf(win, last), LAST_FIGURES);
 
   win._testApi.processEvent({
     type: 'usage_info',
@@ -773,19 +809,29 @@ function testLiveMetricsDoNotOverrideTheVisibleTask() {
     cost: '1.20',
     total_steps: 12,
   });
+  const fresh = {
+    tokens: 'Tokens: 1.23K',
+    budget: 'Cost: $1.20',
+    steps: 'Steps: 12',
+  };
   assert.strictEqual(shownTask(win), 'Last task', 'the panel must not flip');
   assert.deepStrictEqual(
     metrics(win),
-    LAST_METRICS,
-    'the status row must keep describing the task on screen',
+    fresh,
+    'the status row shows the live task\u2019s fresh numbers at once',
+  );
+  assert.deepStrictEqual(
+    figuresOf(win, last),
+    LAST_FIGURES,
+    'the line of the task on screen must keep describing that task',
   );
 
   scrollTo(win, O, 0);
   assert.strictEqual(shownTask(win), 'Main task');
   assert.deepStrictEqual(
     metrics(win),
-    {tokens: 'Tokens: 1.23K', budget: 'Cost: $1.20', steps: 'Steps: 12'},
-    'the live task shows its fresh numbers once it is back on screen',
+    fresh,
+    'the live task keeps its fresh numbers once it is back on screen',
   );
   win.close();
   console.log('PASS live metrics do not override the visible task');
@@ -815,18 +861,25 @@ function testPartialLiveMetricsKeepTheLiveTasksOwnNumbers() {
 }
 
 // Step counting happens on ordinary streaming events, which carry no
-// metrics of their own. They must not repaint the neighbour's row either.
-function testLiveStepCountDoesNotRepaintTheNeighboursRow() {
+// metrics of their own. A live step is counted in the status row at
+// once, and must not repaint the neighbour's line either.
+function testLiveStepCountDoesNotRepaintTheNeighboursLine() {
   const {win, O, last} = setupMeteredLast(1200);
 
   // The reader is well above the bottom, so the live panel the step
   // appends below the neighbour does not pull the viewport along.
   scrollTo(win, O, topOf(O, last));
+  assert.deepStrictEqual(figuresOf(win, last), LAST_FIGURES);
   win._testApi.processEvent({type: 'thinking_start'});
   assert.deepStrictEqual(
+    figuresOf(win, last),
+    LAST_FIGURES,
+    'a live step must not show up in the neighbour’s line',
+  );
+  assert.deepStrictEqual(
     metrics(win),
-    LAST_METRICS,
-    'a live step must not show up in the neighbour’s status row',
+    Object.assign({}, MAIN_METRICS, {steps: 'Steps: 1'}),
+    'the live task counts its step in the status row at once',
   );
 
   scrollTo(win, O, 0);
@@ -836,7 +889,7 @@ function testLiveStepCountDoesNotRepaintTheNeighboursRow() {
     'the live task must show its own step count once it is back on screen',
   );
   win.close();
-  console.log('PASS a live step does not repaint the neighbour’s row');
+  console.log('PASS a live step does not repaint the neighbour’s line');
 }
 
 // Replaying a neighbour's transcript renders that task's steps. It must
@@ -881,7 +934,8 @@ function testHiddenTabStreamLeavesTheVisibleRowAlone() {
   win._testApi.createNewTab();
   const hidden = win._testApi.getActiveTabId();
   clickTab(win, first);
-  setHeight(taskEl(O, 'Last task'), 600);
+  const last = taskEl(O, 'Last task');
+  setHeight(last, 600);
   scrollToBottom(win, O);
   assert.strictEqual(shownTask(win), 'Last task', 'reading the neighbour');
 
@@ -899,15 +953,20 @@ function testHiddenTabStreamLeavesTheVisibleRowAlone() {
   });
   assert.deepStrictEqual(
     metrics(win),
-    LAST_METRICS,
+    MAIN_METRICS,
     'a hidden tab must not write on the visible status row',
+  );
+  assert.deepStrictEqual(
+    figuresOf(win, last),
+    LAST_FIGURES,
+    'nor on the line of the neighbour on screen',
   );
 
   scrollTo(win, O, 0);
   assert.strictEqual(shownTask(win), 'Main task');
   assert.deepStrictEqual(
     metrics(win),
-    {tokens: 'Tokens: 999', budget: 'Cost: $0.50', steps: 'Steps: 3'},
+    MAIN_METRICS,
     'the visible tab keeps its own numbers while another tab streams',
   );
   win.close();
@@ -922,7 +981,8 @@ function testHiddenTabReplayLeavesTheVisibleRowAlone() {
   win._testApi.createNewTab();
   const hidden = win._testApi.getActiveTabId();
   clickTab(win, first);
-  setHeight(taskEl(O, 'Last task'), 600);
+  const last = taskEl(O, 'Last task');
+  setHeight(last, 600);
   scrollToBottom(win, O);
 
   send(win, {
@@ -939,14 +999,19 @@ function testHiddenTabReplayLeavesTheVisibleRowAlone() {
   assert.strictEqual(shownTask(win), 'Last task', 'the panel must not move');
   assert.deepStrictEqual(
     metrics(win),
-    LAST_METRICS,
+    MAIN_METRICS,
     "a hidden tab's replay must not write on the visible status row",
+  );
+  assert.deepStrictEqual(
+    figuresOf(win, last),
+    LAST_FIGURES,
+    'nor on the line of the neighbour on screen',
   );
 
   scrollTo(win, O, 0);
   assert.deepStrictEqual(
     metrics(win),
-    {tokens: 'Tokens: 999', budget: 'Cost: $0.50', steps: 'Steps: 3'},
+    MAIN_METRICS,
     'the visible tab keeps its own numbers after the replay',
   );
   win.close();
@@ -1053,7 +1118,7 @@ async function main() {
     testLastTaskNamedWhenScrolledToBottom,
     testSliverOfLastTaskDoesNotStealThePanel,
     testFirstTaskNamedWhenScrolledToTop,
-    testMetricsFollowTheVisibleTask,
+    testEveryTaskTellsItsOwnMetrics,
     testEveryRegionOpensWithItsTaskPanel,
     testScrollingNearAnEdgePrefetchesTheNeighbour,
     testEdgePushFetchesAtOnce,
@@ -1067,7 +1132,7 @@ async function main() {
     testTabRoundTripNamesTheTabsOwnTaskAndMetrics,
     testLiveMetricsDoNotOverrideTheVisibleTask,
     testPartialLiveMetricsKeepTheLiveTasksOwnNumbers,
-    testLiveStepCountDoesNotRepaintTheNeighboursRow,
+    testLiveStepCountDoesNotRepaintTheNeighboursLine,
     testAdjacentReplayLeavesTheLiveStepCountAlone,
     testHiddenTabStreamLeavesTheVisibleRowAlone,
     testHiddenTabReplayLeavesTheVisibleRowAlone,

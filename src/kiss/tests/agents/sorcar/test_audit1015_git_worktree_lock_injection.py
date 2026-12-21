@@ -112,6 +112,12 @@ def run_hammer(name: str) -> None:
             "repo_lock": lock, "_repo_locks_guard": git_worktree._repo_locks_guard,
         }
         contended = git_worktree._repo_locks_guard if name == "lookup" else lock
+        # The path runs once before the hammer: a process's first git imports the private
+        # module that answers for it (``kiss.core.singularity.module``), and an import that
+        # every interrupt cuts never ends.  The interrupts then land in CPython's import
+        # system, call after call, and one raised as its ``_imp.acquire_lock()`` returns
+        # leaves the import lock held for good: the ``prune`` below blocks on it.
+        driver()
         # The locks are checked once the contender is gone: it holds them most of the time.
         # The interrupts are the runner's Stop itself: these paths start git, and a bare
         # interrupt raised while git starts loses the child (on Windows, suspended for good).

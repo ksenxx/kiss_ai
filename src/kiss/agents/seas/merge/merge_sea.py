@@ -74,8 +74,9 @@ Tool rules:
   N times (not unique)", `Read` the other occurrences and extend `old_string`
   with a unique neighbouring line; use `replace_all=True` only when every
   occurrence takes the same resolution.
-- When the `Steps:` footer of a tool result ends in 9, make your next call
-  `summary`; otherwise the 10th, 20th, ... call is refused.
+- When the `Steps:` footer of a tool result ends in 9, put `summary` first in
+  your next reply, next to that reply's other calls; a missed one makes every
+  later result carry a reminder until it is made.
 
 ## Lessons from recent runs
 - The budget is small (5 USD): a merge of 8 files with 29 blocks was

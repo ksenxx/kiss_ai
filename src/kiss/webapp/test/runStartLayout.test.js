@@ -3,21 +3,24 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// JSDOM end-to-end tests for the page side of "a task starts: the side
-// panel shows the run" (media/main.js status handler,
-// showMetaSectionsForRun):
+// JSDOM end-to-end tests for the page side of "a task starts"
+// (media/main.js status handler, the `justStarted` flag):
 //
 //   * the daemon's `status running:true` for the chat tab on screen
-//     arranges the side panel's sections for the run (Task Info
-//     expanded, the rest folded).  On the desktop page the content pane
-//     keeps its place beside the chat, with the file it shows: a start
-//     hides no pane;
-//   * only a task that just STARTED counts: a repeated running status,
-//     a tab catching up on a run already going (the daemon's `attached`
-//     status: a reload's replay, a history open), a start in a
-//     background tab and a sub-agent's start leave the sections as the
-//     user arranged them; the next task arranges them again;
-//   * the phone layout arranges the sections of its drawer alike.
+//     arranges nothing: the sections of the side panel stay as the user
+//     left them, and the Task Info line of the transcript (the section
+//     a start used to open, moved into the chat) stays folded.  On the
+//     desktop page the content pane keeps its place beside the chat,
+//     with the file it shows, and the textbox stays: a start hides no
+//     pane;
+//   * a phone folds its textbox while a task the page saw START runs
+//     in the chat on screen, and its drawer's sections stay as they
+//     are.  Only such a start counts: a tab catching up on a run
+//     already going (the daemon's `attached` status: a reload's replay,
+//     a history open), a repeated running status of that run, a start
+//     in a background tab (until that tab is on screen) and a
+//     sub-agent's start leave the textbox on show; the task's end hands
+//     the textbox back and the next task folds it again.
 
 'use strict';
 
@@ -31,15 +34,22 @@ const {
 const {makeRunner} = require('./ui_antipattern_harness');
 const {trackWindow, closeWindows} = require('./workdir_helpers');
 
+const UA_IPHONE =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) ' +
+  'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 ' +
+  'Mobile/15E148 Safari/604.1';
+
 /**
- * A fresh remote page. `desktop` is the (min-width: 900px) media query
- * of the remote page.
+ * A fresh remote page: the desktop one, or with `phone` a phone's (its
+ * user agent, which is what folds the textbox, and the narrow side of
+ * the remote page's (min-width: 900px) media query).
  */
 function makePage(opts) {
-  const {desktop = true} = opts || {};
+  const {phone = false} = opts || {};
   const {win, posted} = makeChatPage({
     bodyClass: 'remote-chat',
-    beforeScripts: w => stubDesktop(w, desktop),
+    userAgent: phone ? UA_IPHONE : undefined,
+    beforeScripts: w => stubDesktop(w, !phone),
     sourceUrl: 'runstart-main.js',
   });
   trackWindow(win);
@@ -84,7 +94,7 @@ function end(win, tabId) {
   send(win, {type: 'status', running: false, tabId});
 }
 
-/** The sections of the side panel that fold together, Task Info first. */
+/** The sections of the side panel that fold together. */
 function stackedSections(win) {
   return Array.from(
     win.document.querySelectorAll(
@@ -97,29 +107,55 @@ function folded(section) {
   return section.classList.contains('collapsed');
 }
 
+/** Whether each section of the side panel is folded, by its id. */
+function arrangement(win) {
+  const state = {};
+  for (const section of win.document.querySelectorAll(
+    '#meta-panel > .meta-section',
+  ))
+    state[section.id] = folded(section);
+  return state;
+}
+
 /**
- * The user's own arrangement, which only a task start replaces: Task
- * Info folded away, another section open.
+ * The user's own arrangement of the side panel, which no task start
+ * replaces: the last section of the stack open over the folded others
+ * (a start used to open the first one and fold the rest).
+ *
+ * @returns {Object<string, boolean>} The arrangement, for
+ *   assertLeftAlone.
  */
 function arrangeAsUser(win) {
-  const [info, other] = stackedSections(win);
-  assert.strictEqual(info.id, 'meta-section-info');
-  if (!folded(info)) click(win, info.querySelector('.meta-section-toggle'));
-  if (folded(other)) click(win, other.querySelector('.meta-section-toggle'));
-  assertLeftAlone(win, 'arranged by the user');
+  const sections = stackedSections(win);
+  const open = sections[sections.length - 1];
+  assert.ok(sections.length > 1, 'the side panel stacks several sections');
+  // A click on a folded section opens it and folds the others.
+  if (!folded(open)) click(win, open.querySelector('.meta-section-toggle'));
+  click(win, open.querySelector('.meta-section-toggle'));
+  for (const section of sections)
+    assert.strictEqual(
+      folded(section),
+      section !== open,
+      'arranged by the user: only ' + open.id + ' is open',
+    );
+  return arrangement(win);
 }
 
-function assertArrangedForRun(win, why) {
-  const [info, ...others] = stackedSections(win);
-  assert.ok(!folded(info), why + ': Task Info is open');
-  for (const section of others)
-    assert.ok(folded(section), why + ': ' + section.id + ' is folded');
-}
-
-function assertLeftAlone(win, why) {
-  const [info, other] = stackedSections(win);
-  assert.ok(folded(info), why + ': Task Info stays folded');
-  assert.ok(!folded(other), why + ': ' + other.id + ' stays open');
+/** The side panel is as `arranged`; the Task Info line stays folded. */
+function assertLeftAlone(win, arranged, why) {
+  assert.deepStrictEqual(
+    arrangement(win),
+    arranged,
+    why + ': the side panel stays as the user arranged it',
+  );
+  const info = win.document.querySelector('#output > #task-info');
+  assert.ok(info, why + ': the Task Info line stands in the transcript');
+  assert.ok(folded(info), why + ': the Task Info line stays folded');
+  assert.strictEqual(
+    info.querySelector('.tc-h').getAttribute('aria-expanded'),
+    'false',
+    why + ': the Task Info line says it is folded',
+  );
 }
 
 /** The content pane stands beside the chat and shows `fileTab`. */
@@ -135,52 +171,88 @@ function assertPaneShows(win, fileTab, why) {
   assert.strictEqual(shown.dataset.tabId, fileTab.id, why + ': the file');
 }
 
+/**
+ * How the composer stands: its textbox folded away by the phone for the
+ * running task, or all of it on show.  The phone's fold keeps the
+ * button bar: only the user's own fold (`drawer-folded`) takes it
+ * along.
+ */
+function assertTextbox(win, isFolded, why) {
+  const classes = win.document.getElementById('input-area').classList;
+  assert.strictEqual(
+    classes.contains('drawer-collapsed'),
+    isFolded,
+    why + ': the textbox is ' + (isFolded ? 'folded away' : 'on show'),
+  );
+  assert.ok(!classes.contains('drawer-folded'), why + ': the button bar stays');
+  const foldBtn = win.document.getElementById('input-drawer-btn');
+  assert.strictEqual(
+    foldBtn.getAttribute('aria-expanded'),
+    String(!isFolded),
+    why + ': the fold button says how the textbox stands',
+  );
+}
+
 const {test, report} = makeRunner();
 
 async function main() {
-  await test('a task starting in the chat on screen arranges the side panel and keeps the content pane', () => {
+  await test('a task starting in the chat on screen leaves the side panel as the user arranged it and keeps the content pane', () => {
     const {win} = makePage();
     openChats(win, ['a1']);
     const fileTab = openFile(win, 'a1');
     assert.strictEqual(win._testApi.getActiveTabId(), 'a1');
-    arrangeAsUser(win);
+    const arranged = arrangeAsUser(win);
 
     start(win, 'a1');
-    assertArrangedForRun(win, 'task started');
+    assertLeftAlone(win, arranged, 'task started');
     assertPaneShows(win, fileTab, 'task started');
+    // A desktop screen fits the transcript and the textbox.
+    assertTextbox(win, false, 'task started on a desktop');
 
-    // The user arranges the panel again while the task runs; the
-    // daemon's repeated running status (a viewer attaching, a
-    // reconnect) is not a new start and leaves it so.
-    arrangeAsUser(win);
-    start(win, 'a1');
-    assertLeftAlone(win, 'repeated running status');
-
-    // The task ends; the next task arranges the panel again.
+    // The task ends and the next one starts: nothing moves.
     end(win, 'a1');
-    assertLeftAlone(win, 'task ended');
+    assertLeftAlone(win, arranged, 'task ended');
     start(win, 'a1');
-    assertArrangedForRun(win, 'next task started');
+    assertLeftAlone(win, arranged, 'next task started');
     assertPaneShows(win, fileTab, 'next task started');
+    assertTextbox(win, false, 'next task started on a desktop');
   });
 
-  await test('a start in a background tab or a sub-agent leaves the side panel alone', () => {
-    const {win} = makePage();
+  await test('a phone folds its textbox for a task it saw start in the chat on screen', () => {
+    const {win} = makePage({phone: true});
+    openChats(win, ['a1']);
+    win._testApi.switchToTab('a1');
+    const arranged = arrangeAsUser(win);
+    assertTextbox(win, false, 'nothing runs');
+
+    start(win, 'a1');
+    assertTextbox(win, true, 'task started');
+    assertLeftAlone(win, arranged, 'task started on a phone');
+
+    // The task ends: the textbox is back for the next task, which
+    // folds it again.
+    end(win, 'a1');
+    assertTextbox(win, false, 'task ended');
+    start(win, 'a1');
+    assertTextbox(win, true, 'next task started');
+    assertLeftAlone(win, arranged, 'next task started on a phone');
+  });
+
+  await test('a start in a background tab or a sub-agent leaves the textbox of the chat on screen alone', () => {
+    const {win} = makePage({phone: true});
     openChats(win, ['a1', 'a2']);
     win._testApi.switchToTab('a1');
-    openFile(win, 'a1');
-    arrangeAsUser(win);
 
     start(win, 'a2');
-    assertLeftAlone(win, 'background tab started');
+    assertTextbox(win, false, 'background tab started');
     assert.strictEqual(
       win._testApi.getActiveTabId(),
       'a1',
       'the user stays on a1',
     );
 
-    // A sub-agent of a1 starting: the user's chat is still on screen,
-    // but a child task is not the user's task starting.
+    // A sub-agent of a1 starting: a child task is not the user's task
+    // starting.
     send(win, {
       type: 'openSubagentTab',
       tab_id: 'sub1',
@@ -195,16 +267,21 @@ async function main() {
     // next running status a start.
     end(win, 'sub1');
     start(win, 'sub1');
-    assertLeftAlone(win, 'sub-agent started');
+    assertTextbox(win, false, 'sub-agent started');
 
-    // Back on a1, its own start arranges the panel.
+    // Back on a1, its own start folds the textbox.
     win._testApi.switchToTab('a1');
+    assertTextbox(win, false, 'back on the idle chat');
     start(win, 'a1');
-    assertArrangedForRun(win, 'a1 started');
+    assertTextbox(win, true, 'a1 started');
+    // The page saw a2 start as well: once that chat is on screen its
+    // textbox is folded too.
+    win._testApi.switchToTab('a2');
+    assertTextbox(win, true, 'on the chat that started in the background');
   });
 
-  await test('a tab catching up on a task already running leaves the side panel alone', () => {
-    const {win} = makePage();
+  await test('a tab catching up on a task already running leaves the textbox on show', () => {
+    const {win} = makePage({phone: true});
     // A registry tab replayed after the page loaded: the daemon marks
     // the running status of a run already going `attached`
     // (server.py _broadcast_viewer_running).
@@ -212,8 +289,7 @@ async function main() {
       type: 'tabs_state',
       tabs: [{tabId: 'a1', chatId: 'chat-a1', title: 'a1', workDir: '/ws'}],
     });
-    openFile(win, 'a1');
-    arrangeAsUser(win);
+    win._testApi.switchToTab('a1');
     send(win, {
       type: 'status',
       running: true,
@@ -221,23 +297,18 @@ async function main() {
       startTs: Date.now() - 600000,
       attached: true,
     });
-    assertLeftAlone(win, 'replayed running status');
+    assertTextbox(win, false, 'replayed running status');
     send(win, {type: 'task_events', tabId: 'a1', task: 'the task', events: []});
-    assertLeftAlone(win, 'transcript replayed');
+    assertTextbox(win, false, 'transcript replayed');
+    // The daemon's repeated running status of that run (a viewer
+    // attaching, a reconnect) is not a new start either.
+    start(win, 'a1');
+    assertTextbox(win, false, 'repeated running status');
     // The task ends and a fresh one starts.
     end(win, 'a1');
+    assertTextbox(win, false, 'task ended');
     start(win, 'a1');
-    assertArrangedForRun(win, 'fresh start after the replay');
-  });
-
-  await test("the phone layout arranges its drawer's sections alike", () => {
-    const {win} = makePage({desktop: false});
-    openChats(win, ['a1']);
-    openFile(win, 'a1');
-    win._testApi.switchToTab('a1');
-    arrangeAsUser(win);
-    start(win, 'a1');
-    assertArrangedForRun(win, 'task started on a phone');
+    assertTextbox(win, true, 'fresh start after the replay');
   });
 
   // The pages' timers would keep the process alive.

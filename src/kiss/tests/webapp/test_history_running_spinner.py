@@ -2,13 +2,13 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end test: the task history panel renders a clay spinner
+"""End-to-end test: the task history panel renders a cyan spinner
 circle next to every task that is currently running.
 
 This is the running-indicator counterpart to
 ``test_history_failed_red_cross.py``.  It exercises the full
 pipeline used by the History sidebar to surface the
-``.sidebar-item-running`` clay spinner:
+``.sidebar-item-running`` cyan spinner:
 
 * The **backend** half — :meth:`AgentServer._get_running_task_ids`
   must report the row id of a task whose worker thread is alive.
@@ -20,8 +20,8 @@ pipeline used by the History sidebar to surface the
 * The **frontend** half — ``renderHistory`` in ``media/main.js``
   must render a visible ``.sidebar-item-running`` spinner as the FIRST
   child of every row whose ``is_running`` is ``True``: a 12x12 ring
-  whose leading edge is Claude's clay, the working colour
-  (``--brand-clay``, ``#d97757`` = ``rgb(217, 119, 87)``),
+  whose leading edge is the brand cyan, the working colour
+  (``--brand-cyan``, ``#0e9fc0`` = ``rgb(14, 159, 192)``),
   rotated by the ``status-spin`` keyframe animation -- the same ring,
   same animation as the composer's ``#wait-spinner``.
   Rows whose ``is_running`` is ``False`` must NOT render the spinner.
@@ -59,8 +59,8 @@ _JS = _MEDIA_DIR / "main.js"
 _HTML = _MEDIA_DIR / "chat.html"
 
 # The working colour of every running indicator: main.css's
-# ``--brand-clay`` (#d97757), a brand constant no theme overrides.
-_CLAY = "rgb(217, 119, 87)"
+# ``--brand-cyan`` (#0e9fc0), a brand constant no theme overrides.
+_CYAN = "rgb(14, 159, 192)"
 
 
 def _build_test_page() -> str:
@@ -270,7 +270,7 @@ def _post_history(
 
 def test_running_session_renders_spinner(_browser) -> None:
     """Every ``s.is_running`` session must render exactly one visible
-    clay spinner inside its row.
+    cyan spinner inside its row.
 
     Asserts the element exists, is painted, and matches the intended
     geometry / colour / animation from ``main.css``.
@@ -345,9 +345,9 @@ def test_running_session_renders_spinner(_browser) -> None:
         assert dot["borderTopWidth"] == "2px", (
             f"running spinner ring must be 2px thick; got {dot['borderTopWidth']!r}"
         )
-        assert dot["borderTopColor"] == _CLAY, (
-            "running spinner is not the clay working colour: "
-            f"border-top-color={dot['borderTopColor']!r}; expected {_CLAY}"
+        assert dot["borderTopColor"] == _CYAN, (
+            "running spinner is not the cyan working colour: "
+            f"border-top-color={dot['borderTopColor']!r}; expected {_CYAN}"
         )
         assert dot["animationName"] == "status-spin", (
             "running spinner must animate via 'status-spin'; "
@@ -578,7 +578,7 @@ def test_running_spinner_is_centered_middle_left_in_history_task_panel(
     middle-left of the task panel's line of text.
 
     The History sidebar renders each task as one line: its status
-    marker, then its title, cut with an ellipsis.  The clay running
+    marker, then its title, cut with an ellipsis.  The cyan running
     marker should stay on the left edge, vertically centered on that
     line.
     """
@@ -649,21 +649,21 @@ def test_search_results_can_render_running_spinner(_browser) -> None:
         )
         dot_visible = page.evaluate(
             """
-            (clay) => {
+            (cyan) => {
               const row = document.querySelector('#history-list .sidebar-item');
               const dot = row && row.querySelector('.sidebar-item-running');
               return !!row && row.offsetParent !== null &&
                 row.querySelector('.sidebar-item-text').textContent ===
                   'running task' &&
                 !!dot && dot.offsetParent !== null &&
-                getComputedStyle(dot).borderTopColor === clay &&
+                getComputedStyle(dot).borderTopColor === cyan &&
                 getComputedStyle(dot).animationName === 'status-spin';
             }
             """,
-            _CLAY,
+            _CYAN,
         )
         assert dot_visible, (
-            "running search result did not show a visible clay spinner"
+            "running search result did not show a visible cyan spinner"
         )
     finally:
         context.close()
@@ -716,7 +716,7 @@ def test_backend_history_event_renders_spinner_end_to_end(
 ) -> None:
     """Drive a real ``getHistory`` broadcast (with a synthetic alive
     worker thread) through the real frontend renderer and assert the
-    clay spinner is visible on the row backed by the real DB."""
+    cyan spinner is visible on the row backed by the real DB."""
     context, page = _open_history_page(_browser)
     try:
         event = _history_event_from_real_backend(fake_running_task_id="-1")
@@ -743,7 +743,7 @@ def test_backend_history_event_renders_spinner_end_to_end(
         )
         dot_visible = page.evaluate(
             """
-            (clay) => {
+            (cyan) => {
               const row = document.querySelector(
                 '#history-list .sidebar-item[data-category="running"]',
               );
@@ -752,15 +752,15 @@ def test_backend_history_event_renders_spinner_end_to_end(
               const cs = getComputedStyle(dot);
               return row.offsetParent !== null &&
                 dot.offsetParent !== null &&
-                cs.borderTopColor === clay &&
+                cs.borderTopColor === cyan &&
                 cs.animationName === 'status-spin';
             }
             """,
-            _CLAY,
+            _CYAN,
         )
         assert dot_visible, (
             "real backend → frontend pipeline did not render a visible "
-            "clay spinner on the running row"
+            "cyan spinner on the running row"
         )
     finally:
         context.close()

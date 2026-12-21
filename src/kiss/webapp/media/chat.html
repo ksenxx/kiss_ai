@@ -6,7 +6,7 @@
   <!-- The chat's background, for the browsers that colour their own
        bars with it (Android's status bar); applyRemoteTheme in
        main.js keeps it on the palette on screen. -->
-  <meta name="theme-color" content="#fafafa">
+  <meta name="theme-color" content="#f8fafc">
   {{HEAD_SCRIPT}}
   <link href="{{STYLE_HREF}}" rel="stylesheet">
   <!-- @@singularity:userchat-style@@ -->
@@ -68,51 +68,20 @@
          task-info panel (#meta-panel).  Each has a grip along its top
          (.pane-grip) that moves it among the others, and each but the
          chat a handle on its edge that faces the chat (.pane-handle)
-         that sizes it.  Grips and handles are children of #app, next
-         to the pane they belong to; a stacked surface hides them. -->
+         that sizes it.  Grips and handles are children of #app; a
+         stacked surface hides them. -->
     <span id="pane-grip-help" hidden>Press the Left or Right arrow key to move the pane.</span>
     <button type="button" class="pane-grip" data-pane="chat" aria-label="Move chat" aria-describedby="pane-grip-help" title="Drag to move (double-click to reset)"></button>
     <div id="tab-bar"><div id="tab-list"></div></div>
     <button type="button" class="pane-grip" data-pane="content" aria-label="Move editor" aria-describedby="pane-grip-help" title="Drag to move (double-click to reset)"></button>
     <div id="pane-resizer" class="pane-handle" data-pane="content" role="separator" aria-orientation="vertical" aria-label="Resize editor" aria-controls="content-tab-area" tabindex="0" title="Drag to resize (double-click to reset)"></div>
-    <div id="content-tab-bar"><div id="content-tab-list"></div></div>
 
-    <!-- The chat header, centred over the transcript on every chat
-         surface: "machine > working directory", on one line at every
-         width.  The machine drop-down
-         lists this daemon's machine (configData.machine) and the
-         reachable registered machines (the `machines` reply); main.js
-         sends the pick as `machine` with every submit, so it can be
-         changed while a task runs: that task stays put, the next one
-         goes to the pick.  The working
-         directory drop-down lists every directory selected so far
-         (configData.recent_work_dirs) and ends with "Choose ...",
-         which opens a folder picker; a pick becomes the global working
-         directory every surface's next task runs in.  Each select lies,
-         transparent, over a .chat-header-select-label that shows its
-         selected entry (renderChatHeaderLabel in main.js): a native
-         select is as wide as its longest option, the label only as wide
-         as the name it shows, so the down chevron that the
-         .chat-header-select span's ::after draws (main.css) follows the
-         name directly. -->
-    <div id="chat-header">
-      <!-- The app's icon (the baby face, kiss-icon.png) heads the title. -->
-      <img id="chat-header-icon" src="{{ICON_PNG_HREF}}" alt="" aria-hidden="true">
-      <span id="chat-machine-wrap" class="chat-header-select"><span class="chat-header-select-label" aria-hidden="true"></span><select id="chat-machine" title="The machine this chat's next task runs on" aria-label="Machine"></select></span>
-      <span id="chat-header-sep" aria-hidden="true" hidden>&gt;</span>
-      <span id="chat-workdir-wrap" class="chat-header-select"><span class="chat-header-select-label" aria-hidden="true"></span><select id="chat-workdir" title="The working directory the next task runs in" aria-label="Working directory"></select></span>
-      <!-- The project of the chat on screen (main.js renderChatProject):
-           shown once a project exists, for a chat that runs on this
-           machine.  A pick moves the chat into that project, whose
-           settings its tasks then run with. -->
-      <span id="chat-project-sep" aria-hidden="true" hidden>&middot;</span>
-      <span id="chat-project-wrap" class="chat-header-select" hidden><span class="chat-header-select-label" aria-hidden="true"></span><select id="chat-project" title="The project this chat is in" aria-label="Project"></select></span>
-    </div>
-    <!-- What opens under the chat header, in the flow of the chat pane
-         (a row of its own, which pushes the transcript down instead of
-         covering it): the folder picker of the header's working
-         directory, the sign-in panel and the tips the daemon shows at
-         load (main.js, tips.js).  With nothing open it takes no room. -->
+    <!-- What opens at the top of the chat pane, in the flow of the
+         chat (a row of its own, which pushes the transcript down
+         instead of covering it): the folder picker of the working
+         directory drop-down (#bottom-strip), the sign-in panel and the
+         tips the daemon shows at load (main.js, tips.js).  With
+         nothing open it takes no room. -->
     <div id="chat-panels">
       <!--
         Sign-in panel: shown by the daemon's `signin` event while the
@@ -156,6 +125,73 @@
       </div>
     </div>
 
+    <!-- The Task Info line: a folding line of the chat that opens to
+         the task's progress and, under it, the list of the task's
+         figures and settings (main.js, "The Task Info line").  It is
+         one element for the page: main.js stands it in the transcript
+         on screen, in the part of the tab's own task.  While the task
+         runs in compact mode it stands with the Timeline line, before
+         the Live card; otherwise after the task's Trajectory panel,
+         or after the task's text where there is none, and there it
+         stays once the task is over.  A chat with no task yet has it
+         at the head of its welcome page (#welcome), where its rows
+         say what the chat's next task would run under and its Max
+         budget row takes that task's budget.  It waits here, unseen,
+         while the chat on screen shows neither.  An earlier task of the
+         chat has a line of its own, with the rows as text
+         (taskInfoRows in main.js).
+         Task Progress (#meta-info) shows the running task's /eta
+         report. The daemon shares each report with the sidebar and
+         updates it every 30 minutes or when the user presses Refresh.
+         main.js polls getTaskUpdate while the report is on screen and
+         counts down to the estimated finish in #meta-info-eta between
+         updates.  While there is nothing to
+         show — no running task — main.js keeps the `visible` class
+         off #meta-info: the list is all the line opens to.  So it is
+         in compact mode (#compact-btn): the Live card tells the
+         progress, and main.css keeps it out of this line. -->
+    <div id="task-info-home" hidden>
+      <div id="task-info" class="chat-line task-info collapsed">
+        <div class="tc-h collapse-header" role="button" tabindex="0" aria-expanded="false" aria-controls="task-info-body"><span class="tc-h-name">Task Info</span></div>
+        <div id="task-info-body" class="chat-line-b task-info-b">
+          <div id="meta-info" role="group" aria-label="Task Progress">
+            <button type="button" id="meta-info-refresh" class="meta-section-refresh" title="Update the task progress now" aria-label="Refresh task progress" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
+            <div id="meta-info-status" class="meta-info-status" aria-live="polite"></div>
+            <div id="meta-info-eta" class="meta-info-eta" role="timer"></div>
+            <div id="meta-info-content" class="md-body"></div>
+          </div>
+          <ul id="meta-list" class="meta-list">
+            <li class="meta-item"><span class="meta-label">Tokens:</span><span id="meta-tokens" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Cost:</span><span id="meta-cost" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Steps:</span><span id="meta-steps" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Time:</span><span id="meta-time" class="meta-value">Ready</span></li>
+            <!-- The registered machine the task runs on (the tab's bound
+                 machine, else this daemon's). -->
+            <li class="meta-item"><span class="meta-label">Machine:</span><span id="meta-machine" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Workdir:</span><span id="meta-workdir" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Max budget:</span><span id="meta-max-budget" class="meta-value">&mdash;</span></li>
+            <!-- The task's own settings (a task_settings event).  The
+                 user whose command started the task (`user`, a login
+                 e-mail address) is hidden for a task that names none. -->
+            <li class="meta-item" id="meta-user-item" hidden><span class="meta-label">User:</span><span id="meta-user" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Date:</span><span id="meta-date" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Model:</span><span id="meta-model" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Chat id:</span><span id="meta-chat-id" class="meta-value">&mdash;</span></li>
+            <li class="meta-item"><span class="meta-label">Task id:</span><span id="meta-task-id" class="meta-value">&mdash;</span></li>
+            <li class="meta-item" id="meta-parent-item" hidden><span class="meta-label">Parent task:</span><span id="meta-parent-id" class="meta-value">&mdash;</span></li>
+            <!-- The SEA the task ran as and what it did to the
+                 caller's settings (task_settings keys sea, kind,
+                 tool_profile, timeout, overridden); hidden for a plain run. -->
+            <li class="meta-item" id="meta-agent-item" hidden><span class="meta-label">Agent:</span><span id="meta-agent" class="meta-value">&mdash;</span></li>
+            <!-- The task's tags (a taskTags reply): a chip each with a
+                 remove button, then a select of the names left to add,
+                 once the task has ended (main.js, renderMetaTags). -->
+            <li class="meta-item"><span class="meta-label">Tags:</span><span id="meta-tags" class="meta-value">&mdash;</span></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
     <!-- The one shared chat surface: every chat tab swaps its content
          into this element, so it is the single tabpanel that all tabs
          reference via aria-controls="output". -->
@@ -194,10 +230,25 @@
       </div>
     </div>
 
+    <!-- The content pane: its row of tabs and, under it, what the tab
+         on show holds (#content-tab-area, which main.js adds with the
+         first content tab).  It has no box of its own (main.css): the
+         row and the area are items of #app like the rest, in the
+         desktop page's grid and in the column of a stacked surface,
+         where the area stands in the chat's place.  The pane is what
+         fills the window at a press of the "Expand contents" button,
+         the last item of its row (panelExpand.js).  The "x" before
+         that button, at the pane's top right too, closes the pane:
+         every tab of it (main.js, onContentPaneClose). -->
+    <div id="content-pane">
+      <div id="content-tab-bar"><div id="content-tab-list"></div><button type="button" class="content-pane-close" data-tooltip="Close contents" aria-label="Close contents">&times;</button></div>
+    </div>
+
     <div id="input-area">
       <div id="autocomplete"></div>
       <div id="input-container">
         <!-- @@singularity:share-notice@@ -->
+        <!-- @@singularity:user-key-unlock@@ -->
         <div id="file-chips"></div>
         <div id="input-wrap">
           <div id="input-text-wrap">
@@ -226,10 +277,10 @@
             <button id="menu-btn" data-tooltip="Show or hide chats" aria-label="Show or hide chats">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
             </button>
-            <!-- The mobile webapp's Task Info toggle slides the
+            <!-- The mobile webapp's side panel toggle slides the
                  #meta-panel drawer in from the right.  Hidden on the
                  desktop layout, which docks the panel permanently. -->
-            <button id="meta-drawer-btn" type="button" data-tooltip="Task info" aria-label="Task info" aria-controls="meta-panel" aria-expanded="false">
+            <button id="meta-drawer-btn" type="button" data-tooltip="Side panel" aria-label="Side panel" aria-controls="meta-panel" aria-expanded="false">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
             </button>
             <!-- New chat: a chat bubble with a "+" inside it, at its top
@@ -239,8 +290,8 @@
             </button>
             <!-- The mic (voice.js, "Dictation"): while it is on, what
                  the user says is typed at the cursor of the text box,
-                 in English.  No wake word is needed. -->
-            <button id="dictate-btn" class="toggle-btn" type="button" aria-pressed="false" data-tooltip="Dictate: speak and your words are typed at the cursor, in English" aria-label="Dictate">
+                 in the language it is said in.  No wake word is needed. -->
+            <button id="dictate-btn" class="toggle-btn" type="button" aria-pressed="false" data-tooltip="Dictate: speak and your words are typed at the cursor, in the language you speak" aria-label="Dictate">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
             </button>
             <div id="more-menu-wrap">
@@ -263,6 +314,19 @@
                 <button id="upload-btn" class="more-menu-item" role="menuitem" data-tooltip="Attach files" aria-label="Attach files">
                   <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></span>
                   <span class="more-item-label">Attach files</span>
+                </button>
+                <!-- Act on the folder of the chat on screen, on its
+                     machine: #autocommit-btn commits the folder's
+                     changes and #create-pr-btn pushes its branch and
+                     opens a pull request, each disabled while its
+                     request runs (paintStripRequest). -->
+                <button type="button" id="autocommit-btn" class="more-menu-item" role="menuitem" data-tooltip="Git commit" aria-label="Git commit">
+                  <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><line x1="1.05" y1="12" x2="7" y2="12"/><line x1="17.01" y1="12" x2="22.96" y2="12"/><line x1="12" y1="1.05" x2="12" y2="7"/><line x1="12" y1="17.01" x2="12" y2="22.96"/></svg></span>
+                  <span class="more-item-label">Git commit</span>
+                </button>
+                <button type="button" id="create-pr-btn" class="more-menu-item" role="menuitem" data-tooltip="Create pull request" aria-label="Create pull request">
+                  <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg></span>
+                  <span class="more-item-label">Create pull request</span>
                 </button>
                 <!-- Downloads /webclip.mobileconfig, a signed profile
                      that puts a full-screen icon for the webapp on an
@@ -312,6 +376,38 @@
       </div>
     </div>
 
+    <!-- The strip along the bottom of the window, on every surface:
+         "machine > working directory · project" on one line, under
+         every pane of the desktop page and under the composer of a
+         narrow one.  The machine drop-down lists this daemon's machine
+         (configData.machine) and the registered machines (the
+         `machines` reply); main.js sends the pick as `machine` with
+         every submit, so it can be changed while a task runs: that
+         task stays put, the next one goes to the pick.  The working
+         directory drop-down lists every directory selected so far
+         (configData.recent_work_dirs) and ends with "Choose ...",
+         which opens a folder picker; a pick becomes the global working
+         directory every surface's next task runs in.  Each drop-down
+         is a button that shows the entry in use (.strip-select-label,
+         renderStripLabel in main.js), ends in the down chevron that
+         its ::after draws (main.css) and opens a list of the page's
+         own with a search box (media/searchSelect.js).  The select
+         next to it is never shown: it holds the entries and the pick,
+         main.js fills it and hears its `change`. -->
+    <div id="bottom-strip">
+      <!-- The app's icon (the baby face, kiss-icon.png) heads the strip. -->
+      <img id="bottom-strip-icon" src="{{ICON_PNG_HREF}}" alt="" aria-hidden="true">
+      <span id="chat-machine-wrap" class="strip-select"><button type="button" class="strip-select-btn" title="The machine this chat's next task runs on"><span class="kiss-sr-only">Machine: </span><span class="strip-select-label"></span></button><select id="chat-machine" hidden></select></span>
+      <span id="bottom-strip-sep" aria-hidden="true" hidden>&gt;</span>
+      <span id="chat-workdir-wrap" class="strip-select"><button type="button" class="strip-select-btn" title="The working directory the next task runs in"><span class="kiss-sr-only">Working directory: </span><span class="strip-select-label"></span></button><select id="chat-workdir" hidden></select></span>
+      <!-- The project of the chat on screen (main.js renderChatProject):
+           shown once a project exists, for a chat that runs on this
+           machine.  A pick moves the chat into that project, whose
+           settings its tasks then run with. -->
+      <span id="chat-project-sep" aria-hidden="true" hidden>&middot;</span>
+      <span id="chat-project-wrap" class="strip-select" hidden><button type="button" class="strip-select-btn" title="The project this chat is in"><span class="kiss-sr-only">Project: </span><span class="strip-select-label"></span></button><select id="chat-project" hidden></select></span>
+    </div>
+
     <button type="button" class="pane-grip" data-pane="sidebar" aria-label="Move history panel" aria-describedby="pane-grip-help" title="Drag to move (double-click to reset)"></button>
     <div id="sidebar">
       <button id="sidebar-close" aria-label="Close sidebar">&times;</button>
@@ -321,9 +417,11 @@
       <div id="sidebar-body">
         <div id="sidebar-views">
       <div id="sidebar-tab-history-panel" class="sidebar-section">
-        <!-- The refresh button, in a row of its own over the three
-             rows that follow, reloads the whole app page (the same as
-             the browser's reload).  The rows are the ones at the top
+        <!-- The row over the three rows that follow holds the button
+             that makes the panel fill the window (media/panelExpand.js
+             puts it there) and nothing else: on a phone, whose panel
+             fills the screen, it is empty and takes no room.  The
+             rows under it are the ones at the top
              of Claude Code's sidebar: "+ New" opens a new chat as
              the composer's New chat button does, Projects opens the
              Projects page (media/projects.js) as a tab of the chat
@@ -331,7 +429,7 @@
              Claude Desktop's Projects row) and Settings opens the
              settings sheet (#settings-panel), or closes it when it is
              open. -->
-        <div class="sidebar-refresh-row"><button type="button" id="chats-refresh-btn" aria-label="Refresh the app" data-tooltip="Refresh the app"><svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button></div>
+        <div class="sidebar-expand-row"></div>
         <button type="button" id="new-chat-row" class="sidebar-nav-row" data-tooltip="New chat" aria-label="New chat"><svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg><span>New</span></button>
         <button type="button" id="projects-row" class="sidebar-nav-row"><svg width="1em" height="1em" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="40" y="96" width="176" height="112" rx="8"/><line x1="56" y1="64" x2="200" y2="64"/><line x1="72" y1="32" x2="184" y2="32"/></svg><span>Projects</span></button>
         <button type="button" id="settings-row" class="sidebar-nav-row" aria-expanded="false" aria-controls="settings-panel"><svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>Settings</span></button>
@@ -432,8 +530,8 @@
               <option value="">All</option>
             </select>
           </div>
-          <!-- Work dir filter: the same directories as the chat
-               header's working-directory drop-down (the current one,
+          <!-- Work dir filter: the same directories as the bottom
+               strip's working-directory drop-down (the current one,
                then the ones adopted before, newest first).  The
                options arrive as `workDirs` on page one of every
                history view (refreshHistoryWorkDirOptions in main.js);
@@ -469,39 +567,16 @@
       </div>
         </div>
       </div>
-      <!-- The strip under the Chats list: the user name at the left,
-           the appearance buttons at the right.
-           #theme-btn flips between the light and dark palettes (its
-           icon and name say which one it switches TO), #contrast-btn
-           switches the high-contrast variant of the palette on and off,
-           #theme-auto-btn the choice of the palette by the time of day
-           on this device (each pressed while on); main.js fills the
-           icon and the name of the first.  A button with
-           data-font-step moves the size of all text by that many px.
-           The strip under the task-info panel (#meta-footer) holds the
-           two buttons that act on the chat's machine and folder, Git
-           commit and Create pull request. -->
-      <div id="sidebar-footer">
-        <span id="sidebar-user"></span>
-        <div class="strip-tools" role="group" aria-label="Appearance">
-          <button type="button" id="theme-btn" class="sidebar-tool-btn" aria-label="Dark mode"></button>
-          <button type="button" id="contrast-btn" class="sidebar-tool-btn" aria-pressed="false" data-tooltip="High contrast" aria-label="High contrast"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20z" fill="currentColor" stroke="none"/></svg></button>
-          <button type="button" id="theme-auto-btn" class="sidebar-tool-btn" aria-pressed="false" data-tooltip="Auto mode: light by day, dark by night (7 pm to 7 am on this device's clock)" aria-label="Auto mode"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></button>
-          <button type="button" class="sidebar-tool-btn" data-font-step="-1" data-tooltip="Decrease font size" aria-label="Decrease font size"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 19 5.5-13 5.5 13"/><path d="M4 14.5h7"/><path d="M16 8h6"/></svg></button>
-          <button type="button" class="sidebar-tool-btn" data-font-step="1" data-tooltip="Increase font size" aria-label="Increase font size"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 19 5.5-13 5.5 13"/><path d="M4 14.5h7"/><path d="M16 8h6"/><path d="M19 5v6"/></svg></button>
-        </div>
-      </div>
     </div>
     <div id="sidebar-resizer" class="pane-handle" data-pane="sidebar" role="separator" aria-orientation="vertical" aria-label="Resize history panel" aria-controls="sidebar" tabindex="0" title="Drag to resize (double-click to reset)"></div>
-    <div id="sidebar-overlay"></div>
 
     <!-- Docked task-info panel (remote desktop mode only): the
-         right-hand twin of the history panel.  main.js mirrors the
-         #tab-status-bar values into this bulleted list, which
-         replaces the status bar at the top of the chat. -->
-    <button type="button" class="pane-grip" data-pane="meta" aria-label="Move task info panel" aria-describedby="pane-grip-help" title="Drag to move (double-click to reset)"></button>
-    <div id="meta-panel" aria-label="Task info">
-      <button id="meta-close" aria-label="Close task info">&times;</button>
+         right-hand twin of the history panel.  The task's own
+         figures and settings are not here: they are the chat's Task
+         Info line (#task-info, further up). -->
+    <button type="button" class="pane-grip" data-pane="meta" aria-label="Move side panel" aria-describedby="pane-grip-help" title="Drag to move (double-click to reset)"></button>
+    <div id="meta-panel" aria-label="Side panel">
+      <button id="meta-close" aria-label="Close side panel">&times;</button>
       <!-- The panel stacks SECTIONS (see "Task-info panel sections" in
            main.css and the metasections block of main.js): each is a
            header row whose chevron button collapses it, followed by a
@@ -520,68 +595,9 @@
            more <section class="meta-section"> (a unique id, a header
            with a .meta-section-toggle, a .meta-section-body) followed
            by its .meta-section-resizer before #meta-footer. -->
-      <!-- Task Info section: the task's progress, then the list of
-           its figures and settings; the body scrolls the two as one.
-           The progress (#meta-info) is the RUNNING task's task update
-           — the /ask agent's (src/kiss/agents/seas/ask/ask_sea.py)
-           short answer to what the task has done so far and its
-           partial results.  main.js polls getTaskUpdate while the task
-           runs; the daemon runs the agent with the task's first poll,
-           every 5 minutes after that (sooner when the last update
-           estimated less time left), and when the refresh button
-           (header, right) is pressed.  #meta-info-eta is the
-           time the task has left by the update's estimate, counted
-           down by main.js between updates.  While there is nothing to
-           show — no running task — main.js keeps the `visible` class
-           off #meta-info and the refresh button hidden: the list is
-           all the section shows.  So it is in compact mode
-           (#compact-btn): the Live card in the transcript tells the
-           progress, and main.css keeps both out of this section. -->
-      <section class="meta-section" id="meta-section-info">
-        <div class="sidebar-hdr meta-section-hdr meta-info-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-section-info-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Task Info</span></button>
-          <button type="button" id="meta-info-refresh" class="meta-section-refresh" title="Update the task progress now" aria-label="Refresh task progress" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
-        </div>
-        <div id="meta-section-info-body" class="meta-section-body">
-          <div id="meta-info" role="group" aria-label="Task Progress">
-            <div id="meta-info-status" class="meta-info-status" aria-live="polite"></div>
-            <div id="meta-info-eta" class="meta-info-eta" role="timer"></div>
-            <div id="meta-info-content" class="md-body"></div>
-          </div>
-          <ul id="meta-list">
-            <li class="meta-item"><span class="meta-label">Tokens:</span><span id="meta-tokens" class="meta-value">&mdash;</span></li>
-            <li class="meta-item"><span class="meta-label">Cost:</span><span id="meta-cost" class="meta-value">&mdash;</span></li>
-            <li class="meta-item"><span class="meta-label">Steps:</span><span id="meta-steps" class="meta-value">&mdash;</span></li>
-            <li class="meta-item"><span class="meta-label">Time:</span><span id="meta-time" class="meta-value">Ready</span></li>
-            <!-- The registered machine the task runs on (the tab's bound
-                 machine, else this daemon's). -->
-            <li class="meta-item"><span class="meta-label">Machine:</span><span id="meta-machine" class="meta-value">&mdash;</span></li>
-            <li class="meta-item"><span class="meta-label">Workdir:</span><span id="meta-workdir" class="meta-value">&mdash;</span></li>
-            <li class="meta-item"><span class="meta-label">Max budget:</span><span id="meta-max-budget" class="meta-value">&mdash;</span></li>
-            <!-- The task's own settings (a task_settings event).  The
-                 user whose command started the task (`user`, a login
-                 e-mail address) is hidden for a task that names none. -->
-            <li class="meta-item" id="meta-user-item" hidden><span class="meta-label">User:</span><span id="meta-user" class="meta-value">&mdash;</span></li>
-            <li class="meta-item"><span class="meta-label">Date:</span><span id="meta-date" class="meta-value">&mdash;</span></li>
-            <li class="meta-item"><span class="meta-label">Base model:</span><span id="meta-model" class="meta-value">&mdash;</span></li>
-            <li class="meta-item"><span class="meta-label">Chat id:</span><span id="meta-chat-id" class="meta-value">&mdash;</span></li>
-            <li class="meta-item"><span class="meta-label">Task id:</span><span id="meta-task-id" class="meta-value">&mdash;</span></li>
-            <li class="meta-item" id="meta-parent-item" hidden><span class="meta-label">Parent task:</span><span id="meta-parent-id" class="meta-value">&mdash;</span></li>
-            <!-- The SEA the task ran as and what it did to the
-                 caller's settings (task_settings keys sea, kind,
-                 tool_profile, timeout, overridden); hidden for a plain run. -->
-            <li class="meta-item" id="meta-agent-item" hidden><span class="meta-label">Agent:</span><span id="meta-agent" class="meta-value">&mdash;</span></li>
-            <!-- The task's tags (a taskTags reply): a chip each with a
-                 remove button, then a select of the names left to add,
-                 once the task has ended (main.js, renderMetaTags). -->
-            <li class="meta-item"><span class="meta-label">Tags:</span><span id="meta-tags" class="meta-value">&mdash;</span></li>
-          </ul>
-        </div>
-      </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Task Info section" aria-controls="meta-section-info-body" tabindex="0"></div>
       <!-- Machines section (#meta-users is the id the scripts and the
            style sheet know it by): global, not per task, and the
-           panel's second, straight under Task Info.  Its body is empty
+           panel's first.  Its body is empty
            here: the module that lists the machines is mounted into it
            (media/machinesPane.js). -->
       <!-- @@singularity:meta-users@@ -->
@@ -756,7 +772,10 @@
            a new task that connects it.  A click on a connected one
            asks what to do with it in the grid itself, in a box under
            the logo's row, not in a notification.  The status line
-           names the logo under the pointer.  Schedule lists the
+           names the logo under the pointer.  The search row over it,
+           built as a Skills tab's and shown with the Connectors tab
+           (data-pane), narrows the grid to the agents whose name has
+           the text typed; its × button empties it.  Schedule lists the
            scheduled cron jobs, each with edit / run / pause / copy /
            delete buttons.  Its body starts with a line that gives an
            example of the slash command that schedules a job
@@ -782,8 +801,12 @@
           <button type="button" id="meta-schedule-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-schedule-pane" tabindex="-1">Schedule</button>
           <button type="button" id="meta-spend-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-spend-pane" tabindex="-1">Spend</button>
         </div>
+        <div id="meta-apps-search" class="skills-search" role="search" data-pane="meta-apps-pane">
+          <input type="text" id="meta-apps-query" placeholder="Search connectors" aria-label="Search connectors" autocomplete="off" spellcheck="false" enterkeyhint="search">
+          <button type="button" id="meta-apps-query-clear" class="search-clear-btn" aria-label="Clear search" style="display:none;">&times;</button>
+        </div>
         <div id="meta-apps-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-apps-tab">
-          <div id="meta-apps-status" class="meta-info-status" aria-live="polite">Checking&hellip;</div>
+          <div id="meta-apps-status" class="meta-info-status skills-status" aria-live="polite">Checking&hellip;</div>
           <ul id="meta-apps-list" class="meta-section-body app-grid"></ul>
         </div>
         <div id="meta-schedule-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-schedule-tab" hidden>
@@ -811,47 +834,73 @@
            step to the task before and after the one on show.
            Activating the task on show opens a new chat with it in the
            composer.  The chevron of the header folds the card away
-           and brings it back.  The section is hidden while there is
-           no task to show. -->
+           and brings it back.  Hidden until the machine has
+           answered; from then on it stays, and while there is no
+           task to show the body says why in the card's place: the
+           error of the machine's reply
+           (#meta-recommendations-status), else that no run has
+           stored one yet or the user ran them all
+           (#meta-recommendations-empty), with the command that
+           suggests tasks now, which a click inserts into the
+           message box. -->
       <section class="meta-section meta-section-pinned" id="meta-recommendations" aria-label="Recommendations" hidden>
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-recommendations-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Recommendations</span></button>
         </div>
         <div id="meta-recommendations-body" class="meta-section-body">
-          <button type="button" class="recommendation-step" data-step="-1" data-tooltip="Previous recommendation" aria-label="Previous recommendation"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>
+          <button type="button" class="recommendation-step" data-step="-1" data-tooltip="Previous recommendation" aria-label="Previous recommendation" disabled><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>
+          <div id="meta-recommendations-status" class="meta-info-status is-error" aria-live="polite"></div>
+          <div id="meta-recommendations-empty" class="meta-info-status" hidden>No recommendations yet. Sorcar suggests tasks every six hours. To get some now, send <span class="meta-example-cmd" role="button" tabindex="0" data-insert-id="/recommendations now" data-tooltip="Insert into the message box" aria-label="/recommendations now: insert into the message box">/recommendations now</span></div>
           <ul id="meta-recommendations-list" class="sidebar-panel-list"></ul>
-          <button type="button" class="recommendation-step" data-step="1" data-tooltip="Next recommendation" aria-label="Next recommendation"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>
+          <button type="button" class="recommendation-step" data-step="1" data-tooltip="Next recommendation" aria-label="Next recommendation" disabled><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>
         </div>
       </section>
       <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Recommendations section" aria-controls="meta-recommendations-body" tabindex="0"></div>
-      <!-- The strip under the sections, the twin of the Chats strip
-           (#sidebar-footer): the buttons that act on the folder of
-           the chat on screen, on its machine.  #autocommit-btn
-           commits the folder's changes and #create-pr-btn pushes its
-           branch and opens a pull request, each disabled while its
-           request runs. -->
+      <!-- The strip under the sections.  At its left end
+           #app-refresh-btn reloads the whole app page: the browser's
+           reload, for the app window and the phone's home-screen app,
+           which have no address bar.  The appearance buttons are at
+           its right end.
+           #theme-btn flips between the light and dark palettes (its
+           icon and name say which one it switches TO), #contrast-btn
+           switches the high-contrast variant of the palette on and off,
+           #theme-auto-btn the choice of the palette by the time of day
+           on this device (each pressed while on); main.js fills the
+           icon and the name of the first.  A button with
+           data-font-step moves the size of all text by that many px.
+           Git commit and Create pull request, which act on the chat's
+           machine and folder, are lines of the composer's "..." menu. -->
       <div id="meta-footer">
-        <div id="meta-tools" class="strip-tools" role="group" aria-label="Repository actions">
-          <button type="button" id="autocommit-btn" class="sidebar-tool-btn" data-tooltip="Git commit" aria-label="Git commit"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><line x1="1.05" y1="12" x2="7" y2="12"/><line x1="17.01" y1="12" x2="22.96" y2="12"/><line x1="12" y1="1.05" x2="12" y2="7"/><line x1="12" y1="17.01" x2="12" y2="22.96"/></svg></button>
-          <button type="button" id="create-pr-btn" class="sidebar-tool-btn" data-tooltip="Create pull request" aria-label="Create pull request"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg></button>
+        <button type="button" id="app-refresh-btn" class="sidebar-tool-btn" data-tooltip="Refresh the app" aria-label="Refresh the app"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
+        <div class="strip-tools" role="group" aria-label="Appearance">
+          <button type="button" id="theme-btn" class="sidebar-tool-btn" aria-label="Dark mode"></button>
+          <button type="button" id="contrast-btn" class="sidebar-tool-btn" aria-pressed="false" data-tooltip="High contrast" aria-label="High contrast"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20z" fill="currentColor" stroke="none"/></svg></button>
+          <button type="button" id="theme-auto-btn" class="sidebar-tool-btn" aria-pressed="false" data-tooltip="Auto mode: light by day, dark by night (7 pm to 7 am on this device's clock)" aria-label="Auto mode"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></button>
+          <button type="button" class="sidebar-tool-btn" data-font-step="-1" data-tooltip="Decrease font size" aria-label="Decrease font size"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 19 5.5-13 5.5 13"/><path d="M4 14.5h7"/><path d="M16 8h6"/></svg></button>
+          <button type="button" class="sidebar-tool-btn" data-font-step="1" data-tooltip="Increase font size" aria-label="Increase font size"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 19 5.5-13 5.5 13"/><path d="M4 14.5h7"/><path d="M16 8h6"/><path d="M19 5v6"/></svg></button>
         </div>
       </div>
     </div>
-    <div id="meta-resizer" class="pane-handle" data-pane="meta" role="separator" aria-orientation="vertical" aria-label="Resize task info panel" aria-controls="meta-panel" tabindex="0" title="Drag to resize (double-click to reset)"></div>
-    <div id="meta-overlay"></div>
+    <div id="meta-resizer" class="pane-handle" data-pane="meta" role="separator" aria-orientation="vertical" aria-label="Resize side panel" aria-controls="meta-panel" tabindex="0" title="Drag to resize (double-click to reset)"></div>
+    <!-- The phone layout's cards (main.js, "The cards follow the
+         finger"): the chat and the open file share their place in the
+         page, so this card, which wears the name of the one that is
+         not on view, slides in over the other while a swipe turns to
+         it, and gives way to it once it covers the screen. -->
+    <div id="card-cover" aria-hidden="true"></div>
 
-    <!-- The settings: a panel in the flow of the chat pane, under the
-         chat header (main.css #settings-panel), that covers nothing.
+    <!-- The settings: a panel at the top of the chat pane, in its
+         flow (main.css #settings-panel), that covers nothing.
          The Settings row of the Chats sidebar (#settings-row) opens
          and closes it; its X and Escape close it too. -->
     <div id="settings-panel" role="region" aria-label="Settings">
       <button id="settings-panel-close" aria-label="Close settings">&times;</button>
       <div class="sidebar-section">
         <div class="sidebar-hdr">{{PRODUCT_NAME}} Configuration{{VERSION_SUFFIX}}</div>
-        <!-- Which machine's settings the form shows: the chat header's
-             machine when it is a registered remote machine (main.js
-             forwards the form's loads and saves there), hidden for
-             this daemon. -->
+        <!-- Which machine's settings the form shows: the machine of
+             the bottom strip's drop-down when it is a registered
+             remote machine (main.js forwards the form's loads and
+             saves there), hidden for this daemon. -->
         <div id="settings-machine" class="settings-machine" hidden></div>
         <div>
           <template id="secret-toggle-template">
@@ -1228,6 +1277,7 @@
           <div id="cfg-notify-desktop-status" class="config-field-note" role="status" hidden></div>
             </div>
           </div>
+          <!-- @@singularity:user-key-settings@@ -->
           <div class="config-subpanel">
             <button type="button" id="api-keys-toggle" class="config-subpanel-toggle" aria-expanded="false" aria-controls="api-keys-body"><svg class="config-subpanel-chevron" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>API Keys</span></button>
             <div id="api-keys-body" class="config-subpanel-body" hidden>
@@ -1389,6 +1439,14 @@
        (window.TextAutocomplete): main.js gives it its way to the
        daemon and the users' addresses. -->
   <script src="{{TEXT_AUTOCOMPLETE_SRC}}"></script>
+  <!-- The list, with a search box, that a drop-down of the bottom
+       strip opens (window.SearchSelect): main.js gives each of the
+       three its own. -->
+  <script src="{{SEARCH_SELECT_SRC}}"></script>
+  <!-- What a drag carries and what a drop brings (window.KissDrag):
+       main.js says which things of the page can be dragged and what
+       the chat and the Explorer do with a drop. -->
+  <script src="{{DRAG_DROP_SRC}}"></script>
   <script src="{{MAIN_SRC}}"></script>
   <!-- The big button that makes a panel fill the window, on every
        panel of the page (window.PanelExpand). -->

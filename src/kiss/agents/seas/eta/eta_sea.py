@@ -4,7 +4,7 @@
 # add your name here
 """Eta agent — estimates when a running task finishes, and learns from how each estimate turned out.
 
-Dispatched every few minutes by the task-info panel of a running task
+Dispatched every few minutes by the Task Info line of a running task
 (:mod:`kiss.server.task_update`), whose line "About 12 min left (8 to
 20 min), done around 09:14" is this SEA's answer; by ``/eta <task
 id>`` typed into a chat; and by ``run_agent(agent="eta", task="<task
@@ -12,9 +12,10 @@ id>")``, where a task that names no id is told about itself.
 
 The estimate is made in two parts:
 
-1. **The agent's judgement.**  The session is the two-step Q&A of the
-   ``/ask`` SEA: one call of :meth:`EtaSea.task_context` returns what
-   was known about the task at the instant the question is asked (the
+1. **The agent's judgement.**  The session is one model call, made at
+   :data:`EFFORT` and :data:`SPEED`: :meth:`EtaSea.llm_call_hook` adds
+   to the prompt what :meth:`EtaSea.task_context` returns, what was
+   known about the task at the instant the question is asked (the
    prompt names it, so the same question can be asked again about a
    finished task without showing how it ended), and ``finish`` carries
    the answer to :data:`QUESTION`: what the task has done, then one
@@ -112,8 +113,8 @@ QUESTION = (
 
 ADD_TO_PROMPT = (
     "The question above is about the task {target}: its id, then the instant the question "
-    "is asked at, in epoch seconds. Call task_context with that task id, then answer the "
-    "question."
+    "is asked at, in epoch seconds. Read its TASK CONTEXT below (call task_context with that "
+    "task id only when there is none), then answer the question."
 )
 """The prompt's last paragraph; ``{target}`` is the task and the instant (``target_text``)."""
 
@@ -133,14 +134,15 @@ the complete answer MUST be in it, formatted as HTML, never Markdown.
 You have exactly two tools: `task_context` and `finish`. There is no shell, \
 file access, memory or browser; do not look for them, and never read \
 ~/{{HOME_DIR}}/history.db yourself.
-1. Call `task_context(task_id)` once with the task id named in the prompt. It \
-returns all that was known when the question was asked: status, \
-elapsed time, spend, the sub-agent tasks, the tail of the progress log, and \
-the newest transcript entries (TOOL CALL, RESULT, OUTPUT, ASSISTANT, THOUGHT, \
-SUMMARY, USER, ASK ANSWER, FINISH, TASK RESULT), oldest first. Its "Now" line \
-is the instant your estimate counts from.
-2. Call `finish` with the answer as one HTML paragraph (`<p>…</p>`) that ends \
-with the time-left sentence.
+1. The prompt ends with the TASK CONTEXT of the task it names: all that was \
+known when the question was asked: status, elapsed time, spend, the sub-agent \
+tasks, the tail of the progress log, and the newest transcript entries (TOOL \
+CALL, RESULT, OUTPUT, ASSISTANT, THOUGHT, SUMMARY, USER, ASK ANSWER, FINISH, \
+TASK RESULT), oldest first. Its "Now" line is the instant your estimate counts \
+from. Only when the prompt has no TASK CONTEXT, call `task_context(task_id)` \
+once with the task id named in the prompt; it returns the same text.
+2. Call `finish` at once with the answer as one HTML paragraph (`<p>…</p>`) \
+that ends with the time-left sentence.
 
 ## How to write the answer
 - Two or three sentences, as a colleague who watched the task would put it. \
@@ -214,6 +216,38 @@ READ_FIRST = (
 )
 """What the agent is told, once, when it states an estimate of a task it has not looked at."""
 
+EFFORT = "low"
+"""The reasoning effort the agent answers at (the ``run_effort`` of its model configuration).
+
+Measured on 2026-12-17 by replaying moments of the judge's dev side, each on the model
+of its task: with two model calls at the task's own effort (up to ``max``) a run took
+31.6 s on average and 78 s at the slowest tenth; with one call (the context in the
+prompt) at ``low``, 6.5 s and 9.3 s, for half the cost.  On 100 moments the corrected
+estimates were as far off either way (mean log error 0.793 and 0.791).
+"""
+
+SPEED = "fast"
+"""The speed the agent is served at (the ``run_speed`` of its model configuration).
+
+``"fast"`` asks the provider for its faster serving of the same model, where it has
+one (the Anthropic API's fast mode, OpenRouter's fast service tier), at about twice
+the price of a call; a model without one answers as before.  At :data:`EFFORT` the
+Claude models of the measured runs wrote the answer with no reasoning tokens before
+it, so what was left of a run's time was the time the provider takes to write it.
+
+Measured on 2026-12-17 on the moments of :data:`EFFORT`, one run after another: 3.5
+to 3.8 s on average and 4.7 to 5.8 s at the slowest tenth, for what the two calls it
+replaces cost; on 40 moments of the judge's held-out side 3.1 s against 33.0 s.  The
+corrected estimates stayed as far off (mean log error 0.768 on the dev side, 0.826
+against 0.825 held out).  ``"standard"`` takes 5.6 to 6.7 s for half the cost.
+"""
+
+TEXT_BLOCKS = ("text", "input_text")
+"""The types of a message's text blocks: Chat Completions' and Anthropic's, the Responses API's."""
+
+CONTEXT_HEADING = "\n\nTASK CONTEXT\n\n"
+"""What separates the prompt from the task context :meth:`EtaSea.llm_call_hook` adds to it."""
+
 _TASK_ID = re.compile(r"\b[0-9a-f]{32}\b")
 
 
@@ -229,23 +263,37 @@ class EtaSea(WorkerSea):
     reminded = False
     """Whether the run's agent has been told to read the task first (:data:`READ_FIRST`)."""
 
+    optional_hooks = ("llm_call_hook", "tool_call_hook")
+    """Both hooks add to the answer and guard nothing: without the first the agent calls
+    ``task_context`` itself, without the second its estimate stands uncorrected."""
+
     def description(self) -> str:
         """Return the one-sentence help text shown by ``/eta help``."""
         return (
             "Estimates how long a running task still needs, as a range and a most likely "
             "time corrected by how its earlier estimates of finished tasks turned out, "
             "without editing files, running commands or using the internet: `/eta <task id>`. "
-            "The task-info panel of a running task shows this estimate."
+            "A running task shows this estimate in its Live card and, with compact mode "
+            "off, in its Task Info line."
         )
 
     def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
-        """Configure the answering session: a worker with no built-in tools.
+        """Configure the answering session: a worker with no built-in tools, at low effort.
 
         As for ``/ask``: the task still runs in the same working tree,
         so the ``none`` tool profile keeps every built-in tool but
         ``finish`` out, and it is ``locked`` against a caller's override.
+        The model (the task's own unless a caller names one) answers at
+        :data:`EFFORT`, when it takes a reasoning effort, at
+        :data:`SPEED`, where its provider serves it faster, and without
+        the prompt cache: a run of one model call never reads what it
+        would pay to write (12% of the cost of 200 replayed runs).
         """
-        return settings | {"tool_profile": "none", "locked": ["tool_profile"]}
+        return settings | {
+            "tool_profile": "none",
+            "locked": ["tool_profile"],
+            "model_config": {"run_effort": EFFORT, "run_speed": SPEED, "enable_cache": False},
+        }
 
     def prompt(self, task: str) -> str:
         """Return :data:`QUESTION` about the task and the instant *task* names.
@@ -347,13 +395,52 @@ class EtaSea(WorkerSea):
         self.task_id = task_id
         return context(task_id, as_of_ms=round(self.as_of * 1000))
 
+    def llm_call_hook(self, new_messages: list[Any]) -> list[Any]:
+        """Add the task context to the prompt, so that one model call answers.
+
+        The first call's user message names its target last (the
+        daemon has filled in the ``{task_id}`` of a bare ``/eta``):
+        that message gets :data:`CONTEXT_HEADING` and what
+        :meth:`task_context` returns for the target (a text appended to
+        a text content; to a list of blocks, a block of the type of its
+        text blocks: ``text``, or the Responses API's ``input_text``), and
+        the agent can call ``finish`` at once instead of asking for the
+        context first, a whole model round trip.  Later calls, and a
+        first message with no target, are sent as they are; the
+        ``task_context`` tool still serves the latter.
+
+        Args:
+            new_messages: The messages the next model call adds.
+
+        Returns:
+            *new_messages*, the prompt's message with the context added.
+        """
+        if self.task_id:
+            return new_messages
+        for index, message in enumerate(new_messages):
+            if message.get("role") != "user":
+                continue
+            content = message.get("content")
+            named = eta_observations.TARGET.findall(_text_of(content))
+            if named:
+                added = CONTEXT_HEADING + self.task_context(named[-1][0])
+                return [
+                    *new_messages[:index],
+                    {**message, "content": _with_text(content, added)},
+                    *new_messages[index + 1:],
+                ]
+        return new_messages
+
     def corrected(self, task_id: str, as_of: float, agent: TimeLeft) -> TimeLeft:
         """Return *agent*, the answering agent's estimate for *task_id*, as the history corrects it.
 
         The correction is :meth:`calibrate`'s, given what is known about
         this estimate and every scored estimate of a task that had ended
-        by *as_of*.  The agent's own estimate is returned for a task the
-        history does not hold and when the correction is no estimate
+        by *as_of*, among those of the user this run is for
+        (``kiss.server.access.caller_rows_sql``): how long the tasks of
+        somebody else took corrects nothing here.  The agent's own
+        estimate is returned for a task the history does not hold and
+        when the correction is no estimate
         (:func:`~kiss.agents.sorcar.time_left.is_estimate`), as the
         judge's backtest counts it.
 
@@ -362,7 +449,9 @@ class EtaSea(WorkerSea):
             as_of: When the estimate was asked for (epoch seconds).
             agent: The estimate the agent stated.
         """
-        made = eta_observations.predictions()
+        from kiss.server import access
+
+        made = eta_observations.predictions(own=access.caller_rows_sql())
         known = eta_observations.query(made, task_id, as_of, agent)
         if known is None:
             return agent
@@ -468,3 +557,32 @@ def _quantile(values: np.ndarray, weights: np.ndarray, share: float) -> float:
     order = np.argsort(values)
     reached = np.cumsum(weights[order])
     return float(values[order][np.searchsorted(reached, share * reached[-1])])
+
+
+def _text_blocks(content: Any) -> list[dict[str, Any]]:
+    """Return the text blocks of a message's *content*; none unless it is a list of blocks."""
+    if not isinstance(content, list):
+        return []
+    return [
+        block for block in content
+        if isinstance(block, dict) and block.get("type") in TEXT_BLOCKS
+    ]
+
+
+def _text_of(content: Any) -> str:
+    """Return the text of a message's *content*: a text, or the text blocks of a list of blocks."""
+    if isinstance(content, str):
+        return content
+    return "".join(str(block.get("text", "")) for block in _text_blocks(content))
+
+
+def _with_text(content: Any, added: str) -> Any:
+    """Return a message's *content* that holds text, with the text *added* at its end.
+
+    A text gets it appended; a list of blocks gets one more block, of
+    the type of its text blocks (a Responses API request takes no
+    ``text`` block among its ``input_text`` ones).
+    """
+    if isinstance(content, str):
+        return content + added
+    return [*content, {"type": _text_blocks(content)[-1]["type"], "text": added}]

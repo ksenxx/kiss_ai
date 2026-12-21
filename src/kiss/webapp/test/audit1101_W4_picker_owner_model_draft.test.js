@@ -289,7 +289,9 @@ async function main() {
     api.switchToTab(view);
     const drop = new win.Event('drop', {bubbles: true, cancelable: true});
     drop.dataTransfer = {
+      types: ['Files'],
       files: [new win.File(['bytes'], 'dropped.pdf', {type: 'application/pdf'})],
+      getData: () => '',
     };
     byId(win, 'input-container').dispatchEvent(drop);
     await readsSettled(page);

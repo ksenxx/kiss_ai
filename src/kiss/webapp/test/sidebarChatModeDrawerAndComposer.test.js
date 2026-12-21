@@ -7,17 +7,18 @@
 // (media/chat.html + media/main.js with body.remote-chat and a
 // `(min-width: 900px)` media query that does not match):
 //
-// * the task-info panel is a right-hand drawer: the toggle / close
-//   button / backdrop / Escape flows work, the closed drawer is inert,
-//   and the 5s getTaskUpdate poll runs only while the drawer is open
-//   and a task runs; the #meta-info refresh button posts a
-//   getTaskUpdate with refresh:true and mirrors the agent's running
-//   state.  A window of this size starts a task in compact mode,
-//   whose Live card tells the progress in the transcript
-//   (compactMode.test.js): the drawer tells it for a task the reader
-//   took out of the mode, as these tests do;
+// * the side panel is a right-hand drawer: the toggle / close
+//   button / Escape flows work and the closed drawer is inert.  The
+//   drawer has no part in the task update: the 5s getTaskUpdate poll
+//   runs only while the Task Info line of the running task stands
+//   open in the chat, whatever the drawer does, and the #meta-info
+//   refresh button of that line posts a getTaskUpdate with
+//   refresh:true.  A window of this size starts a task in compact
+//   mode, whose Live card tells the progress in the transcript
+//   (compactMode.test.js): the Task Info line tells it for a task
+//   the reader took out of the mode, as these tests do;
 // * on a desktop-sized window the burger and the drawer toggle go
-//   (remote-codex.css): the history sidebar and the task-info panel
+//   (remote-codex.css): the history sidebar and the side panel
 //   are docked;
 // * a history row click switches to the chat's tab, resumes the chat
 //   in a fresh tab, or shows the task text read-only;
@@ -48,7 +49,6 @@ const {makeRunner} = require('./ui_antipattern_harness');
 const {
   POLL_MS,
   drawerOpen,
-  overlayOpen,
   pollCount,
   lastPoll,
   replyToPoll,
@@ -87,7 +87,7 @@ function makePage(desktop = false, voice = null) {
         win.__VOICE__ = Object.assign({}, VOICE_CFG);
         win.localStorage.setItem('kissVoiceEnabled', '1');
       }
-      // A phone-sized window (no media query matches, so the task-info
+      // A phone-sized window (no media query matches, so the side
       // panel is a drawer and the history sidebar slides in from the
       // burger), or a desktop-sized one when *desktop* is true.
       fakeMatchMedia(win, desktop);
@@ -125,7 +125,28 @@ function showHistory(win, posted, sessions) {
 }
 
 /**
- * The computed `display` of the burger and the task-info drawer toggle
+ * A task starts in the chat on screen as the daemon announces it: the
+ * running status, the task's text and the `clear` that opens its
+ * transcript.  A phone starts it in compact mode; the reader turns the
+ * mode off for it from the "..." menu, so its progress shows in its
+ * Task Info line.
+ */
+function startTaskOutOfCompactMode(win) {
+  send(win, {type: 'status', running: true});
+  send(win, {type: 'setTaskText', text: 'do something'});
+  send(win, {type: 'clear', chat_id: 'chat-1'});
+  click(win, byId(win, 'compact-btn'));
+}
+
+/** Click the header of the Task Info line of the task on screen. */
+function clickTaskInfo(win) {
+  const hdr = win.document.querySelector('#output > #task-info > .tc-h');
+  assert.ok(hdr, 'the Task Info line stands in the chat');
+  click(win, hdr);
+}
+
+/**
+ * The computed `display` of the burger and the side panel's drawer toggle
  * on a desktop- or phone-sized window styled by main.css and
  * remote-codex.css.  jsdom never matches a width media feature, so the
  * desktop window installs remote-codex.css's `(width >= 900px)` block
@@ -189,7 +210,7 @@ function registryLists(win, ids) {
 async function main() {
   await test(
     'a desktop-sized window hides the burger and the drawer toggle ' +
-      '(remote-codex.css): the sidebar and the task-info panel are docked',
+      '(remote-codex.css): the sidebar and the side panel are docked',
     () => {
       assert.deepStrictEqual(
         burgerAndToggleDisplay(true),
@@ -202,8 +223,8 @@ async function main() {
   );
 
   await test(
-    'the drawer opens/closes from the button, close button, backdrop ' +
-      'and Escape; closed it is inert',
+    'the drawer opens/closes from the button, close button and Escape; ' +
+      'closed it is inert',
     () => {
       const {win} = makePage();
       const btn = win.document.getElementById('meta-drawer-btn');
@@ -228,12 +249,10 @@ async function main() {
       );
       click(win, byId(win, 'meta-drawer-btn'));
       assert.ok(drawerOpen(win), 'button opens the drawer');
-      assert.ok(overlayOpen(win), 'the backdrop opens with the drawer');
       assert.strictEqual(btn.getAttribute('aria-expanded'), 'true');
       assert.ok(!panel.hasAttribute('inert'), 'an open drawer is usable');
       click(win, byId(win, 'meta-close'));
       assert.ok(!drawerOpen(win), 'the close button dismisses the drawer');
-      assert.ok(!overlayOpen(win));
       assert.strictEqual(btn.getAttribute('aria-expanded'), 'false');
       assert.ok(
         panel.hasAttribute('inert'),
@@ -241,10 +260,6 @@ async function main() {
       );
       click(win, byId(win, 'meta-drawer-btn'));
       assert.ok(drawerOpen(win));
-      click(win, byId(win, 'meta-overlay'));
-      assert.ok(!drawerOpen(win), 'the backdrop dismisses the drawer');
-      assert.ok(!overlayOpen(win));
-      click(win, byId(win, 'meta-drawer-btn'));
       win.document.dispatchEvent(
         new win.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}),
       );
@@ -253,8 +268,9 @@ async function main() {
   );
 
   await test(
-    'getTaskUpdate polls every 5s only while the drawer is open and a ' +
-      'task runs, and the reply renders in the drawer',
+    'getTaskUpdate polls every 5s only while the Task Info line is open ' +
+      'and a task runs, whatever the drawer does, and the reply renders ' +
+      'in the line',
     () => {
       const wv = makePage();
       const win = wv.win;
@@ -268,12 +284,22 @@ async function main() {
       wv.tick(POLL_MS * 2);
       assert.strictEqual(pollCount(wv), 0, 'no task, no poll');
       click(win, byId(win, 'meta-close'));
-      click(win, byId(win, 'compact-btn'));
-      send(win, {type: 'status', running: true});
+      startTaskOutOfCompactMode(win);
+      // What compact mode's Live card asked for before the reader
+      // turned the mode off is not counted here.
+      const start = pollCount(wv);
       wv.tick(POLL_MS * 2);
-      assert.strictEqual(pollCount(wv), 0, 'a closed drawer must not poll');
+      assert.strictEqual(pollCount(wv), start, 'a folded line must not poll');
       click(win, byId(win, 'meta-drawer-btn'));
-      assert.strictEqual(pollCount(wv), 1, 'opening the drawer polls at once');
+      wv.tick(POLL_MS * 2);
+      assert.strictEqual(pollCount(wv), start, 'the open drawer polls nothing');
+      assert.ok(
+        !wv.intervals.some(iv => iv.ms === POLL_MS),
+        'and starts no poll timer',
+      );
+      click(win, byId(win, 'meta-close'));
+      clickTaskInfo(win);
+      assert.strictEqual(pollCount(wv), start + 1, 'opening it polls at once');
       assert.ok(
         wv.intervals.some(iv => iv.ms === POLL_MS),
         'the poll timer ticks every 5000 ms',
@@ -281,13 +307,13 @@ async function main() {
       const poll = lastPoll(wv);
       assert.ok(poll.tabId, 'the poll targets the visible chat tab');
       wv.tick(POLL_MS - 1);
-      assert.strictEqual(pollCount(wv), 1, 'no poll before the interval');
+      assert.strictEqual(pollCount(wv), start + 1, 'no poll before 5000 ms');
       wv.tick(1);
-      assert.strictEqual(pollCount(wv), 2, 'the timer polls at 5000 ms');
+      assert.strictEqual(pollCount(wv), start + 2, 'the timer polls at 5 s');
 
       // The poll's shape and the reply handling (sig, unchanged,
       // sanitising, exists:false, the refresh button) are the same code
-      // as on the docked panel: remoteMetaPanelInfo.test.js.
+      // as on the desktop page: remoteMetaPanelInfo.test.js.
       replyToPoll(win, poll, {
         sig: '5:9',
         content: 'working on **it**\n',
@@ -299,32 +325,55 @@ async function main() {
       assert.ok(info.classList.contains('visible'));
       assert.ok(
         content.innerHTML.includes('<strong>it</strong>'),
-        'the report renders in the drawer',
+        'the report renders',
+      );
+      assert.ok(
+        byId(win, 'task-info').contains(content),
+        'in the Task Info line of the chat',
+      );
+      assert.ok(
+        !byId(win, 'meta-panel').contains(content),
+        'which is no part of the drawer',
       );
 
+      // The drawer opens and closes over a line that goes on polling.
+      click(win, byId(win, 'meta-drawer-btn'));
+      wv.tick(POLL_MS);
       click(win, byId(win, 'meta-close'));
+      wv.tick(POLL_MS);
+      assert.strictEqual(
+        pollCount(wv),
+        start + 4,
+        'the drawer neither stops the poll nor adds one',
+      );
+
+      clickTaskInfo(win);
       const count = pollCount(wv);
       wv.tick(POLL_MS * 3);
       assert.strictEqual(
         pollCount(wv),
         count,
-        'closing the drawer stops the poll',
+        'folding the line stops the poll',
       );
       assert.ok(!wv.intervals.some(iv => iv.ms === POLL_MS));
     },
   );
 
-  await test('the refresh button in the drawer posts getTaskUpdate refresh:true', () => {
+  await test('the refresh button of the Task Info line posts getTaskUpdate refresh:true', () => {
     const wv = makePage();
     const win = wv.win;
-    click(win, byId(win, 'compact-btn'));
-    send(win, {type: 'status', running: true});
-    click(win, byId(win, 'meta-drawer-btn'));
+    startTaskOutOfCompactMode(win);
+    clickTaskInfo(win);
     const btn = win.document.getElementById('meta-info-refresh');
     assert.strictEqual(
+      btn.parentElement.id,
+      'meta-info',
+      'the button sits in the progress block',
+    );
+    assert.strictEqual(
       btn.parentElement.parentElement.id,
-      'meta-section-info',
-      'the button sits in the Task Info header',
+      'task-info-body',
+      'which the Task Info line opens to',
     );
     // It comes with the task's progress: the first reply shows it.
     assert.strictEqual(btn.hidden, true, 'no progress yet: no button');

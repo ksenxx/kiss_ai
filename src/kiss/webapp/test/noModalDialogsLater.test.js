@@ -10,8 +10,9 @@
 // each by the control that opens it.  Each is inline (assertInline): on
 // show where it was asked for, with no dialog in the page, no layer
 // over the window, the text box of the chat in reach, and Tab free to
-// leave it at either end.  The one layer the page has, the dimming
-// behind the drawer of a phone, is seen as one.
+// leave it at either end.  The page has no such layer, not even on a
+// phone, whose chats are a card with no dimming behind it; one that a
+// page does have is seen.
 //
 // The sources are then read, so that none can be built again: no script
 // of the app calls alert, confirm, prompt or .showModal(, sets
@@ -98,6 +99,8 @@ async function main() {
     const pane = h.byId(win, 'meta-machines-pane');
     const row = pane.querySelector('.machines-row[data-machine="vm"]');
     const press = act => h.click(win, row.querySelector(`[data-act="${act}"]`));
+    // Rename and Reboot are under the row's line: unfold it.
+    press('more');
     press('rename');
     const name = row.querySelector('.machines-rename-input');
     assertInline(page, 'the new name of a machine', name, row);
@@ -116,11 +119,16 @@ async function main() {
     );
   });
 
-  await test('a layer over the window is seen where the page has one: the dimming behind the drawer of a phone', () => {
+  await test('a layer over the window is seen where a page has one; the chats of a phone have no dimming behind them', () => {
     const {win} = makeLaterPage(false);
-    assert.deepStrictEqual(layersOver(win), []);
     h.click(win, h.byId(win, 'menu-btn'));
-    assert.deepStrictEqual(layersOver(win), ['sidebar-overlay']);
+    assert.ok(h.byId(win, 'sidebar').classList.contains('open'));
+    assert.deepStrictEqual(layersOver(win), []);
+    const dimming = win.document.createElement('div');
+    dimming.id = 'dimming';
+    dimming.style.cssText = 'position: fixed; top: 0; right: 0; bottom: 0; left: 0';
+    win.document.body.appendChild(dimming);
+    assert.deepStrictEqual(layersOver(win), ['dimming']);
   });
 
   await test('no script of the app asks a native dialog or builds a modal one', () => {

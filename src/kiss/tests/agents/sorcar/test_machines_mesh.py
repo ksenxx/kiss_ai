@@ -1459,9 +1459,13 @@ def test_an_entry_of_an_older_version_enrols_over_ssh_at_its_first_use(
 def test_a_machine_added_over_ssh_joins_the_mesh_and_answers_for_the_users(
     home: Path, daemon: Daemons, sshd: Sshds,
 ) -> None:
-    """A adds B by password and C over ssh: C dials B, B dials C, and C refuses A's owner."""
+    """A adds B by password and C over ssh: C dials B, B dials C, and C refuses A's owner.
+
+    B and C are machines of one account: the list of a machine has, for its owner, the
+    machines that let that owner sign in.
+    """
     sign_in(home, relay=RELAY, name="a", email=OWNER_A)
-    b, c = daemon("b", owner=OWNER_B), daemon("c", owner=OWNER_C, one_user=True)
+    b, c = daemon("b", owner=OWNER_C), daemon("c", owner=OWNER_C, one_user=True)
     mach.add_and_introduce("b", b.url, PASSWORD)
 
     added = mach.add_and_introduce(

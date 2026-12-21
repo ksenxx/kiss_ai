@@ -2,14 +2,14 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Served page + real Chromium: the High contrast palettes and the phone chat header.
+"""Served page + real Chromium: the High contrast palettes and the strip on a phone.
 
 * The Chats strip's High contrast button paints the dark palette at
   full contrast on the dark theme (black canvas, white text, white
   primary button) and the light palette at full contrast on the light
   theme (white canvas, black text, black primary button); a second
-  press restores the standard palettes (``#fafafa`` canvas with a
-  ``#191919`` button, ``#0b0b0b`` canvas with an ``#efefef`` button),
+  press restores the standard palettes (``#f8fafc`` canvas with a
+  ``#1f6fe5`` button, ``#0b0f14`` canvas with an ``#4d9fff`` button),
   and the button keeps its name.  The page inlines the palette block
   once.
 * In each of the four palettes the coloured text of a tool card (a
@@ -19,17 +19,19 @@
 * A failure keeps its red: the label of a failed ``/ask`` answer is
   the failure colour, and a failed result inside its tool call has the
   wash of a failed result that stands alone.
-* At a phone width both chat-header drop-downs (machine, working
-  directory) share ONE row whatever their lengths: a machine name that
-  fits in its half of the row is shown whole and the directory takes
-  the rest, two long names halve the row, and what does not fit is cut
-  with an ellipsis: a machine name loses its end, a directory its
-  beginning (the last folder stays in view).  Each name's down chevron
-  follows it directly.
-* At a phone width the drop-downs head the window, clear of its top
-  edge, and the tab row (shown once the chat has a sub-agent's tab
-  beside it) stands under them, as it does in a wide window, where the
-  drop-downs lie against the window's top edge.
+* At a phone width both drop-downs of the strip along the bottom of
+  the window (machine, working directory) share ONE row whatever their
+  lengths: a machine name that fits in its half of the row is shown
+  whole and the directory takes the rest, two long names halve the
+  row, and what does not fit is cut with an ellipsis: a machine name
+  loses its end, a directory its beginning (the last folder stays in
+  view).  Each name's down chevron follows it directly.
+* At a phone width the strip is the last thing in the window, from
+  edge to edge, and the tab row (shown once the chat has a sub-agent's
+  tab beside it) heads the window, clear of its top edge, with the
+  transcript right under it.  In a wide window the tab row stands
+  under the grip of the chat pane, which lies against the window's top
+  edge, and the strip lies along the window's bottom edge as well.
 """
 
 from __future__ import annotations
@@ -66,9 +68,8 @@ _PROBE_JS = """() => {
   };
 }"""
 
-_HEADER_JS = """() => {
-  const header = document.getElementById('chat-header');
-  const h = header.getBoundingClientRect();
+_STRIP_JS = """() => {
+  const s = document.getElementById('bottom-strip').getBoundingClientRect();
   // Whether the characters [from, to) of the label's text lie inside
   // the label's box: a cut label clips the others behind its ellipsis.
   const inside = (label, from, to) => {
@@ -80,10 +81,11 @@ _HEADER_JS = """() => {
     const l = label.getBoundingClientRect();
     return r.width > 0 && r.left >= l.left - 1 && r.right <= l.right + 1;
   };
+  // A drop-down is measured by its button, which shows the name.
   const box = id => {
-    const select = document.getElementById(id);
-    const label = select.previousElementSibling;
-    const r = select.getBoundingClientRect();
+    const button = document.querySelector('#' + id + '-wrap .strip-select-btn');
+    const label = button.querySelector('.strip-select-label');
+    const r = button.getBoundingClientRect();
     const n = label.textContent.length;
     return {left: r.left, right: r.right, top: r.top, width: r.width,
             shown: label.textContent, cut: label.scrollWidth > label.clientWidth,
@@ -93,19 +95,19 @@ _HEADER_JS = """() => {
   };
   return {
     viewport: window.innerWidth,
-    header: {top: h.top, height: h.height, width: h.width},
+    strip: {left: s.left, right: s.right, bottom: s.bottom, height: s.height},
     machine: box('chat-machine'),
     workdir: box('chat-workdir'),
   };
 }"""
 
 # Names the machine and a long working directory the way the daemon
-# does (a ``configData`` frame) and measures the chat header in the same
+# does (a ``configData`` frame) and measures the strip in the same
 # task.  The page repaints both drop-downs when a daemon reply such as
 # ``machines`` arrives, so a measurement taken by a later ``evaluate``
 # can see the daemon's own names instead of these.
 _LONG_DIR = "/home/someone/projects/a-very-long-directory-name/deeper"
-_PHONE_HEADER_JS = (
+_PHONE_STRIP_JS = (
     """machine => {
   const dir = '"""
     + _LONG_DIR
@@ -114,7 +116,7 @@ _PHONE_HEADER_JS = (
     type: 'configData', machine,
     config: {work_dir: dir, recent_work_dirs: [{path: dir, ts: 1}]}}}));
   return ("""
-    + _HEADER_JS
+    + _STRIP_JS
     + """)();
 }"""
 )
@@ -127,15 +129,15 @@ _OPEN_SUBAGENT_JS = """() => {
     type: 'openSubagentTab', tab_id: 'sub-1', description: 'A sub-agent',
     parent_tab_id: window._testApi.getActiveTabId()}}));
 }"""
-# Where the tab row and the drop-downs' row lie in the window.
+# Where the tab row, the transcript and the strip lie in the window.
 _ROWS_JS = """() => {
   const box = id => {
     const r = document.getElementById(id).getBoundingClientRect();
     return {top: r.top, bottom: r.bottom, height: r.height};
   };
   const grip = document.querySelector('.pane-grip[data-pane="chat"]').getBoundingClientRect();
-  return {tabs: box('tab-bar'), header: box('chat-header'), app: box('app'),
-          grip: [grip.top, grip.bottom], viewport: window.innerHeight};
+  return {tabs: box('tab-bar'), output: box('output'), strip: box('bottom-strip'),
+          app: box('app'), grip: [grip.top, grip.bottom], viewport: window.innerHeight};
 }"""
 
 # One Bash call and one Edit call with their cards opened (the coloured
@@ -232,7 +234,7 @@ def _press_strip_button(page, button_id: str) -> None:
 
 
 @pytest.mark.timeout(180)
-def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
+def test_live_contrast_toggle_and_phone_strip(tmp_path: Path) -> None:
     ready = threading.Event()
     done = threading.Event()
     state: dict[str, object] = {}
@@ -257,7 +259,7 @@ def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
                 page.evaluate(_HIDE_AUTH_JS)
                 page.wait_for_function(
                     "() => getComputedStyle(document.getElementById('send-btn'))"
-                    ".backgroundColor === 'rgb(25, 25, 25)'",
+                    ".backgroundColor === 'rgb(31, 111, 229)'",
                     timeout=10000,
                 )
                 low_light = page.evaluate(_PROBE_JS)
@@ -283,7 +285,7 @@ def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
                 _press_strip_button(page, "contrast-btn")
                 page.wait_for_function(
                     "() => getComputedStyle(document.getElementById('send-btn'))"
-                    ".backgroundColor === 'rgb(239, 239, 239)'",
+                    ".backgroundColor === 'rgb(77, 159, 255)'",
                     timeout=10000,
                 )
                 low_dark = page.evaluate(_PROBE_JS)
@@ -296,10 +298,15 @@ def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
                 # The phone layout: the machine name and the directory
                 # share one row, a short name as much as a long one.
                 page.set_viewport_size({"width": 390, "height": 844})
-                short_name = page.evaluate(_PHONE_HEADER_JS, "koushik-sorcar")
+                # The style sheet follows the width at once; the page
+                # itself a frame later, on its media query's change.
+                page.wait_for_function(
+                    "() => !document.body.classList.contains('remote-desktop')"
+                )
+                short_name = page.evaluate(_PHONE_STRIP_JS, "koushik-sorcar")
                 phone_chevrons = page.evaluate(_CHEVRONS_JS)
                 long_name = page.evaluate(
-                    _PHONE_HEADER_JS, "a-machine-with-a-very-long-registered-name-indeed"
+                    _PHONE_STRIP_JS, "a-machine-with-a-very-long-registered-name-indeed"
                 )
                 page.evaluate(_OPEN_SUBAGENT_JS)
                 page.wait_for_function(
@@ -321,10 +328,10 @@ def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
     assert low_light["light"] and not low_light["high"], low_light
     assert low_light["contrastLabel"] == "High contrast", low_light
     assert low_light["themeLabel"] == "Dark mode", low_light
-    # The standard light palette: #fafafa canvas, #0b0b0b text, #191919 button.
-    assert low_light["bodyBg"] == "rgb(250, 250, 250)", low_light
-    assert low_light["bodyFg"] == "rgb(11, 11, 11)", low_light
-    assert low_light["send"] == "rgb(25, 25, 25)", low_light
+    # The standard light palette: #f8fafc canvas, #0b0f14 text, #1f6fe5 button.
+    assert low_light["bodyBg"] == "rgb(248, 250, 252)", low_light
+    assert low_light["bodyFg"] == "rgb(11, 15, 20)", low_light
+    assert low_light["send"] == "rgb(31, 111, 229)", low_light
 
     # Light high contrast: white canvas, black text, black button.
     assert high_light["light"] and high_light["high"], high_light
@@ -340,12 +347,12 @@ def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
     assert high_dark["bodyFg"] == "rgb(255, 255, 255)", high_dark
     assert high_dark["send"] == "rgb(255, 255, 255)", high_dark
 
-    # Low contrast again restores the standard dark palette: #0b0b0b
-    # canvas, #f0efec text, #efefef button.
+    # Low contrast again restores the standard dark palette: #0b0f14
+    # canvas, #e7edf3 text, #4d9fff button.
     assert not low_dark["light"] and not low_dark["high"], low_dark
-    assert low_dark["bodyBg"] == "rgb(11, 11, 11)", low_dark
-    assert low_dark["bodyFg"] == "rgb(240, 239, 236)", low_dark
-    assert low_dark["send"] == "rgb(239, 239, 239)", low_dark
+    assert low_dark["bodyBg"] == "rgb(11, 15, 20)", low_dark
+    assert low_dark["bodyFg"] == "rgb(231, 237, 243)", low_dark
+    assert low_dark["send"] == "rgb(77, 159, 255)", low_dark
     assert stored == ["dark", "low"], stored
     assert not any(low_text.values()), f"text under 4.5:1: {low_text}"
 
@@ -382,21 +389,27 @@ def test_live_contrast_toggle_and_phone_header(tmp_path: Path) -> None:
     assert long_name["machine"]["width"] == pytest.approx(
         long_name["workdir"]["width"], abs=1
     ), long_name
-    assert long_name["header"]["height"] == short_name["header"]["height"], (
+    assert long_name["strip"]["height"] == short_name["strip"]["height"], (
         short_name,
         long_name,
     )
 
-    # The phone layout: the drop-downs head the window, 12px clear of
-    # its top edge, and the tab row stands under them; the page still
-    # ends at the window's bottom.
-    assert short_name["header"]["top"] == 12 == long_name["header"]["top"], short_name
-    assert phone_rows["header"]["top"] == 12, phone_rows
+    # The phone layout: the strip is the last thing in the window, from
+    # its left edge to its right one; the tab row heads the window,
+    # 12px clear of its top edge, and the transcript stands under it;
+    # the page still ends at the window's bottom.
+    for shot in (short_name, long_name):
+        assert shot["strip"]["bottom"] == 844, shot
+        assert (shot["strip"]["left"], shot["strip"]["right"]) == (0, 390), shot
+    assert phone_rows["strip"]["bottom"] == 844, phone_rows
+    assert phone_rows["tabs"]["top"] == 12, phone_rows
     assert phone_rows["tabs"]["height"] > 0, phone_rows
-    assert phone_rows["tabs"]["top"] == phone_rows["header"]["bottom"], phone_rows
+    assert phone_rows["output"]["top"] == phone_rows["tabs"]["bottom"], phone_rows
     assert phone_rows["app"]["bottom"] == phone_rows["viewport"] == 844, phone_rows
-    # A wide window has the same two rows under the grip of the chat
-    # pane, which lies against the window's top edge.
+    # A wide window has the tab row and the transcript under the grip
+    # of the chat pane, which lies against the window's top edge, and
+    # the strip along the window's bottom edge.
     assert wide_rows["grip"][0] == wide_rows["app"]["top"] == 0, wide_rows
-    assert wide_rows["header"]["top"] == wide_rows["grip"][1] > 0, wide_rows
-    assert wide_rows["tabs"]["top"] == wide_rows["header"]["bottom"], wide_rows
+    assert wide_rows["tabs"]["top"] == wide_rows["grip"][1] > 0, wide_rows
+    assert wide_rows["output"]["top"] == wide_rows["tabs"]["bottom"], wide_rows
+    assert wide_rows["strip"]["bottom"] == wide_rows["viewport"] == 900, wide_rows

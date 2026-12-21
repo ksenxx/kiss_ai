@@ -422,6 +422,27 @@ def test_due_access_token_is_refreshed_and_a_refused_refresh_reads_expired(
     assert go.is_connected("gmail")
 
 
+def test_a_record_without_a_client_secret_is_refreshed_without_one(api: GoogleServer) -> None:
+    """A sign-in whose record names no secret is renewed with its refresh token and client alone.
+
+    Such a record is what a sign-in made at KISS Connect leaves here.  Its token endpoint
+    is KISS Connect, which keeps the secret of its OAuth app and renews for a machine that
+    shows the token it issued (the private package stores the record, and its own test
+    renews there).  Google itself, asked so, says what it misses.
+    """
+    api.expires_in = 1
+    sign_in(api, "gmail")
+    record = read_json(_record("gmail"))
+    del record["client_secret"]
+    _record("gmail").write_text(json.dumps(record))
+    with pytest.raises(go.SignInExpiredError, match="client_secret is missing"):
+        go.GoogleSession("gmail").get(_PROFILE)
+    (refresh,) = api.token_requests("refresh_token")
+    assert refresh == {
+        "grant_type": "refresh_token", "refresh_token": REFRESH_TOKEN, "client_id": CLIENT_ID,
+    }
+
+
 def test_a_refresh_another_process_just_did_is_not_repeated(google: GoogleServer) -> None:
     """A refresher that waited for the record's lock uses the token the holder stored."""
     google.expires_in = 1

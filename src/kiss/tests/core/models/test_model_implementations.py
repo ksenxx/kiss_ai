@@ -351,11 +351,12 @@ class TestCachePricing:
             assert d.cache_read_price_per_1M is not None
             assert 0 < d.cache_read_price_per_1M < cap
             assert d.cache_write_price_per_1M is None
-        # Same for Qwen: the 2026-10-13 catalog sync dropped the
-        # cache-write price OpenRouter no longer publishes for this model.
+        # Qwen: OpenRouter publishes a cache-write price for this model again
+        # since the 2026-12-18 refresh ($2.50 on $2.00 input; the 2026-10-13
+        # sync had dropped it), stored verbatim like the read price.
         q = MODEL_INFO["openrouter/qwen/qwen3.8-max-0902"]
         assert q.cache_read_price_per_1M == pytest.approx(0.25)
-        assert q.cache_write_price_per_1M is None
+        assert q.cache_write_price_per_1M == pytest.approx(2.5)
         # qwen3.7-plus became a multi-provider average in the 2026-12-11
         # refresh (0.064 on 0.32 -> 0.0448 on 0.2208): the discount is pinned.
         p = MODEL_INFO["openrouter/qwen/qwen3.7-plus"]

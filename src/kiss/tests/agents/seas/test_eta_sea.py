@@ -17,7 +17,7 @@ real agent runs against the scripted local model server.  What is pinned:
    read are refused once a run; every other call is left alone.
 6. ``corrected`` and ``calibrate``: the prior line without history,
    then the scored estimates of the tasks that had ended by then.
-7. A task-info panel update (``run_task_update_sea``) is such a run,
+7. A Task Info line update (``run_task_update_sea``) is such a run,
    reminder included, and ``eta_observations.predictions`` reads its
    estimates back.
 
@@ -29,6 +29,7 @@ reader hands the hook finite numbers only.
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from pathlib import Path
@@ -50,11 +51,14 @@ from kiss.agents.sorcar.eta_observations import (
 from kiss.agents.sorcar.persistence import _add_task, _get_db, _rw_lock
 from kiss.agents.sorcar.time_left import TimeLeft
 from kiss.core.brand import render_brand
+from kiss.core.config import DEFAULT_CONFIG
+from kiss.core.models import anthropic_model
 from kiss.core.tool_verdict import ALLOW, refuse
 from kiss.server.task_update import run_task_update_sea
 from kiss.tests.agents.seas.conftest import persist_task
 from kiss.tests.agents.seas.sea_contract import assert_worker_contract
-from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve, tool_call_body
+from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve
+from kiss.tests.core import local_anthropic_server as anthropic_server
 
 # Every test starts with an empty SEA registry and an empty task history
 # (conftest ``reset_registry`` / ``empty_history``): the correction reads
@@ -132,7 +136,12 @@ def test_eta_is_a_registered_tool_less_worker() -> None:
     assert type(loaded).__name__ == "EtaSea" and loaded.path == PREDICTOR_SCRIPT
     check = sea_commands.check_sea(PREDICTOR_SCRIPT)
     assert "/eta" in check.description and [t.__name__ for t in check.tools] == ["task_context"]
-    own = {"tool_profile": "none", "locked": ["tool_profile"]}
+    own = {
+        "tool_profile": "none", "locked": ["tool_profile"],
+        "model_config": {
+            "run_effort": eta_sea.EFFORT, "run_speed": eta_sea.SPEED, "enable_cache": False,
+        },
+    }
     assert_worker_contract(eta_sea, EtaSea(), own)
     assert EtaSea().settings({"tool_profile": "shell"}) == own
 
@@ -198,6 +207,51 @@ def test_tools_is_task_context_alone_and_forgets_the_task_of_an_earlier_run() ->
     sea.task_context(_NO_TASK)
     assert (sea.task_id, sea.reminded) == (_NO_TASK, True)
     assert sea.tools([]) == [sea.task_context] and (sea.task_id, sea.reminded) == ("", False)
+
+
+def test_llm_call_hook_adds_the_task_context_to_the_prompt_once_a_run() -> None:
+    """The first call's message naming the target gets its context; nothing else changes.
+
+    A text content gets the text appended; a list of blocks gets a block of the type of its
+    text blocks (Chat Completions' ``text``, the Responses API's ``input_text``, which must
+    not be mixed with ``text``).  Once a task is read, later calls go out as they are.
+    Every reader is asked the prompt first, as a run is: the context is then dated at the
+    instant the target names, not at the clock's.
+    """
+    task_id = persist_task("Count the stars", [], "", success=None)
+    target = target_text(task_id, time.time())
+    reader = EtaSea()
+    reader.prompt(target)
+    shown = reader.task_context(task_id)
+    system = {"role": "system", "content": f"about {target}"}
+    for content, added in (
+        (f"q {target}", f"q {target}{eta_sea.CONTEXT_HEADING}{shown}"),
+        (
+            [{"type": "input_text", "text": f"q {target}"}],
+            [
+                {"type": "input_text", "text": f"q {target}"},
+                {"type": "input_text", "text": eta_sea.CONTEXT_HEADING + shown},
+            ],
+        ),
+        (
+            [{"type": "image"}, {"type": "text", "text": f"q {target}"}],
+            [
+                {"type": "image"}, {"type": "text", "text": f"q {target}"},
+                {"type": "text", "text": eta_sea.CONTEXT_HEADING + shown},
+            ],
+        ),
+    ):
+        sea = EtaSea()
+        sea.tools([])
+        sea.prompt(target)
+        sent = sea.llm_call_hook([system, {"role": "user", "content": content}])
+        assert sent == [system, {"role": "user", "content": added}]
+        assert sea.task_id == task_id and "Count the stars" in shown
+        later = [{"role": "user", "content": f"again {target}"}]
+        assert sea.llm_call_hook(later) == later
+    unnamed = [{"role": "user", "content": "no target"}, {"role": "user", "content": 7}]
+    sea = EtaSea()
+    assert sea.llm_call_hook(unnamed) == unnamed and sea.task_id == ""
 
 
 def test_task_context_shows_the_task_as_it_stood_at_the_asked_instant() -> None:
@@ -427,46 +481,79 @@ def _estimate_rows(task_id: str) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def test_a_panel_update_is_an_eta_run_whose_estimate_is_corrected_and_kept(tmp_path: Path) -> None:
-    """The panel's update runs the SEA: two model calls, the corrected answer, a row to score.
+def _parent_mid_run(tmp_path: Path, model: str) -> tuple[ChatSorcarAgent, str]:
+    """Return an agent as the task runner leaves it mid-run on *model*, and its task's id.
 
-    The parent is as the task runner leaves it mid-run (a persisted row in a chat, exposed
-    through ``last_task_id``); the child inherits its model, the scripted local one.  The
-    history holds no finished task, so the correction is the prior's.  The agent of a
-    second update states its numbers before it has read the task: it is sent to read it
-    (a third model call), and its answer is corrected like the first one's.
+    A persisted row in a chat, exposed through ``last_task_id``.
     """
     parent = ChatSorcarAgent("eta-parent")
     parent.work_dir = str(tmp_path)
     task_id, chat_id = _add_task(
-        "Parent task prompt", chat_id="", extra={"model": MODEL, "work_dir": str(tmp_path)},
+        "Parent task prompt", chat_id="", extra={"model": model, "work_dir": str(tmp_path)},
     )
     parent.resume_chat_by_id(chat_id)
     with parent._task_id_lock:
         parent._last_task_id = task_id
-    read_task = tool_call_body("task_context", {"task_id": task_id}, prompt_tokens=500)
-    script = [
-        read_task, finish_body(_ANSWER, prompt_tokens=800),
-        finish_body(_ANSWER, prompt_tokens=400), read_task, finish_body(_ANSWER, prompt_tokens=900),
-    ]
+    parent.model_name = model
+    return parent, task_id
+
+
+def test_a_panel_update_asks_at_the_seas_effort_whatever_its_task_runs_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a model that takes a reasoning effort the update is asked at the SEA's, and at its speed.
+
+    The parent's own configuration names another effort and is left as it was.
+    """
+    monkeypatch.setattr(anthropic_model, "_NO_FAST_MODE", set())
+    parent, task_id = _parent_mid_run(tmp_path, anthropic_server.MODEL)
+    parent.model_config = {"reasoning_effort": "high"}
+    answer = {"success": True, "is_continue": False, "summary_in_html": _ANSWER}
+    told = anthropic_server.tool_use_message("finish", answer, 800, "toolu_1")
+    monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "local")
+    with anthropic_server.serve([told]) as (url, requests):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+        text, _cost = run_task_update_sea(parent, task_id)
+    [asked] = [request for request in requests if request.get("stream")]
+    assert asked["output_config"]["effort"] == eta_sea.EFFORT == "low"
+    assert asked["speed"] == eta_sea.SPEED == "fast"
+    assert parent.model_config == {"reasoning_effort": "high"}
+    assert time_left.split(text).agent == _AGENT
+
+
+def test_a_panel_update_is_an_eta_run_whose_estimate_is_corrected_and_kept(tmp_path: Path) -> None:
+    """The panel's update runs the SEA: one model call, the corrected answer, a row to score.
+
+    The parent is as the task runner leaves it mid-run (:func:`_parent_mid_run`); the child
+    inherits its model, the scripted local one, and its endpoint, with the SEA's
+    ``run_effort`` and ``run_speed`` laid over it (no effort is sent: the model takes none;
+    no tier either: the endpoint is not OpenRouter).  The prompt
+    carries the task context, so the agent answers in its first call.  The history holds
+    no finished task, so the correction is the prior's.  A second update is corrected like
+    the first.
+    """
+    parent, task_id = _parent_mid_run(tmp_path, MODEL)
+    script = [finish_body(_ANSWER, prompt_tokens=800), finish_body(_ANSWER, prompt_tokens=900)]
     asked_at = instant(time.time())
     with serve(script) as (url, requests):
-        parent.model_name = MODEL
         parent.model_config = {"base_url": url, "api_key": "local"}
         text, _cost = run_task_update_sea(parent, task_id, asked_at)
         between = instant(time.time())
         reminded, _cost = run_task_update_sea(parent, task_id)
+        assert parent.model_config == {"base_url": url, "api_key": "local"}
     ended = instant(time.time())
 
     calls = [request for request in requests if request.get("tools")]
-    assert len(calls) == 2 + 3
+    assert len(calls) == 2
+    for call in calls:
+        asked = str(call["messages"])
+        assert eta_sea.CONTEXT_HEADING.strip() in asked and "Parent task prompt" in asked
+        assert "reasoning_effort" not in call and "service_tier" not in call
+        assert "run_effort" not in json.dumps(call) and "run_speed" not in json.dumps(call)
     assert text.endswith("(uncorrected estimate 5-10 min, most likely 7 min).</p>")
     read = time_left.split(text)
     assert read.content == _CONTENT and read.agent == _AGENT
     assert read.estimate == pytest.approx(tuple(_prior(420.0)), abs=3.0)
-    # The second agent read the reminder as the result of its refused ``finish``.
-    refused = [message for message in calls[3]["messages"] if message["role"] == "tool"]
-    assert len(refused) == 1 and eta_sea.READ_FIRST in str(refused[0]["content"])
     assert reminded == text
 
     rows = _estimate_rows(task_id)

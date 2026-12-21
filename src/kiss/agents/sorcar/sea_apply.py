@@ -54,7 +54,12 @@ from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
-from kiss.agents.sorcar.run_config import PROVENANCE_EXPLICIT, defaulted_keys, sea_pinned
+from kiss.agents.sorcar.run_config import (
+    PROVENANCE_EXPLICIT,
+    defaulted_keys,
+    sea_pinned,
+    user_budget,
+)
 from kiss.agents.sorcar.sea_commands import SeaRun, evaluate_sea, is_channel, sea_layers, sea_name
 from kiss.agents.sorcar.sea_settings import (
     DISPATCHER_SETTINGS,
@@ -99,7 +104,8 @@ RUN_CONFIG_FIELD = "_runConfig"
 
 ``{"sea": <SEA name, "" for a plain run>, "channel": <bool>,
 "pinned": {key: [before, pinned]}, "defaulted": [keys the daemon fills from its
-defaults]}``.
+defaults]}``.  The task runner adds ``"router"``, the name of the model-picker
+SEA the run's model named, when it named one (``TaskRunner._apply_sea``).
 """
 
 
@@ -258,6 +264,11 @@ def apply_run(cmd: dict[str, Any], seas: list[BaseSea], run: SeaRun) -> set[str]
             staged[field] = run.settings[key]
     if "work_dir" in run.settings:
         staged["workDir"] = anchored_work_dir(run.settings["work_dir"], base_dir)
+    if user_budget(cmd) is not None:
+        # The budget the user set by hand in the task's Task Info stands:
+        # the script's is not written over it, and a lock, which guards
+        # a setting against the calls of agents, is not asked.
+        staged.pop("maxBudget", None)
     # Precedence (kiss.agents.sorcar.sea_settings.locked_conflicts): a
     # value the caller passed explicitly (``provenance`` wire field)
     # wins over the script's, unless the script locks the key — then
@@ -325,8 +336,11 @@ def cap_budget(cmd: dict[str, Any]) -> None:
     inherited share, after the precedence and the lock check above,
     so the SEA's settings, the provenance marks and the record are
     untouched.  A command without a cap, or whose budget is within it,
-    is left alone.
+    is left alone, and so is the budget the user set by hand
+    (:func:`~kiss.agents.sorcar.run_config.user_budget`).
     """
+    if user_budget(cmd) is not None:
+        return
     cap = cmd.get("budgetCap")
     budget = cmd.get("maxBudget")
     if isinstance(cap, int | float) and isinstance(budget, int | float) and budget > cap:

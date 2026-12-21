@@ -343,6 +343,9 @@
     panel.classList.add('collapsed');
     panel.classList.remove('user-pinned');
     collapsePreview(panel);
+    // The Task Info line of the task on screen follows its Trajectory
+    // panel.
+    if (root === O) syncTaskInfo();
   }
 
   /**
@@ -408,44 +411,710 @@
   }
   // trajectory-coverage:end
 
+  // chatlines-coverage:start
+  // ---- The lines of the chat: Task Info, Timeline, Artifacts ----
+  //
+  // A line of the chat is a header that a click or the keyboard opens
+  // and folds, over a body, set as the folded line of a tool call is
+  // (mkChatLine).  It is no event of a task: no pass over the
+  // transcript's panels takes it for one.
+  //
+  // The Task Info line opens to what there is to say of a task: its
+  // progress while it runs without compact mode, and the list of its
+  // figures and settings.  Each task of the thread on
+  // screen has one.  The line of the tab's own task is #task-info
+  // (chat.html), one element for the page, whose rows the page keeps
+  // up to date (updateMetaTaskDetails).  It stands with the Timeline
+  // line before the Live card while the task runs in compact mode
+  // (placeCompactCard), else after the task's Trajectory panel, or
+  // after the task's text in a transcript without one (syncTaskInfo),
+  // and there it stays once the task is over.  A chat with no task
+  // yet has it at the head of its welcome page, where its rows say
+  // what the chat's next task would run under.  A task spliced into
+  // the thread before or after it has a line of its own, which opens
+  // to that task's rows as text (addNeighbourInfo).
+  //
+  // The Timeline line (mkCompactTimeline) and the Artifacts line
+  // follow the Task Info line of the tab's own task (placeTaskLines):
+  // in compact mode's view while the task runs, and after the task's
+  // Trajectory panel or text once it is over, with the mode or
+  // without it, in a transcript the daemon sends again as well.  The
+  // Artifacts line stands once a tool call of the task has made a
+  // picture (a screenshot it took, a plot it drew).  It opens to
+  // those pictures, oldest first, each over a line saying what made
+  // it and when (syncCompactArtifacts).
+
+  // The Task Info line of the tab's own task, and where it waits
+  // while the transcript on screen shows neither a task of the tab's
+  // nor the welcome page.
+  const taskInfoLine = document.getElementById('task-info');
+  const taskInfoHome = taskInfoLine.parentNode;
+  // Whether the reader had that line open in the transcript on screen
+  // when the line left it (parkTaskInfo).  It is the transcript's and
+  // travels with it, as compactTimelineOpened does.
+  let taskInfoOpened = false;
+  // Whether that line is on its way to another place (moveTaskInfo).
+  let taskInfoMoving = false;
+  // How many lines mkChatLine has made: each body gets an id of its
+  // own, which its header names (aria-controls).
+  let chatLinesMade = 0;
+  // The Artifacts line: one element for the page, standing after the
+  // Timeline line while the task has a picture to show
+  // (syncCompactArtifacts).
+  const compactArtifacts = mkChatLine(
+    'compact-artifacts',
+    'Artifacts',
+    toggleCompactArtifacts,
+  );
+  // Whether the reader had the Artifacts line of the transcript on
+  // screen open when the line left it (dropCompactArtifacts): the
+  // transcript's, as taskInfoOpened is.
+  let compactArtifactsOpened = false;
+
+  /**
+   * A line of the chat, folded and empty: the header line of a tool
+   * call saying *title*, which a click or the keyboard opens and
+   * folds (armChatLine), over the body it names.
+   *
+   * @param {string} cls The line's class; its body's is `<cls>-b`.
+   * @param {string} title What the header says.
+   * @param {function(Event): void} onToggle The header's click handler.
+   * @returns {HTMLElement}
+   */
+  function mkChatLine(cls, title, onToggle) {
+    const line = mkEl('div', 'chat-line ' + cls + ' collapsed');
+    const hdr = mkEl('div', 'tc-h collapse-header');
+    const name = mkEl('span', 'tc-h-name');
+    const body = mkEl('div', 'chat-line-b ' + cls + '-b');
+    body.id = 'chat-line-body-' + ++chatLinesMade;
+    name.textContent = title;
+    hdr.appendChild(name);
+    hdr.tabIndex = 0;
+    hdr.setAttribute('role', 'button');
+    hdr.setAttribute('aria-expanded', 'false');
+    hdr.setAttribute('aria-controls', body.id);
+    armChatLine(hdr, onToggle);
+    line.appendChild(hdr);
+    line.appendChild(body);
+    return line;
+  }
+
+  /**
+   * Have the header *hdr* of a chat line open and fold its line: a
+   * click runs *onToggle*, and so do Enter and Space.
+   *
+   * @param {Element} hdr The line's header.
+   * @param {function(Event): void} onToggle The click handler.
+   */
+  function armChatLine(hdr, onToggle) {
+    hdr.addEventListener('keydown', onDisclosureHeaderKey);
+    hdr.addEventListener('click', onToggle);
+  }
+  armChatLine(taskInfoLine.firstElementChild, toggleTaskInfo);
+
+  /**
+   * Fold the chat line *line*, or open it.  Its header says which, as
+   * a folding panel's does: the chevron follows it (main.css).
+   *
+   * @param {Element} line The line.
+   * @param {boolean} open Whether the line is open.
+   */
+  function setChatLineOpen(line, open) {
+    line.classList.toggle('collapsed', !open);
+    line.firstElementChild.setAttribute('aria-expanded', String(open));
+  }
+
+  /**
+   * A click on the header of a chat line opens the line, or folds it.
+   *
+   * @param {Event} e The click.
+   * @returns {Element} The line.
+   */
+  function flipChatLine(e) {
+    e.stopPropagation();
+    const line = e.currentTarget.parentNode;
+    setChatLineOpen(line, line.classList.contains('collapsed'));
+    return line;
+  }
+
+  /**
+   * A Task Info line opened or folded, which moved what stands under
+   * it: an idle chat is held where its reader is, and a running one
+   * that follows its end is put back there.
+   */
+  function settleTaskInfo() {
+    deriveIdleChatLock();
+    followChatEnd();
+  }
+
+  /**
+   * A click on the header of the Task Info line of the tab's own
+   * task.  Without compact mode the open line is where the task's
+   * progress shows (taskUpdateShown): the poll follows it.
+   *
+   * @param {Event} e The click.
+   */
+  function toggleTaskInfo(e) {
+    flipChatLine(e);
+    syncMetaInfoPolling();
+    settleTaskInfo();
+  }
+
+  /**
+   * Whether the Task Info line of the tab's own task stands open in
+   * the transcript on screen.
+   * @returns {boolean}
+   */
+  function taskInfoOpen() {
+    return (
+      taskInfoLine.parentNode === O &&
+      !taskInfoLine.classList.contains('collapsed')
+    );
+  }
+
+  /**
+   * The element the Task Info line of the task in *root* stands after
+   * outside compact mode's view: the task's Trajectory panel, or the
+   * task's text where the transcript has no such panel.
+   *
+   * @param {Element} root #output, or the `.adjacent-task` container
+   *   of a task spliced into the thread.
+   * @returns {?Element} null: *root* shows no task of its own.
+   */
+  function taskInfoAnchor(root) {
+    return (
+      root.querySelector(':scope > .trajectory') ||
+      root.querySelector(':scope > .task-panel')
+    );
+  }
+
+  /**
+   * Stand the Task Info line of the tab's own task in the transcript
+   * on screen after *anchor*, or at the head of *anchor* where that
+   * is the welcome page of a chat with no task yet; with none, take
+   * it off (parkTaskInfo).  A line that was away comes as the reader
+   * left it in this transcript (taskInfoOpened).
+   *
+   * @param {?Element} anchor The element the line follows, the
+   *   welcome page it heads, or null.
+   */
+  function placeTaskInfo(anchor) {
+    if (!anchor) {
+      parkTaskInfo();
+      return;
+    }
+    if (taskInfoLine.parentNode === taskInfoHome)
+      setChatLineOpen(taskInfoLine, taskInfoOpened);
+    if (anchor === welcome) {
+      if (anchor.firstElementChild !== taskInfoLine)
+        moveTaskInfo(anchor, anchor.firstChild);
+    } else if (anchor.nextElementSibling !== taskInfoLine) {
+      moveTaskInfo(anchor.parentNode, anchor.nextSibling);
+    }
+  }
+
+  /**
+   * The element of the Task Info line of the tab's own task that the
+   * keyboard is on.
+   *
+   * @returns {?Element} null: the keyboard is not in the line.
+   */
+  function heldInTaskInfo() {
+    const active = document.activeElement;
+    return taskInfoLine.contains(active) ? active : null;
+  }
+
+  /**
+   * Put the Task Info line of the tab's own task into *parent*,
+   * before *next*.  The move is the page's, not the reader's: a
+   * browser takes the keyboard from an element that is moved and
+   * tells a box so, and the Max budget row's box takes no amount for
+   * that while the line is on its way (onMetaBudgetBlur).  The
+   * keyboard is back where it was once the line stands, if it is on
+   * show there.
+   *
+   * @param {Element} parent Where the line goes.
+   * @param {?Node} next The child of *parent* it goes before; null:
+   *   it is the last.
+   */
+  function moveTaskInfo(parent, next) {
+    const held = heldInTaskInfo();
+    taskInfoMoving = true;
+    parent.insertBefore(taskInfoLine, next);
+    taskInfoMoving = false;
+    if (held) held.focus({preventScroll: true});
+  }
+
+  /**
+   * Take the Task Info line of the tab's own task off the transcript
+   * on screen, to where it waits unseen (#task-info-home): the
+   * transcript goes, or shows neither a task of the tab's nor the
+   * welcome page.  The line stays
+   * in the document, where the page finds its rows to paint them.
+   * Whether the reader had it open is kept for the next time it
+   * stands in this transcript (taskInfoOpened).  The Timeline line
+   * and the Artifacts line, which follow it in a transcript, leave
+   * with it.
+   */
+  function parkTaskInfo() {
+    if (taskInfoLine.parentNode === taskInfoHome) return;
+    taskInfoOpened = !taskInfoLine.classList.contains('collapsed');
+    moveTaskInfo(taskInfoHome, null);
+    dropCompactTimeline();
+    dropCompactArtifacts();
+  }
+
+  /**
+   * Fold the Task Info line of the tab's own task where it stands:
+   * the transcript it is in gives way to that of a run (the `clear`
+   * of a run that starts, or of one that replaces the task on
+   * screen), where the line comes folded (clearOutput).  Folded here
+   * already, it has no update of that run asked for
+   * (taskUpdateShown): nothing would show the answer.  The Max
+   * budget row's box goes first, with what it holds: the fold hides
+   * it from a reader who has not left it (dropMetaBudgetBox).
+   */
+  function foldTaskInfo() {
+    dropMetaBudgetBox();
+    setChatLineOpen(taskInfoLine, false);
+  }
+
+  /**
+   * The welcome page, where the transcript on screen shows it: the
+   * chat has no task yet.
+   *
+   * @returns {?Element}
+   */
+  function shownWelcome() {
+    return welcome.parentNode === O && welcome.style.display !== 'none'
+      ? welcome
+      : null;
+  }
+
+  /**
+   * The welcome page is about to leave the screen by the page's own
+   * doing: it is taken out of the transcript, or hidden.  The Task
+   * Info line that heads it (syncTaskInfo) leaves it first, by a move
+   * of the page's (parkTaskInfo).  A box of the line that has the
+   * keyboard would else be told that its reader left it, by every
+   * browser where the page is hidden and by some where it is taken
+   * out, and the Max budget row's would take the amount typed so far
+   * (onMetaBudgetBlur).
+   */
+  function leaveWelcome() {
+    if (taskInfoLine.parentNode === welcome) parkTaskInfo();
+  }
+
+  /**
+   * Hide the welcome page: the chat on screen shows a task, or the
+   * text of one that is on its way.
+   */
+  function hideWelcome() {
+    leaveWelcome();
+    welcome.style.display = 'none';
+  }
+
+  /**
+   * Stand the Task Info line of the tab's own task where the
+   * transcript on screen has it outside compact mode's view, which
+   * places the line itself (placeCompactCard): after the task's
+   * Trajectory panel or its text (taskInfoAnchor).  A chat with no
+   * task yet has it at the head of its welcome page (shownWelcome):
+   * its rows say what the chat's next task would run under, and its
+   * Max budget row takes that task's budget (renderMetaBudget).  A
+   * chat that a content tab is shown in the place of shows no line,
+   * as it shows no Live card (syncCompactMode).  After the line of a
+   * task that is over stand the Timeline line and the Artifacts line
+   * (placeTaskLines); a task that runs has them in compact mode's
+   * view alone.
+   *
+   * @param {boolean=} running Whether the task of the transcript on
+   *   screen runs: the page's flag, but for a tab that is being put
+   *   on screen (restoreTab), which the flag does not describe yet.
+   */
+  function syncTaskInfo(running = isRunning) {
+    if (O.classList.contains('compact-mode')) return;
+    const anchor = document.body.classList.contains('content-tab-open')
+      ? null
+      : taskInfoAnchor(O) || shownWelcome();
+    placeTaskInfo(anchor);
+    if (anchor && anchor !== welcome && !running) {
+      placeTaskLines();
+    } else {
+      dropCompactTimeline();
+      dropCompactArtifacts();
+    }
+  }
+
+  /**
+   * Stand, after the Task Info line of the tab's own task, the lines
+   * that follow it in a transcript: the Timeline line and, where the
+   * task has a picture to show, the Artifacts line.  Lines that stand
+   * there stay as they are.
+   *
+   * @returns {Element} The last of them: what the transcript has
+   *   after the lines follows it (the Live card, placeCompactCard).
+   */
+  function placeTaskLines() {
+    // Lines stood anew look for the pictures their task has made so
+    // far; from then on each picture says so itself
+    // (appendResultImages), and so does a Trajectory panel that
+    // comes without its own (replayEventsInto).
+    const anew = !compactTimeline.isConnected;
+    placeCompactTimeline(taskInfoLine);
+    if (anew) syncCompactArtifacts();
+    let last = compactTimeline;
+    // @@singularity:discovery-graph-place@@
+    if (compactArtifacts.isConnected) {
+      if (last.nextElementSibling !== compactArtifacts)
+        last.after(compactArtifacts);
+      last = compactArtifacts;
+    }
+    return last;
+  }
+
+  /**
+   * Give the task spliced into the thread in *container* its Task
+   * Info line: folded, after the task's Trajectory panel or its text
+   * (taskInfoAnchor).  It opens to the rows of that task
+   * (toggleNeighbourInfo).
+   *
+   * @param {Element} container The task's `.adjacent-task` container,
+   *   with its task panel in place.
+   */
+  function addNeighbourInfo(container) {
+    taskInfoAnchor(container).after(
+      mkChatLine('task-info', 'Task Info', toggleNeighbourInfo),
+    );
+  }
+
+  /**
+   * A click on the header of the Task Info line of a task spliced
+   * into the thread.  Its rows are written when the line first opens:
+   * the figures and settings of a task that is over change no more.
+   *
+   * @param {Event} e The click.
+   */
+  function toggleNeighbourInfo(e) {
+    const line = flipChatLine(e);
+    const body = line.lastElementChild;
+    if (!body.firstChild) body.appendChild(neighbourInfoList(line.parentNode));
+    settleTaskInfo();
+  }
+
+  /**
+   * The figures and settings of the task spliced into the thread in
+   * *container*, as the list the Task Info line of the tab's own task
+   * shows (taskInfoRows): from the settings the task's transcript
+   * states and the figures its replay left on the container
+   * (renderAdjacentTask).
+   *
+   * @param {Element} container The task's `.adjacent-task` container.
+   * @returns {HTMLElement} The `ul.meta-list`.
+   */
+  function neighbourInfoList(container) {
+    const d = container.dataset;
+    const metrics = {
+      tokens: statusValue(d.metricTokens),
+      cost: statusValue(d.metricBudget),
+      steps: statusValue(d.metricSteps),
+      time: d.metricTime,
+    };
+    const rows = taskInfoRows(
+      adjacentTaskSettings.get(container) || null,
+      metrics,
+      true,
+    );
+    const list = mkEl('ul', 'meta-list');
+    for (const row of rows) list.appendChild(taskInfoItem(row));
+    return list;
+  }
+
+  /**
+   * One row of a task's info list: its label and its value.  An id
+   * row's value is the button that inserts the whole id into the
+   * message box, as in the line of the tab's own task (armMetaId).
+   *
+   * @param {Array<*>} row [label, text], then for an id row its whole
+   *     id (empty when the id is unknown).
+   * @returns {HTMLElement} The `li.meta-item`.
+   */
+  function taskInfoItem(row) {
+    const item = mkEl('li', 'meta-item');
+    const label = mkEl('span', 'meta-label');
+    label.textContent = row[0] + ':';
+    const value = mkEl('span', 'meta-value');
+    value.textContent = row[1];
+    item.appendChild(label);
+    item.appendChild(value);
+    if (row[2]) {
+      armMetaId(value, row[2]);
+      value.addEventListener('click', onMetaIdClick);
+      activateOnEnterSpace(value);
+    }
+    return item;
+  }
+
+  /**
+   * The pictures the tool calls of the tab's own task made, as *root*
+   * holds them, oldest first: the pictures of a tool result
+   * (appendResultImages).  Not the ones a message was sent with, nor
+   * those of another task of the thread.  A panel that holds one
+   * keeps what it holds while compact mode folds it (compactEmpty).
+   *
+   * @param {Element} root The transcript on screen, or an event
+   *   panel of it.
+   * @returns {Array<HTMLImageElement>}
+   */
+  function taskPictures(root) {
+    const pictures = [];
+    const all = root.querySelectorAll('.tr-images > .tr-img-box > .tr-img');
+    for (let i = 0; i < all.length; i++)
+      if (!all[i].closest('.sent-files, .adjacent-task')) pictures.push(all[i]);
+    return pictures;
+  }
+
+  /**
+   * What the Artifacts line says under the picture *source* of the
+   * transcript: what the tool call that made it says of itself (its
+   * description: a screenshot's, a Bash command's), else the tool's
+   * name; then the picture's file, as the transcript names it under
+   * the picture, and the time of the call.
+   *
+   * @param {HTMLImageElement} source A picture of a tool result.
+   * @returns {string} The line.
+   */
+  function artifactCaption(source) {
+    const call = source.closest('.tc');
+    const said = call
+      ? call.querySelector(':scope > .tc-b > .tc-arg-desc .tc-arg-val') ||
+        call.querySelector(':scope > .tc-h > .tc-h-name')
+      : null;
+    const when = call
+      ? call.querySelector(':scope > .panel-time > .panel-ts')
+      : null;
+    const file = source.parentNode.querySelector(':scope > .tr-img-cap');
+    const parts = [said ? said.textContent.trim() : 'Picture'];
+    if (file) parts.push(file.textContent.split('/').pop());
+    if (when) parts.push(when.textContent);
+    return parts.join(' \u00b7 ');
+  }
+
+  /**
+   * One picture of the Artifacts line: a copy of the transcript's
+   * picture *source* over its line (artifactCaption).  A picture the
+   * transcript has not fetched yet (a replayed one, off screen) is
+   * fetched for the copy when the copy comes into view
+   * (loadReplayImageWhenShown).  A click toggles the copy between
+   * the capped height and its full size, as one on the transcript's
+   * picture does.
+   *
+   * @param {HTMLImageElement} source A picture of a tool result.
+   * @returns {HTMLElement} The `figure.compact-artifact`.
+   */
+  function mkArtifact(source) {
+    const figure = mkEl('figure', 'compact-artifact');
+    figure._source = source;
+    const img = mkEl('img', 'tr-img');
+    img.alt = source.alt;
+    if (source.src) {
+      img.src = source.src;
+    } else {
+      const lazy = {
+        taskId: source.dataset.replayTask,
+        index: Number(source.dataset.replayIndex),
+      };
+      loadReplayImageWhenShown(img, lazy, source.dataset.replayOwner);
+    }
+    img.addEventListener('click', toggleArtifactSize);
+    const caption = mkEl('figcaption', 'compact-artifact-cap');
+    caption.textContent = artifactCaption(source);
+    figure.appendChild(img);
+    figure.appendChild(caption);
+    return figure;
+  }
+
+  /**
+   * A click on a picture of the Artifacts line: its full size, or the
+   * capped height again.  The picture moved the end of the transcript.
+   *
+   * @param {Event} e The click.
+   */
+  function toggleArtifactSize(e) {
+    e.currentTarget.classList.toggle('tr-img-full');
+    followChatEnd();
+  }
+
+  /**
+   * Have the Artifacts line hold a copy of each of *pictures*, in
+   * their order, and no other.  A copy already there stays as it is,
+   * so a new picture is one more at the end; one that goes is watched
+   * no more for a picture it has not fetched (unwatchReplayImage).
+   *
+   * @param {Array<HTMLImageElement>} pictures Pictures of the
+   *   transcript on screen (taskPictures); none for a line that is
+   *   folded or away: the copies are as large as the pictures.
+   */
+  function showArtifacts(pictures) {
+    const body = compactArtifacts.lastElementChild;
+    const have = new Map();
+    for (const figure of body.children) have.set(figure._source, figure);
+    const figures = [];
+    let same = pictures.length === body.children.length;
+    for (let i = 0; i < pictures.length; i++) {
+      const figure = have.get(pictures[i]) || mkArtifact(pictures[i]);
+      if (figure !== body.children[i]) same = false;
+      figures.push(figure);
+      have.delete(pictures[i]);
+    }
+    if (same) return;
+    for (const gone of have.values())
+      unwatchReplayImage(gone.firstElementChild);
+    body.replaceChildren(...figures);
+  }
+
+  /**
+   * The Trajectory panel of the tab's own task whose events the
+   * daemon still holds, pictures of tool results among them: the
+   * task was over when its chat was opened, and its transcript came
+   * without them (lazyTrajectoryPanel).
+   *
+   * @returns {?Element} null: the transcript on screen holds every
+   *   picture of the task.
+   */
+  function heldPictures() {
+    const panel = O.querySelector(':scope > .trajectory.lazy-unloaded');
+    return panel && panel._lazy.pictured ? panel : null;
+  }
+
+  /**
+   * Keep the Artifacts line in line with the pictures of the
+   * transcript on screen while the Timeline line, which it follows,
+   * stands there.  The line stands once a tool call of the task has
+   * made a picture (taskPictures), or the daemon holds pictures of
+   * the task (heldPictures), and is away until then; it comes as the
+   * reader left it in this transcript (compactArtifactsOpened), and
+   * while it is open it holds a copy of each picture, oldest first.
+   * The pictures the daemon holds are asked for with their Trajectory
+   * panel when the line opens (loadLazyPanel), and each time it is
+   * opened again while they are away.  Until they are in, the line
+   * says what that panel says: that they are loading, or why they
+   * could not be read.  It says so in its body's `data-note`
+   * (main.css): the children of the body are the pictures alone
+   * (showArtifacts).  This reads the whole transcript, so it is not
+   * called on every event: only when the lines are stood
+   * (placeTaskLines), when a tool result brings a picture
+   * (appendResultImages), when a Trajectory panel comes without its
+   * pictures (replayEventsInto), when the daemon answers for a panel
+   * (handleTaskEventsPiece), and when the line is opened or folded.
+   */
+  function syncCompactArtifacts() {
+    if (!compactTimeline.isConnected) return;
+    const pictures = taskPictures(O);
+    const held = heldPictures();
+    if (!pictures.length && !held) {
+      dropCompactArtifacts();
+      return;
+    }
+    if (!compactArtifacts.isConnected) {
+      setChatLineOpen(compactArtifacts, compactArtifactsOpened);
+      compactTimeline.after(compactArtifacts);
+    }
+    const open = !compactArtifacts.classList.contains('collapsed');
+    showArtifacts(open ? pictures : []);
+    const body = compactArtifacts.lastElementChild;
+    if (!open || !held) {
+      delete body.dataset.note;
+      return;
+    }
+    // A line that says nothing yet has not asked since it was opened.
+    if (!body.dataset.note) loadLazyPanel(held);
+    body.dataset.note = held.querySelector(':scope > .lazy-note').textContent;
+  }
+
+  /**
+   * A click on the header of the Artifacts line opens the line, or
+   * folds it.  The line moved the end of the transcript.
+   *
+   * @param {Event} e The click.
+   */
+  function toggleCompactArtifacts(e) {
+    flipChatLine(e);
+    syncCompactArtifacts();
+    followChatEnd();
+  }
+
+  /**
+   * Take the Artifacts line off the transcript on screen, if it
+   * stands there: whether the reader had it open is kept for the next
+   * time it stands in this transcript (compactArtifactsOpened).  It
+   * holds no picture from here on, and says nothing of pictures the
+   * daemon holds.
+   */
+  function dropCompactArtifacts() {
+    if (compactArtifacts.isConnected) {
+      compactArtifactsOpened =
+        !compactArtifacts.classList.contains('collapsed');
+      compactArtifacts.remove();
+    }
+    showArtifacts([]);
+    delete compactArtifacts.lastElementChild.dataset.note;
+  }
+  // chatlines-coverage:end
+
+  // @@singularity:discovery-graph@@
   // compactmode-coverage:start
   // ---- Compact mode ----
   //
   // In compact mode the transcript of a running task reads, under the
-  // task's text, as four things: the one line of its Trajectory panel
-  // ("Trajectory 41 events"), the one line of its current event (the
-  // last panel, folded), the Timeline line and the Live card, which
-  // says of a running task how long it has run, the time it has left,
-  // its model, steps and cost, and its progress report.  The Timeline
-  // line opens to the chart the `/timeline` agent draws of the task's
-  // sub-agents, one bar each over time; the daemon draws it anew every
-  // half minute while the line is open.  Each new event folds the one
-  // before it into the Trajectory line.  A picture the current event
-  // shows stays under its line until the next event arrives, and the
-  // answer to the reader's last `/ask` stands whole between the
-  // Timeline line and the card until the next answer takes its place.
+  // task's text, as the one line of its Trajectory panel ("Trajectory
+  // 41 events"), the one line of its current event (the last panel,
+  // folded), the lines of the chat (the Task Info line, the Timeline
+  // line and, once the task has made a picture, the Artifacts line,
+  // each folded until the reader opens it) and the Live card, which
+  // says of a running task how long it
+  // has run, the time it has left, its model, steps and cost, and its
+  // progress report.  The Timeline line opens to the chart the
+  // `/timeline` agent draws of the task's sub-agents, one bar each
+  // over time; the daemon draws it anew every half minute while the
+  // line is open.  Each new event folds the one before it into the
+  // Trajectory line.  A picture the current event shows stays under
+  // its line until the next event arrives (the Artifacts line keeps
+  // every picture the task's tool calls made), and the answer to the
+  // reader's last `/ask` stands whole between those lines and the
+  // card until the next answer takes its place.
   // The result of a session that ended for the task to continue in the
   // next one ("Status: Continue") is an event of the running task like
   // the others: the Trajectory line stands for it.
   //
-  // The mode is a view: it moves no event panel and makes none.  It
-  // marks the panels of the running transcript on screen
-  // (compactSweep): `compact-folded` on those the Trajectory line
-  // stands for, which the style sheet hides while that panel is
-  // folded, and `compact-line` on those it made one line: folded to
-  // their header, or, with no header, cut to a line by the style
-  // sheet.  With the marks taken off (compactOff) the transcript is
-  // as it is without the mode, at any moment; so the end of a task
+  // The mode moves no event panel.  It marks the panels of the running
+  // transcript on screen (compactSweep): `compact-folded` on those the
+  // Trajectory line stands for, and `compact-line` on those it made
+  // one line: folded to their header, or, with no header, cut to a
+  // line by the style sheet.  With the marks taken off (compactOff)
+  // the transcript is as it is without the mode, and the end of a task
   // folds it as ever (foldTrajectory), into the panel whose line the
   // mode showed.
-  // A task starts in the mode in the page's mobile layout (a window
-  // under 900px wide, as a phone's is), and anywhere once the
-  // "Compact mode" line of the "..." menu has turned it on (the
-  // choice is kept for this browser and all its windows).  Elsewhere
-  // a complex task (one the pre-run classifier did not call simple,
-  // by its `task_settings`) goes into the mode when its first progress
-  // report arrives.  The menu line shows the mode of the task on
-  // screen and turns it on and off.
+  //
+  // While the Trajectory line is folded, what the folded panels hold
+  // leaves the page (compactEmpty): each is replaced by a gone panel
+  // (mkGonePanel), an empty element that is never shown and keeps the
+  // panel's place, so the line counts, a `summary` call folds and the
+  // end of the task gathers what they would without the mode.  A
+  // running task that is replayed into a page in the mode comes that
+  // way from the daemon (`compact` of resumeSession, appendGonePanels),
+  // which is what makes a switch to a long task fast.  What the gone
+  // panels held comes back from the daemon: opening the line asks for
+  // the task again, whole (goneOnToggle), and so does a running task
+  // that reads without the mode (showGonePanels).
+  // A task starts in the mode by default, and in the page's mobile
+  // layout (a window under 900px wide, as a phone's is) always; on a
+  // wider window the "Compact mode" line of the "..." menu turns it
+  // off (the choice is kept for this browser and all its windows).
+  // With the mode off a complex task (one the pre-run classifier did
+  // not call simple, by its `task_settings`) goes into the mode when
+  // its first progress report arrives.  The menu line shows the mode
+  // of the task on screen and turns it on and off.
   const COMPACT_MODE_KEY = 'kissCompactMode';
   // What the Live card says until the task's first progress report.
   const COMPACT_NO_REPORT =
@@ -494,13 +1163,14 @@
   const COMPACT_NO_TIMELINE =
     'This task has started no sub-agents yet. The timeline shows one ' +
     'bar for each of them.';
-  // The Timeline line: one element for the page, standing between the
-  // current event of the transcript on screen and the Live card
-  // (placeCompactTimeline).
+  // The Timeline line: one element for the page, standing after the
+  // Task Info line of the tab's own task (placeTaskLines).
   const compactTimeline = mkCompactTimeline();
   // Whether the reader had the Timeline line of the transcript on
   // screen open when the line left it (dropCompactTimeline).  It is
-  // the transcript's and travels with it, as compactOpened does.
+  // the transcript's and travels with it, as compactOpened does; the
+  // transcript of the same task that replaces it has it too
+  // (replayTaskEvents).
   let compactTimelineOpened = false;
   // The task whose chart the open Timeline line asks for, at once and
   // then every COMPACT_TIMELINE_MS (syncCompactTimeline): '' while the
@@ -514,17 +1184,22 @@
   // before the line turned to another task: an answer is shown when
   // its count is above this one (showCompactTimeline).
   let compactTimelineShown = 0;
+  // Whether the line shows what the daemon drew after its task was
+  // over (the chart, or that there is none to draw): that changes
+  // no more, and is asked for no more (requestCompactTimeline).
+  let compactTimelineFinal = false;
 
   /**
-   * Whether this browser's stored setting has compact mode on; a
-   * browser that keeps no setting starts with it off.
+   * Whether this browser's stored setting has compact mode on.  The
+   * mode is the default: only a stored 'off' (the menu line turned it
+   * off) keeps it off, and a browser that keeps no setting has it on.
    * @returns {boolean}
    */
   function storedCompactMode() {
     try {
-      return window.localStorage.getItem(COMPACT_MODE_KEY) === 'on';
+      return window.localStorage.getItem(COMPACT_MODE_KEY) !== 'off';
     } catch (_e) {
-      return false;
+      return true;
     }
   }
 
@@ -560,7 +1235,7 @@
 
   /**
    * Say on the page whether the mode is on: the menu line's check
-   * mark, and the class of the body by which the Task Info panel
+   * mark, and the class of the body by which the Task Info line
    * leaves the task's progress to the Live card (main.css).
    */
   function renderCompactSetting() {
@@ -837,7 +1512,10 @@
    * line stands for; an answer before the reader's last and the
    * result of a session that ended for the task to continue in the
    * next (`.rc-continue`) are such from the moment the next answer,
-   * or the result, arrives.  That line is the task's Trajectory
+   * or the result, arrives.  While the line is folded and the task
+   * has its id, what the folded panels hold leaves the page, a gone
+   * panel standing for each (compactEmpty): the daemon has it, by
+   * the task's id.  That line is the task's Trajectory
    * panel, marked `compact-trajectory` and made when the first event
    * is folded: the end of the task folds every panel into it
    * (foldTrajectory).  The transcript is marked `compact-open` while
@@ -864,14 +1542,16 @@
       if (before >= 0 && panelShowsMedia(outside[before])) pictured = before;
     }
     const rows = [];
-    let folded = 0;
+    const folded = [];
     for (let i = 0; i < outside.length; i++) {
       const p = outside[i];
       const kept = compactKeeps(p, answer);
       // The Thinking panel the model still writes into has a breathing
       // header (panel-active, stampPanelStart).
+      // A gone panel has no line to show: it stays folded.
       const row =
         !kept &&
+        !p.dataset.gone &&
         (i === last ||
           i === pictured ||
           (p.classList.contains('llm-panel') &&
@@ -879,7 +1559,7 @@
       p.classList.toggle('compact-folded', !kept && !row);
       p.classList.toggle('compact-answer', p === answer);
       if (row) rows.push(p);
-      else if (!kept) folded++;
+      else if (!kept) folded.push(i);
     }
     // A panel that is no row any more is open again, wherever it is
     // now (the digest of a `summary` call may have taken it).
@@ -900,19 +1580,35 @@
       collapsePreview(p);
     }
     let panel = parts.panel;
-    if (!panel && folded) {
+    if (!panel && folded.length) {
       panel = trajectoryPanelFor(O, parts);
       // The reader had this line open when the view's panel went
-      // (compactDropPanel): it is open again, as they left it.
+      // (compactDropPanel), or opened the line to have the task sent
+      // again (openReplayedTrajectory): it is open again.
       if (compactOpened) panel.classList.replace('collapsed', 'user-pinned');
       compactOpened = false;
     }
-    if (panel && !folded && !trajectoryHoldsEvents(panel)) {
+    if (panel && !folded.length && !trajectoryHoldsEvents(panel)) {
       compactDropPanel(panel);
       panel = null;
     }
     if (panel) {
       panel.classList.add('compact-trajectory');
+      // Nothing shows what the panels behind a folded line hold.  The
+      // daemon gives it back by the task's id.  Not while the line is
+      // that of a task opened after it ended, whose events the page
+      // never had (lazyTrajectoryPanel): the `summary` calls among
+      // them are unknown here, and a later call is told by its place
+      // among them all (summariesBefore).  Nor while Save chat is
+      // under way: it copies the task off the screen, which is whole
+      // from its start to its end (startShareExport).
+      if (
+        panel.classList.contains('collapsed') &&
+        !panel._lazy &&
+        !shareInFlight &&
+        taskIdStr(currentTaskId)
+      )
+        compactEmpty(outside, folded);
       collapsePreview(panel);
     }
     O.classList.toggle(
@@ -924,6 +1620,273 @@
       panel ||
       O.querySelector(':scope > .task-panel')
     );
+  }
+
+  /**
+   * A gone panel: the empty element, never shown (main.css), that
+   * keeps the place of an event panel whose content left the page for
+   * the daemon (compactEmpty, appendGonePanels).  Its `data-gone` is
+   * what a `summary` call does with it (summaryKeeps): `fold`, into
+   * the steps it recounts, or `keep`, out of them and below the
+   * call's panel.  Folded as the panel it stands for was, it is one
+   * the Trajectory line counts and no view of the mode shows.
+   *
+   * @param {boolean} keep Whether a `summary` call leaves it out.
+   * @returns {HTMLElement}
+   */
+  function mkGonePanel(keep) {
+    const gone = mkEl('div', 'ev collapsed compact-folded');
+    gone.dataset.gone = keep ? 'keep' : 'fold';
+    return gone;
+  }
+
+  /**
+   * The gone panel *gone* stands for a message typed into the run,
+   * which read *text*: a message sent again is told from one the
+   * agent never took by the panels of that text (unackedPrompt).
+   *
+   * @param {HTMLElement} gone A gone panel.
+   * @param {string} text The message's text.
+   */
+  function markGoneTyped(gone, text) {
+    gone.classList.add('user-msg');
+    gone.dataset.rawText = text;
+  }
+
+  // The classes by which the page tells a panel it does not show:
+  // the panel of a `summary` call (a later call's reach ends there),
+  // the answer to an `/ask` question (never the current event:
+  // compactEventAt) and an answered question (the last question of a
+  // transcript says whether its tab still answers one:
+  // reconcileReplayedQuestion).
+  const GONE_MARKS = [
+    'tc-summary',
+    'ask-answer',
+    'tc-question',
+    'tc-question-answered',
+  ];
+
+  /**
+   * The gone panel of the event panel *p*.  It ends the reach of a
+   * `summary` call where *p* did (the panel of an earlier call, one
+   * a call moved below itself), is a typed message where *p* was and
+   * reads as *p* did wherever the page asks what a panel it does not
+   * show is (GONE_MARKS).
+   *
+   * @param {Element} p An event panel of the running transcript.
+   * @returns {HTMLElement}
+   */
+  function gonePanelOf(p) {
+    const gone = mkGonePanel(summaryKeeps(p));
+    for (const mark of GONE_MARKS)
+      gone.classList.toggle(mark, p.classList.contains(mark));
+    if (p.dataset.summaryPreserved) gone.dataset.summaryPreserved = '1';
+    if (p.matches('.user-msg:not(.tc-question-answer)'))
+      markGoneTyped(gone, p.dataset.rawText);
+    return gone;
+  }
+
+  /**
+   * Take what the folded panels of the running transcript on screen
+   * hold off the page (compactSweep): each is replaced by its gone
+   * panel, so the transcript stays as small as compact mode shows it
+   * however long the task runs.  Left as they are: the result of a
+   * session (the end of the task leaves it outside the Trajectory
+   * panel, foldTrajectory) and the panels an event still to come
+   * writes into: a tool call that runs, the last tool call (every
+   * result still to come lands in it, a second one of calls made at
+   * once too), the Thinking panel opened for words still to come, a
+   * Prompt panel that waits for its text and a question no result
+   * has answered, which the daemon may ask again (stampQuestionPanel).
+   * So is a panel that holds a picture of a tool result: the
+   * Artifacts line shows the pictures the transcript holds
+   * (taskPictures), and the daemon sends such a panel to a page in
+   * the mode for the same reason (fold_compact in
+   * server/lazy_replay.py).
+   *
+   * @param {Array<Element>} panels The event panels of the transcript;
+   *   one that is replaced is replaced here too.
+   * @param {Array<number>} folded The indexes of the folded ones.
+   */
+  function compactEmpty(panels, folded) {
+    for (const i of folded) {
+      const p = panels[i];
+      if (
+        p.dataset.gone ||
+        p.dataset.early ||
+        p._provisional ||
+        p === state.lastToolCallEl ||
+        p.classList.contains('rc') ||
+        p.classList.contains('panel-active') ||
+        taskPictures(p).length ||
+        (p.classList.contains('tc-question') &&
+          !p.classList.contains('tc-question-answered'))
+      )
+        continue;
+      panels[i] = gonePanelOf(p);
+      p.replaceWith(panels[i]);
+    }
+  }
+
+  /**
+   * The gone panels of the event panels that the replay of a running
+   * task left with the daemon, for a page that shows the task in
+   * compact mode (a `lazy_gone`, see fold_compact in
+   * server/lazy_replay.py).  `kinds` has one letter for each, in the
+   * order the panels were made where the event stands: `p` a panel a
+   * `summary` call folds, `k` one it leaves out, `s` the panel of
+   * such a call, `m` one a call moved below itself, and `u` and `U`
+   * a typed message, left out and moved, whose text is the next of
+   * `steers` (none for a message whose row is deleted).  Left out
+   * and moved likewise: `a` and `A` the answer to an `/ask` question,
+   * `q` and `Q` the panel of an answered question (GONE_MARKS).
+   *
+   * @param {Node} container Where the transcript's events are rendered.
+   * @param {{kinds: string, steers: Array<object>}} ev The event.
+   */
+  function appendGonePanels(container, ev) {
+    let typed = 0;
+    for (const kind of ev.kinds) {
+      const made = kind.toLowerCase();
+      const gone = mkGonePanel(made !== 'p' && made !== 's');
+      gone.classList.toggle('tc-summary', made === 's');
+      gone.classList.toggle('ask-answer', made === 'a');
+      if (made === 'q')
+        gone.classList.add('tc-question', 'tc-question-answered');
+      if ('mUAQ'.includes(kind)) gone.dataset.summaryPreserved = '1';
+      if (made === 'u')
+        markGoneTyped(gone, String(ev.steers[typed++].text || ''));
+      container.appendChild(gone);
+    }
+  }
+
+  /**
+   * How many `summary` calls the task made before the one whose panel
+   * is *c*: the ordinal by which the daemon knows the steps the call
+   * folded (the `seg` of markLazyPanel).  Counted over the task's
+   * part of the transcript *c* stands in, which begins after the
+   * task's text, a neighbour, or the result of the task before it in
+   * a run of several; the panels the end of a session gathered into
+   * the Trajectory panel are of it (foldTrajectory).
+   *
+   * @param {Element} c The panel of a `summary` call.
+   * @returns {number}
+   */
+  function summariesBefore(c) {
+    let n = 0;
+    for (
+      let sib = c.previousElementSibling;
+      sib && !sib.matches('.task-panel, .adjacent-task, .rc:not(.rc-continue)');
+      sib = sib.previousElementSibling
+    ) {
+      n += sib.classList.contains('tc-summary')
+        ? 1
+        : sib.querySelectorAll(':scope > .trajectory-sub > .tc-summary').length;
+    }
+    return n;
+  }
+
+  // Where the gone panels of a transcript stand: among its events
+  // while the task runs, in its Trajectory panel once the task ended.
+  const GONE_PANELS =
+    ':scope > [data-gone], :scope > .trajectory > .trajectory-sub > [data-gone]';
+
+  /**
+   * Have the daemon send again, whole, the task of the transcript on
+   * screen, whose gone panels hold nothing.  It is the tab's own
+   * fetch of what it shows, as the one of a transcript the daemon
+   * withheld is (requestDeferredReplay): sent to this page alone and,
+   * where the tab is bound to another machine, answered by that
+   * machine.  The reading place is kept (replayTaskEvents).  The tab
+   * knows that it asked (`goneAsked`) until a replay replaces its
+   * transcript (takeGoneReload).
+   */
+  function loadGonePanels() {
+    const tab = getTab(activeTabId);
+    tab.goneAsked = true;
+    const req = {
+      taskId: taskIdStr(currentTaskId),
+      tabId: tab.id,
+      scoped: true,
+      lazy: true,
+    };
+    // A chat's tab shows a chat; a sub-agent's is named after its task.
+    if (!tab.isSubagentTab) req.chatId = tab.backendChatId;
+    api.resumeSession(req);
+  }
+
+  /**
+   * The reader opened or folded *panel* by its header (addCollapse).
+   * The Trajectory line of the transcript on screen that stands for
+   * gone panels has nothing to show of them: opened, it asks for the
+   * task again, whole (loadGonePanels), and says so until the answer
+   * is in.  The tab keeps the task whose line is open that way
+   * (`goneOpen`): every replay of that task opens the line
+   * (takeGoneReload), whichever comes first and however many come,
+   * until the reader folds it.
+   *
+   * @param {Element} panel The panel whose header was clicked.
+   */
+  function goneOnToggle(panel) {
+    if (panel.parentNode !== O || !panel.classList.contains('trajectory'))
+      return;
+    const tab = getTab(activeTabId);
+    if (panel.classList.contains('collapsed')) {
+      tab.goneOpen = '';
+    } else if (O.querySelector(GONE_PANELS)) {
+      tab.goneOpen = taskIdStr(currentTaskId);
+      setLazyNote(panel, 'Loading…');
+      loadGonePanels();
+    }
+  }
+
+  /**
+   * The transcript on screen reads without compact mode's view while
+   * its task runs (syncCompactMode), or with its Trajectory line open
+   * (takeGoneReload): every event shows there, so the ones that are
+   * gone are asked for, once for the transcript (loadGonePanels).  A
+   * page has such a transcript when the mode is turned off, and when
+   * the daemon sends every page of the tab the replay that a page in
+   * the mode asked for.
+   */
+  function showGonePanels() {
+    if (!O.querySelector(':scope > [data-gone]')) return;
+    if (!getTab(activeTabId).goneAsked) loadGonePanels();
+  }
+
+  /**
+   * The replay *ev* replaces the transcript of *tab*.  What the tab
+   * asked for the gone panels of the replaced one is answered or void
+   * (`goneAsked`, loadGonePanels), and a Trajectory line the reader
+   * opened is that of its task alone (`goneOpen`, goneOnToggle): the
+   * replay of another task opens none.
+   *
+   * @param {object} tab The tab.
+   * @param {object} ev The `task_events` event.
+   * @returns {boolean} Whether *ev* brings the task whose Trajectory
+   *   line the reader opened and has not folded since.
+   */
+  function takeGoneReload(tab, ev) {
+    tab.goneAsked = false;
+    if (tab.goneOpen !== taskIdStr(ev.task_id)) tab.goneOpen = '';
+    return !!tab.goneOpen;
+  }
+
+  /**
+   * The task whose Trajectory line the reader opened for its gone
+   * panels is on screen again, whole (takeGoneReload, replayTaskEvents):
+   * the line is open.  A task that has ended came with its Trajectory
+   * panel, folded, which loads its events as on a click
+   * (loadLazyPanel); the line of a running task is the next sweep's
+   * to make, open (compactSweep).
+   */
+  function openReplayedTrajectory() {
+    const panel = O.querySelector(':scope > .trajectory');
+    compactOpened = !panel;
+    if (!panel) return;
+    panel.classList.replace('collapsed', 'user-pinned');
+    loadLazyPanel(panel);
+    collapsePreview(panel);
   }
 
   /**
@@ -1002,39 +1965,13 @@
   /**
    * The Timeline line, folded and empty: the header line of a tool
    * call, which a click or the keyboard opens and folds
-   * (toggleCompactTimeline), over the chart.  It is the view's own,
+   * (toggleCompactTimeline), over the chart.  It is the page's own,
    * as the Live card is, and no panel of the task: no pass over the
    * transcript's panels takes it for one.
    * @returns {HTMLElement}
    */
   function mkCompactTimeline() {
-    const panel = mkEl('div', 'compact-timeline collapsed');
-    const hdr = mkEl('div', 'tc-h collapse-header');
-    const name = mkEl('span', 'tc-h-name');
-    name.textContent = 'Timeline';
-    hdr.appendChild(name);
-    hdr.tabIndex = 0;
-    hdr.setAttribute('role', 'button');
-    hdr.setAttribute('aria-expanded', 'false');
-    hdr.addEventListener('keydown', onDisclosureHeaderKey);
-    hdr.addEventListener('click', toggleCompactTimeline);
-    panel.appendChild(hdr);
-    panel.appendChild(mkEl('div', 'compact-timeline-b'));
-    return panel;
-  }
-
-  /**
-   * Fold the Timeline line, or open it.  Its header says which, as a
-   * folding panel's does: the chevron follows it (main.css).
-   *
-   * @param {boolean} open Whether the line is open.
-   */
-  function setCompactTimelineOpen(open) {
-    compactTimeline.classList.toggle('collapsed', !open);
-    compactTimeline.firstElementChild.setAttribute(
-      'aria-expanded',
-      String(open),
-    );
+    return mkChatLine('compact-timeline', 'Timeline', toggleCompactTimeline);
   }
 
   /**
@@ -1044,8 +1981,7 @@
    * @param {Event} e The click.
    */
   function toggleCompactTimeline(e) {
-    e.stopPropagation();
-    setCompactTimelineOpen(compactTimeline.classList.contains('collapsed'));
+    flipChatLine(e);
     syncCompactTimeline();
     followChatEnd();
   }
@@ -1063,10 +1999,14 @@
    * looks at (a hidden one, as the page's other polls have it), nor
    * while the daemon is away, where the requests would wait and all
    * be answered once it is back: the first request after either is
-   * over catches up.
+   * over catches up.  Nor is the chart of a task that is over asked
+   * for again once the daemon has drawn it (compactTimelineFinal):
+   * the line of such a task asks when it is opened, and from then on
+   * only while the daemon says that it could not draw the chart.
    */
   function requestCompactTimeline() {
     if (document.hidden || !daemonConnected) return;
+    if (compactTimelineFinal && !isRunning) return;
     api.getTaskTimeline(
       onMachine(
         {
@@ -1100,6 +2040,11 @@
     if (!Number.isSafeInteger(seq) || ev.token !== 'timeline-' + seq) return;
     if (!(seq > compactTimelineShown && seq <= compactTimelineSeq)) return;
     compactTimelineShown = seq;
+    // The line of a task that ends is stood anew (syncTaskInfo): an
+    // answer shown while no task runs was asked for after the end.
+    // One that says why the chart could not be drawn is not the last
+    // word on the task: the line's clock asks again.
+    compactTimelineFinal = !isRunning && !ev.error;
     const body = compactTimeline.lastElementChild;
     if (ev.svg) {
       let img = body.querySelector('img');
@@ -1121,7 +2066,8 @@
    * Keep the chart of the Timeline line up to date while the line
    * stands open in the transcript on screen: asked for when the line
    * opens or its task gets its id, and every COMPACT_TIMELINE_MS from
-   * then on; no more once the line is folded or away.  The open line
+   * then on while the task runs (requestCompactTimeline); no more
+   * once the line is folded or away.  The open line
    * holds the chart of the task on screen alone (its body's
    * `data-task`): what it has of that task stays until the next
    * answer is in (the chart of half a minute ago, or of before the
@@ -1146,6 +2092,7 @@
     compactTimelineTask = taskId;
     // An answer still on its way is for the task shown before.
     compactTimelineShown = compactTimelineSeq;
+    compactTimelineFinal = false;
     clearInterval(compactTimelineTimer);
     if (!taskId) return;
     requestCompactTimeline();
@@ -1164,7 +2111,7 @@
    */
   function placeCompactTimeline(anchor) {
     if (!compactTimeline.isConnected)
-      setCompactTimelineOpen(compactTimelineOpened);
+      setChatLineOpen(compactTimeline, compactTimelineOpened);
     if (anchor.nextElementSibling !== compactTimeline)
       anchor.after(compactTimeline);
     syncCompactTimeline();
@@ -1181,26 +2128,55 @@
       compactTimelineOpened = !compactTimeline.classList.contains('collapsed');
       compactTimeline.remove();
     }
+    // @@singularity:discovery-graph-drop@@
     syncCompactTimeline();
   }
 
   /**
-   * Stand the Timeline line and, after it, the Live card in the
-   * transcript on screen after *anchor* (compactSweep), the card
-   * painted for the present moment; a transcript with nothing to
-   * stand them after shows neither.
+   * Stand what the transcript on screen got after the Live card, up
+   * to *anchor*, before the Task Info line: the events that came
+   * since the lines of the chat and the card were stood there
+   * (placeCompactCard).  The events go before the lines, not the
+   * lines after the events: a browser takes the keyboard, a marked
+   * text and an open list from an element that is moved, and tells a
+   * box that the keyboard left it, which the Max budget row's box
+   * takes for its user being done with the amount (onMetaBudgetBlur).
+   * A transcript without the lines, or with nothing after the card,
+   * stays as it is, and so does one whose *anchor* stands before the
+   * card: the range from the card to it is empty.
+   *
+   * @param {Element} anchor The element the lines are to follow.
+   */
+  function compactTakeArrivals(anchor) {
+    if (taskInfoLine.parentNode !== O || !compactCard.nextElementSibling)
+      return;
+    const arrived = document.createRange();
+    arrived.setStartAfter(compactCard);
+    arrived.setEndAfter(anchor);
+    taskInfoLine.before(arrived.extractContents());
+  }
+
+  /**
+   * Stand the lines of the chat and, after them, the Live card in
+   * the transcript on screen after *anchor* (compactSweep): the Task
+   * Info line of the tab's own task, the lines that follow it
+   * (placeTaskLines), then the card, painted for the present moment.
+   * Lines that stand there stay where they are while the task's
+   * events arrive (compactTakeArrivals).  A transcript with nothing
+   * to stand them after shows none of them (parkTaskInfo).
    *
    * @param {?Element} anchor The element they follow, or null.
    */
   function placeCompactCard(anchor) {
     if (!anchor) {
+      parkTaskInfo();
       compactCard.remove();
-      dropCompactTimeline();
       return;
     }
-    placeCompactTimeline(anchor);
-    if (compactTimeline.nextElementSibling !== compactCard)
-      compactTimeline.after(compactCard);
+    compactTakeArrivals(anchor);
+    placeTaskInfo(anchor);
+    const last = placeTaskLines();
+    if (last.nextElementSibling !== compactCard) last.after(compactCard);
     paintCompactCard();
   }
 
@@ -1209,9 +2185,11 @@
    * it: the mode is off, the task is over, or the tab leaves the
    * screen (saveCurrentTab, a content tab shown in its place).  The
    * panels the view made one line are open again, none is marked as
-   * folded, the Timeline line and the Live card are gone, and so is
-   * the Trajectory panel the view made if no event was folded into
-   * it.  What is left is the transcript as it reads without the mode.
+   * folded, the Timeline line, the Artifacts line and the Live card
+   * are gone, and so is the Trajectory panel the view made if no
+   * event was folded into it.  What is left is the transcript as it
+   * reads without the mode, but for the lines of a task that is
+   * over, which syncTaskInfo stands again.
    */
   function compactOff() {
     if (!O.classList.contains('compact-mode')) return;
@@ -1235,6 +2213,20 @@
     }
     compactCard.remove();
     dropCompactTimeline();
+    dropCompactArtifacts();
+  }
+
+  /**
+   * Whether compact mode is on for the chat tab *tab*: its own word
+   * (`compactOwn`), else the mode tasks start in (compactStart).
+   *
+   * @param {?object} tab The tab, or null for none.
+   * @returns {boolean}
+   */
+  function compactOn(tab) {
+    return tab && typeof tab.compactOwn === 'boolean'
+      ? tab.compactOwn
+      : compactStart();
   }
 
   /**
@@ -1245,44 +2237,46 @@
    * tab's task runs with the mode on, the transcript on screen shows
    * the mode's view (compactSweep) with the Timeline line and the
    * Live card after its last event; otherwise the view comes off
-   * (compactOff): so it does while a content tab is shown in the
+   * (compactOff) and the lines of the chat stand where a transcript
+   * without it has them (syncTaskInfo): so it does while a content
+   * tab is shown in the
    * chat's place (setChatSurfaceVisible), where an event of the chat
-   * would put a card nobody sees back.  The card on screen keeps the
+   * would put a card nobody sees back.  A running transcript that
+   * reads without the view shows every event: the ones that are gone
+   * are asked for (showGonePanels).  The card on screen keeps the
    * task update polled (taskUpdateShown).
    */
   function syncCompactMode() {
-    const tab = compactTab();
-    const on =
-      tab && typeof tab.compactOwn === 'boolean'
-        ? tab.compactOwn
-        : compactStart();
+    const on = compactOn(compactTab());
     if (on !== compactMode) {
       compactMode = on;
       renderCompactSetting();
     }
-    if (
-      compactMode &&
-      isRunning &&
-      !document.body.classList.contains('content-tab-open')
-    ) {
+    // Whether the transcript on screen is that of a task that runs.
+    const running =
+      isRunning && !document.body.classList.contains('content-tab-open');
+    if (compactMode && running) {
       O.classList.add('compact-mode');
       placeCompactCard(compactSweep());
     } else {
       compactOff();
+      syncTaskInfo();
+      if (running) showGonePanels();
     }
     syncMetaInfoPolling();
   }
 
   /**
    * Whether the task update is on screen: in compact mode's Live
-   * card while the mode is on (the Task Info panel then leaves the
-   * task's progress out, main.css), else in the Task Info panel
-   * (metaPanelIsOpen).  Only then is it polled: each poll may run the
-   * daemon's paid update agent.
+   * card while the mode is on (the Task Info line then leaves the
+   * task's progress out, main.css), else in the Task Info line of
+   * the tab's own task while it stands open (taskInfoOpen).  Only
+   * then is it polled: each poll may run the daemon's paid update
+   * agent.
    * @returns {boolean}
    */
   function taskUpdateShown() {
-    return compactMode ? compactCard.isConnected : metaPanelIsOpen();
+    return compactMode ? compactCard.isConnected : taskInfoOpen();
   }
 
   /**
@@ -1595,13 +2589,7 @@
     closeBtn.className = 'kiss-notification-close';
     closeBtn.setAttribute('aria-label', 'Dismiss notification');
     closeBtn.textContent = '\u00d7';
-    closeBtn.addEventListener('click', () => {
-      // On a confirm / prompt toast the X is one more way to say "no":
-      // it takes the cancel button's path (onCancel, focus restore).
-      const cancel = toast.querySelector('[data-dialog-cancel]');
-      if (cancel) cancel.click();
-      else removeNotification(id);
-    });
+    closeBtn.addEventListener('click', () => removeNotification(id));
     if (ev.dontShowAgain) {
       // "Do not show this again": ticking it retires the notice for
       // good.  A page-side notice passes `onDontShowAgain`, which
@@ -1638,9 +2626,6 @@
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'kiss-notification-action';
-        if (isObj && action.danger) {
-          button.classList.add('kiss-notification-action-danger');
-        }
         if (isObj && action.svg) {
           const cleaned = kissSanitize(String(action.svg));
           const parser = new window.DOMParser();
@@ -1701,59 +2686,82 @@
     showNotification(ev);
   }
 
-  // In-page replacements for window.confirm / window.prompt, which
-  // block the page with generic OK / Cancel buttons. Both helpers
-  // render a sticky notification instead, with the SAFE choice focused so a habitual
-  // Enter never destroys anything, and Escape cancelling.
+  // A question that needs an answer before something happens (delete
+  // this file? replace that one? save before closing? a branch name)
+  // is asked where the thing asked about is: in its row, in its tab,
+  // under its button.  The notification area announces and never
+  // asks, so a question is neither lost among the notices nor shown
+  // away from what it is about.  askInline builds a question with
+  // buttons and askInlineText one with a line of text; the caller's
+  // `mount` puts it in its place.  The SAFE choice takes the focus, so
+  // a habitual Enter never destroys anything, and Escape cancels.
 
   /**
-   * The element a new confirm / prompt toast hands focus back to when it
-   * closes.  A toast that replaces an earlier question with the same id,
-   * or is chained from one (focus is inside another dialog toast, as in
-   * Create Tag's second step), inherits that toast's opener as long as it
-   * is still in the document; otherwise the opener is whatever has focus
-   * now.
+   * The question open under *id*, or null.
+   * @param {string} id The question's id (its `data-question-id`).
+   * @returns {HTMLElement|null} The `.inline-question`.
    */
-  function dialogOpener(id) {
+  function inlineQuestion(id) {
+    for (const el of document.querySelectorAll('.inline-question'))
+      if (el.dataset.questionId === id) return el;
+    return null;
+  }
+
+  /**
+   * The element a new question hands focus back to when it closes.  A
+   * question that replaces an earlier one with the same id, or is
+   * chained from one (focus is inside another question, as in Create
+   * Tag's second step), inherits that question's opener as long as it
+   * is still in the document; otherwise the opener is whatever has
+   * focus now.
+   */
+  function questionOpener(id) {
     const active = document.activeElement;
     const source =
-      findNotification(document, id) ||
-      (active && active.closest ? active.closest('.kiss-notification') : null);
+      inlineQuestion(id) ||
+      (active && active.closest ? active.closest('.inline-question') : null);
     const inherited = source && source.kissOpenerFocus;
     return inherited && inherited.isConnected ? inherited : active;
   }
 
   /**
-   * Move focus back to the element that was focused when a toast opened,
-   * unless a handler has already put it somewhere else (a follow-up
-   * prompt's input, say).  An opener that has left the document (a
-   * closed tab's button, a re-rendered row) gives way to the composer,
-   * so focus never lands on BODY.
+   * Take a question off the page and move focus back to the element
+   * that was focused when it opened, unless focus is already somewhere
+   * else (a follow-up question's input, say).  An opener that is out
+   * of sight or reach (inReach: a closed tab's button, a re-rendered
+   * row, a row of a view kept for another folder or of a folded
+   * section) or cannot take the focus (it is hidden: the question
+   * brought another tab on screen) gives way to the composer, so focus
+   * never lands on BODY.
+   * @param {HTMLElement} el The `.inline-question`.
    */
-  function restoreToastOpenerFocus(toast) {
-    const opener = toast.kissOpenerFocus;
-    toast.kissOpenerFocus = null;
+  function closeInlineQuestion(el) {
+    const opener = el.kissOpenerFocus;
+    el.kissOpenerFocus = null;
     const active = document.activeElement;
     const focusMoved =
-      active && active !== document.body && !toast.contains(active);
+      active && active !== document.body && !el.contains(active);
+    el.remove();
     if (focusMoved) return;
     const usable =
       opener &&
       opener !== document.body &&
-      opener.isConnected &&
+      inReach(opener) &&
       typeof opener.focus === 'function';
-    if (usable) {
-      opener.focus();
-      return;
-    }
+    if (usable) opener.focus();
+    if (document.activeElement !== document.body) return;
     // While a content tab is on screen in place of the chat the
     // composer is hidden by CSS (body.content-tab-open) and cannot take
     // focus, so the active tab's entry on the group strip is the
-    // fallback.
+    // fallback.  The content pane that fills the window
+    // (media/panelExpand.js) lies over both: the tab on show in its
+    // own row is the fallback then.
     const composerHidden = document.body.classList.contains('content-tab-open');
-    const fallback = composerHidden
-      ? document.querySelector('#tab-list .chat-tab.active')
-      : inp;
+    const fallback = fillsWindow(contentPane)
+      ? contentPane.querySelector('.chat-tab.active')
+      : composerHidden
+        ? document.querySelector('#tab-list .chat-tab.active')
+        : inp;
     if (fallback) fallback.focus();
   }
 
@@ -1769,21 +2777,18 @@
     cancel.click();
   }
 
-  /** Escape inside a confirm / prompt toast presses its cancel button. */
-  function onDialogToastKey(e) {
-    pressOnEscape(e, '[data-dialog-cancel]');
-  }
-
   // Inline two-step confirms (.wt-confirm under a post-task action bar,
   // .sidebar-item-confirm next to a promptlet / custom-model trash icon)
   // swap a destructive button for a Delete / Keep pair in place, a
   // .config-question asks under the row of a Settings button ("Reset
-  // Server"), a .config-help unfolds under the Settings boxes and the
+  // Server"), a .config-help unfolds under the Settings boxes, the
   // folder dialog (#folder-picker) opens under the row of a "Default
-  // working directory" button.  They answer Escape like the toasts
-  // above and count as an open popup for the sheet's Escape handler,
-  // so one Escape folds the question back into its button instead of
-  // closing the whole sheet.
+  // working directory" button and an .inline-question (askInline,
+  // askInlineText) is put where the thing it asks about is.  Escape
+  // inside one presses its Keep / Cancel button, and each counts as
+  // an open popup for the sheet's Escape handler, so one Escape folds
+  // the question back into its button instead of closing the whole
+  // sheet.
 
   /** Escape inside an inline confirm presses its Keep / Cancel button. */
   function onInlineConfirmKey(e) {
@@ -1803,6 +2808,43 @@
     return !!window.PanelExpand && window.PanelExpand.expanded() === panel;
   }
 
+  // What the page takes out of sight or out of reach, as selectors of
+  // the element or of what holds it (each a rule of main.css, or an
+  // attribute the page sets): the pane of a tab that is not picked, a
+  // folded folder or list and a hidden section (`hidden`); a view kept
+  // for the next folder and the closed drawer of a narrow page (`inert`:
+  // holdView, setMetaDrawerOpen); what a folded section of the
+  // task-info panel holds, unless the section fills the window; and
+  // what the chat view leaves out when it fills the window as #app:
+  // the status bar, and on the desktop page the side panels and the
+  // content pane too (on a narrow page the drawers open over the chat
+  // and a file takes its place).  The strip of the chat's tabs stays:
+  // the sub-agents' tabs are part of the chat view.
+  const OUT_OF_REACH = [
+    '[hidden]',
+    '[inert]',
+    '.meta-section.collapsed:not(.kiss-expanded) > :not(.meta-section-hdr)',
+    '#app.kiss-expanded > #tab-status-bar',
+    'body.remote-desktop #app.kiss-expanded > :is(#sidebar, #meta-panel, #content-pane)',
+  ].join(', ');
+
+  /**
+   * Whether the user can see and reach *el* now: it is on the page,
+   * nothing that holds it hides it or keeps it out of reach
+   * (OUT_OF_REACH), and no panel that fills the window
+   * (media/panelExpand.js) lies over it.  This is the one answer to
+   * "can a question be asked here", read from the page's own state as
+   * the style sheet reads it: a test page has no layout to measure.
+   *
+   * @param {Element|null} el An element of the page, or null.
+   * @returns {boolean} True while it is in sight and in reach.
+   */
+  function inReach(el) {
+    if (!el || !el.isConnected || el.closest(OUT_OF_REACH)) return false;
+    const filling = window.PanelExpand && window.PanelExpand.expanded();
+    return !filling || filling.contains(el);
+  }
+
   function inlineConfirmIsOpen(el) {
     return !el.hidden && el.style.display !== 'none';
   }
@@ -1812,7 +2854,7 @@
     return (
       Array.from(
         root.querySelectorAll(
-          '.wt-confirm, .sidebar-item-confirm, .config-question, .config-help, #folder-picker',
+          '.wt-confirm, .sidebar-item-confirm, .config-question, .config-help, #folder-picker, .inline-question',
         ),
       ).find(inlineConfirmIsOpen) || null
     );
@@ -1839,153 +2881,191 @@
     }
   }
 
+  /** Whether the keyboard is in a question asked in place. */
+  function questionHasFocus() {
+    const active = document.activeElement;
+    return !!active && !!active.closest('.inline-question');
+  }
+
   /**
-   * Ask the user to confirm an action with verb-labelled buttons.
-   *
-   * Renders a sticky notification (a warning, unless `severity` names
-   * another kind; headed `title` when given) whose actions are, in order,
-   * `confirmLabel` (running `onConfirm`), any `otherActions`, and
-   * `cancelLabel` (running `onCancel`, if given).  The cancel button is
-   * focused, Escape presses it, and focus returns to the element that
-   * had it when the toast opened.  Re-asking with the same `id`
-   * replaces the earlier question.
-   *
-   * @param {{id: string, message: string, title?: string,
-   *   severity?: string, confirmLabel: string,
-   *   cancelLabel: string, danger?: boolean, onConfirm: function(): void,
-   *   onCancel?: function(): void,
-   *   otherActions?: Array<{label: string, onClick: function(): void,
-   *   danger?: boolean}>}} opts
+   * Withdraw the question open under *id*, unanswered: the thing it
+   * asked about is gone (its tab was closed, its edit has ended).
+   * @param {string} id The question's id.
    */
-  function confirmAction(opts) {
-    const opener = dialogOpener(opts.id);
-    const actions = [
-      dialogAction(opts.id, {
-        label: opts.confirmLabel,
-        onClick: opts.onConfirm,
-        danger: opts.danger,
-      }),
-    ];
-    (opts.otherActions || []).forEach(action =>
-      actions.push(dialogAction(opts.id, action)),
-    );
-    actions.push(
-      dialogAction(opts.id, {label: opts.cancelLabel, onClick: opts.onCancel}),
-    );
-    showNotification({
-      id: opts.id,
-      title: opts.title,
-      message: opts.message,
-      severity: opts.severity || 'warning',
-      actions: actions,
+  function withdrawQuestion(id) {
+    const el = inlineQuestion(id);
+    if (el) closeInlineQuestion(el);
+  }
+
+  /**
+   * A new question, not yet on the page: its words and an empty row
+   * for its buttons.  A question still open under *id* is cancelled
+   * first (its `onCancel` runs), so asking twice neither stacks a
+   * second question nor drops the refusal the first one stood for.
+   *
+   * @param {string} id The question's id.
+   * @param {string} message The question's words.
+   * @returns {HTMLElement} The `.inline-question`.
+   */
+  function newQuestion(id, message) {
+    const opener = questionOpener(id);
+    const open = inlineQuestion(id);
+    if (open) open.querySelector('[data-inline-cancel]').click();
+    const el = document.createElement('div');
+    el.className = 'inline-question';
+    el.dataset.questionId = id;
+    el.setAttribute('role', 'group');
+    el.setAttribute('aria-label', message);
+    el.kissOpenerFocus = opener;
+    el.addEventListener('keydown', onInlineConfirmKey);
+    const text = document.createElement('div');
+    text.className = 'inline-question-text';
+    text.textContent = message;
+    const actions = document.createElement('div');
+    actions.className = 'inline-question-actions';
+    el.appendChild(text);
+    el.appendChild(actions);
+    return el;
+  }
+
+  /**
+   * One button of a question.
+   * @param {string} label Its words.
+   * @param {boolean} [danger] Whether it destroys something.
+   * @returns {HTMLButtonElement} The button.
+   */
+  function questionButton(label, danger) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'inline-question-btn';
+    if (danger) btn.classList.add('inline-question-btn-danger');
+    btn.textContent = label;
+    return btn;
+  }
+
+  /**
+   * The cancel button of question *el*: it takes the question off the
+   * page, hands focus back and then runs `onCancel`, if given.
+   */
+  function questionCancelButton(el, label, onCancel) {
+    const btn = questionButton(label, false);
+    btn.setAttribute('data-inline-cancel', 'true');
+    btn.addEventListener('click', () => {
+      closeInlineQuestion(el);
+      if (onCancel) onCancel();
     });
-    const toast = findNotification(document, opts.id);
-    toast.kissOpenerFocus = opener;
-    toast.onkeydown = onDialogToastKey;
-    const buttons = toast.querySelectorAll('.kiss-notification-action');
-    const cancelBtn = buttons[buttons.length - 1];
-    cancelBtn.setAttribute('data-dialog-cancel', 'true');
-    cancelBtn.focus();
+    return btn;
   }
 
   /**
-   * A confirm-toast action that hands focus back to the toast's opener
-   * before running its own handler (so a handler that moves focus
-   * itself, say by closing a tab, has the last word).
+   * Bring a question that was just put in place on screen and give
+   * *control* the focus.
    */
-  function dialogAction(id, action) {
-    return {
-      label: action.label,
-      danger: !!action.danger,
-      onClick: function () {
-        const toast = findNotification(document, id);
-        if (toast) restoreToastOpenerFocus(toast);
-        if (typeof action.onClick === 'function') action.onClick();
-      },
-    };
+  function focusQuestion(el, control) {
+    // jsdom has no scrollIntoView.
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({block: 'nearest'});
+    }
+    control.focus();
   }
 
-  /** The prompt toast's Submit: keep it open (value intact) when refused. */
-  function submitPromptToast(toast) {
-    const prompt = toast.kissPrompt;
-    const value = toast.querySelector('.kiss-notification-input').value;
-    if (prompt.onSubmit(value) === false) return;
-    removeNotification(prompt.id);
-    restoreToastOpenerFocus(toast);
+  /**
+   * Ask the user to confirm an action with verb-labelled buttons, in
+   * place.
+   *
+   * Builds a question whose buttons are, in order, every `actions`
+   * entry and then `cancelLabel` (running `onCancel`, if given), and
+   * hands it to `mount`, which puts it where the thing asked about
+   * is.  The cancel button is focused, Escape presses it, and focus
+   * returns to the element that had it when the question opened:
+   * before the picked action runs, so an action that moves focus
+   * itself (by closing a tab, say) has the last word.  Re-asking with
+   * the same `id` cancels the earlier question first.
+   *
+   * @param {{id: string, message: string,
+   *   actions: Array<{label: string, onClick: function(): void,
+   *   danger?: boolean}>, cancelLabel?: string,
+   *   onCancel?: function(): void,
+   *   mount: function(HTMLElement): void}} opts
+   * @returns {HTMLElement} The `.inline-question`.
+   */
+  function askInline(opts) {
+    const el = newQuestion(opts.id, opts.message);
+    const row = el.lastChild;
+    for (const action of opts.actions) {
+      const btn = questionButton(action.label, action.danger);
+      btn.addEventListener('click', () => {
+        closeInlineQuestion(el);
+        action.onClick();
+      });
+      row.appendChild(btn);
+    }
+    const cancel = questionCancelButton(
+      el,
+      opts.cancelLabel || 'Cancel',
+      opts.onCancel,
+    );
+    row.appendChild(cancel);
+    opts.mount(el);
+    focusQuestion(el, cancel);
+    return el;
   }
 
-  function onPromptToastSubmitClick(e) {
-    submitPromptToast(e.currentTarget.closest('.kiss-notification'));
+  /** Submit a text question: it stays open, value intact, when refused. */
+  function submitQuestion(el) {
+    const value = el.querySelector('.inline-question-input').value;
+    if (el.kissSubmit(value) === false) return;
+    closeInlineQuestion(el);
   }
 
-  function onPromptToastCancelClick(e) {
-    const toast = e.currentTarget.closest('.kiss-notification');
-    removeNotification(toast.kissPrompt.id);
-    restoreToastOpenerFocus(toast);
+  function onQuestionSubmitClick(e) {
+    submitQuestion(e.currentTarget.closest('.inline-question'));
   }
 
-  function onPromptToastInputKey(e) {
+  function onQuestionInputKey(e) {
     if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     e.stopPropagation();
-    submitPromptToast(e.currentTarget.closest('.kiss-notification'));
+    submitQuestion(e.currentTarget.closest('.inline-question'));
   }
 
   /**
-   * Ask the user for a line of text with an in-page notification.
+   * Ask the user for a line of text, in place.
    *
-   * Renders a sticky notification carrying `message`, a labelled text
-   * input (pre-filled with `value`, focused with its text selected) and
-   * two buttons: `submitLabel` and Cancel.  Enter submits, Escape
-   * cancels.  `onSubmit(value)` may return `false` to refuse the value:
-   * the notification then stays open with the typed text intact.  Focus
-   * returns to the element that had it when the toast opened.
+   * Builds a question carrying `message`, a labelled text input
+   * (pre-filled with `value`, focused with its text selected) and two
+   * buttons, `submitLabel` and Cancel, and hands it to `mount`, which
+   * puts it where the thing asked about is.  Enter submits, Escape
+   * cancels.  `onSubmit(value)` may return `false` to refuse the
+   * value: the question then stays open with the typed text intact.
+   * Focus returns to the element that had it when the question opened.
    *
    * @param {{id: string, message: string, placeholder?: string,
    *   value?: string, submitLabel: string,
-   *   onSubmit: function(string): (boolean|void)}} opts
+   *   onSubmit: function(string): (boolean|void),
+   *   mount: function(HTMLElement): void}} opts
+   * @returns {HTMLElement} The `.inline-question`.
    */
-  function promptText(opts) {
-    const opener = dialogOpener(opts.id);
-    showNotification({
-      id: opts.id,
-      message: opts.message,
-      severity: 'info',
-      sticky: true,
-    });
-    const toast = findNotification(document, opts.id);
-    toast.kissPrompt = opts;
-    toast.kissOpenerFocus = opener;
-    toast.onkeydown = onDialogToastKey;
+  function askInlineText(opts) {
+    const el = newQuestion(opts.id, opts.message);
+    const row = el.lastChild;
+    el.kissSubmit = opts.onSubmit;
     const input = document.createElement('input');
     input.type = 'text';
-    input.className = 'kiss-notification-input explorer-input';
+    input.className = 'inline-question-input explorer-input';
     input.placeholder = opts.placeholder || '';
     input.value = opts.value || '';
     input.setAttribute('aria-label', opts.message);
-    input.addEventListener('keydown', onPromptToastInputKey);
-    const field = document.createElement('div');
-    field.className = 'kiss-notification-field';
-    field.appendChild(input);
-    const row = document.createElement('div');
-    row.className = 'kiss-notification-actions';
-    const submit = document.createElement('button');
-    submit.type = 'button';
-    submit.className = 'kiss-notification-action';
-    submit.textContent = opts.submitLabel;
-    submit.addEventListener('click', onPromptToastSubmitClick);
-    const cancel = document.createElement('button');
-    cancel.type = 'button';
-    cancel.className = 'kiss-notification-action';
-    cancel.textContent = 'Cancel';
-    cancel.setAttribute('data-dialog-cancel', 'true');
-    cancel.addEventListener('click', onPromptToastCancelClick);
+    input.addEventListener('keydown', onQuestionInputKey);
+    el.insertBefore(input, row);
+    const submit = questionButton(opts.submitLabel, false);
+    submit.addEventListener('click', onQuestionSubmitClick);
     row.appendChild(submit);
-    row.appendChild(cancel);
-    toast.appendChild(field);
-    toast.appendChild(row);
-    input.focus();
+    row.appendChild(questionCancelButton(el, 'Cancel'));
+    opts.mount(el);
+    focusQuestion(el, input);
     input.select();
+    return el;
   }
 
   let isRunning = false;
@@ -2002,7 +3082,7 @@
   // chat's own model is never silently replaced by the agent's.
   let agentModel = '';
   let allModels = [];
-  // The picker is the picker of the machine the chat header's drop-down
+  // The picker is the picker of the machine the bottom strip's drop-down
   // shows (see syncModelPickerMachine): every machine's last `models`
   // reply as {models, selected} ('' = this daemon, seeded with the
   // template's model), `selected` being the machine's default model,
@@ -2096,9 +3176,16 @@
   // (paintCachedHistory); painted once per page, and never a source
   // of a page-two fetch.  Its first HISTORY_CACHE_ROWS rows are kept:
   // more than a panel shows, and not the whole of a long list at every
-  // refresh.
+  // refresh.  The page kept is its user's own: several people may
+  // sign in to one machine from one browser, so it carries a tag of
+  // the sign-in it was listed for and is neither painted nor kept for
+  // another (ownHistoryCache).
   const HISTORY_CACHE_KEY = 'sorcar-history-page1';
   const HISTORY_CACHE_ROWS = 200;
+  // The sign-in this page's rows are listed for, as a tag
+  // (historySignInTag), as of the transport's last word on its
+  // connection (noteHistorySignIn).
+  let historySignIn = historySignInTag();
   let historyCachePainted = false;
   let historyCachePainting = false;
   let historyRefreshWanted = false;
@@ -2190,11 +3277,10 @@
   // the run announces itself with 'clear'.
   let pendingTaskText = '';
   let currentTaskId = null;
-  // The chat and task the user is looking at — the ones the Task Info
-  // rows describe — as the history list knows them: its row and its
-  // chat panel carry the highlight.  Set from the visible tab
-  // (reportVisibleTask).  The pending flag asks the next repaint to
-  // scroll the row into view.
+  // The chat and task the user is looking at, as the history list
+  // knows them: its row and its chat panel carry the highlight.  Set
+  // from the visible tab (reportVisibleTask).  The pending flag asks
+  // the next repaint to scroll the row into view.
   let historyActiveChatId = '';
   let historyActiveTaskId = '';
   // The machine that chat lives on ('' for this one): a database copied
@@ -2204,6 +3290,17 @@
   // carries a highlight too (visibleChatProject).
   let historyActiveProject = '';
   let historyActiveScrollPending = false;
+  // Whether the user is at the list: their last key, press, turn of
+  // the wheel or touch was in it (noteHistoryInUse).  The list is
+  // theirs to place meanwhile: it does not go to the row of the task
+  // on screen, whatever becomes of that task.
+  let historyInUse = false;
+  // The view of the rows on screen (noteHistoryView): the search and
+  // the filters they were asked with (historyViewKey), kept apart as
+  // the stream, and how the list groups them.  The same view built
+  // again keeps its place.
+  let historyRenderedView = null;
+  let historyRenderedStream = null;
   // Whether that chat's tab runs a task: its panel, its project's and
   // the running task's row then carry the running mark too.
   let historyActiveRunning = false;
@@ -2241,18 +3338,20 @@
   const historyChatMoves = new Map();
   // Settings of the active tab's OWN current task (model, worktree /
   // parallel modes, budget, start time, chat / task / parent ids) —
-  // what the Task Info panel shows while the tab's own task is the one
-  // on screen. Mirrors currentTaskName's lifecycle.
+  // what the Task Info line of that task shows (#task-info). Mirrors
+  // currentTaskName's lifecycle.
   let currentTaskSettings = null;
   // Settings of each spliced-in `.adjacent-task` neighbour, keyed by its
-  // container, so the Task Info rows can follow the reader across
-  // neighbours (see updateVisibleTask) and leave with the container.
+  // container: what the neighbour's own Task Info line shows
+  // (neighbourInfoList) and what the history list highlights while the
+  // reader is on that task (reportVisibleTask).  They leave with the
+  // container.
   const adjacentTaskSettings = new WeakMap();
-  // The `.adjacent-task` neighbour whose time the Task Info panel's
-  // Time row shows (paintMetaTime) while the panel's rows are lent to
-  // it (updateVisibleTask); null while they describe the tab's own
-  // task. Set wherever the rows are lent or taken back.
-  let metaTimeNeighbour = null;
+  // The `.adjacent-task` neighbour the reader is looking at
+  // (updateVisibleTask), whose row the history list highlights
+  // (reportVisibleTask); null while the reader is on the tab's own
+  // task.
+  let visibleNeighbour = null;
   let oldestLoadedTaskId = null;
   let newestLoadedTaskId = null;
   let adjacentLoading = false;
@@ -2276,7 +3375,7 @@
   let tabs = [];
   let activeTabId = '';
   // The machine the tasks of a new chat run on when nothing says
-  // otherwise ('' = this machine): the chat header's drop-down pick,
+  // otherwise ('' = this machine): the bottom strip's drop-down pick,
   // ONE global setting the daemon persists (config `last_machine`) and
   // broadcasts to every surface (`machineChanged`).  A chat opened
   // from another one ("+", openNewChat) takes that chat's machine
@@ -2314,7 +3413,7 @@
   // `work_dir`, the Settings sheet's "Default working directory".
   let configWorkDir = '';
   // Per chat tab, the folder of this machine the user picked for it in
-  // the chat header's drop-down: where its tasks run, whatever the
+  // the bottom strip's drop-down: where its tasks run, whatever the
   // defaults say.  A chat without an entry follows the defaults.  The
   // pick is the tab's in the daemon's tab registry (the `pickedWorkDir`
   // of its `tabs_state` row), where every surface reads it: this map
@@ -2329,6 +3428,24 @@
   // Kept like tabWorkDirPicks (the row's `pickedModel` and
   // `pickedModelMachine`).
   const tabModelPicks = new Map();
+  // Per chat tab, the Max budget the user set for it in the Task Info
+  // panel (takeMetaBudget), in dollars.  Every task the tab starts
+  // carries it as `maxBudget` (sendMessage), over the budget of its
+  // project, of the Settings sheet and of its machine; a chat without
+  // one follows those.  The daemon's tab registry has no field for it:
+  // the page keeps it, persisted like tabMachinePicks.
+  const tabBudgetPicks = new Map();
+  // Per chat tab, the amount the user set while the tab's run had not
+  // named its task yet (takeMetaBudget): the budget of the first task
+  // that run names, sent once the tab holds that task's settings
+  // (flushAskedBudget), which is when its daemon takes a change.  The
+  // page gives it up, and the amount stays the tab's alone, as soon as
+  // it cannot tell that the tab is starting that run still: the run
+  // ends or is lost (setTabRunning), goes on from a task that named
+  // itself (adoptTabTask) or has its transcript read again
+  // (`task_events`), the connection drops (releaseMetaBudgetSave), the
+  // tab closes (forgetClosedTabState).
+  const tabBudgetAsks = new Map();
   // The picks made on this page that the daemon has not answered yet:
   // 'workDir <tabId>' or 'model <tabId>' -> the token sent with the
   // pick's command (armPick), which the daemon echoes in the `acks` of
@@ -2348,7 +3465,7 @@
   let projects = [];
   const chatProjects = new Map();
   // Per tab, the project its chat goes into while the daemon has not
-  // created that chat yet (the header's pick on a new chat, or the
+  // created that chat yet (the strip's pick on a new chat, or the
   // project row the chat was opened from): sent as `projectId` with
   // the chat's first task.  The project of a chat that exists is the
   // daemon's word (chatProjects).  Persisted like tabMachinePicks.
@@ -2507,6 +3624,14 @@
       // asked for as a `download` (openUnsupportedFile): its reload
       // asks for them the same way.
       contentDownload: false,
+      // A player whose /file/ link died asks for its file again
+      // (renderMediaPlayer): that request's token, where the player
+      // had got to (for the player of that request's reply alone), the
+      // reply it showed and its holder, which is in the document for
+      // as long as the lost player awaits a reload of the tab
+      // (failContentReload).  Null until then, and again once a player
+      // of the tab plays or the tab shows another reply.
+      contentMediaRetry: null,
       // A previewable (.md/.html) content tab renders its PREVIEW by
       // default with an "Edit source" toggle in the Save bar (see
       // renderPreviewableContent): which surface is showing (kept
@@ -2629,7 +3754,7 @@
    *               ran.
    *
    * Either is about the machine the tab's task runs on (its binding):
-   * a tab whose picker shows another machine -- the chat header's
+   * a tab whose picker shows another machine -- the bottom strip's
    * drop-down moved while the task ran -- shows no override.
    */
   function applyModelPick(tabId, model, source) {
@@ -3054,7 +4179,7 @@
    * The folder of this machine a tab browses and its next task runs
    * in.  A chat in a project runs in the project's default folder, its
    * own or else the default of Settings (defaultWorkDirForTab): a
-   * folder picked in the header's drop-down has no say there.  A chat
+   * folder picked in the strip's drop-down has no say there.  A chat
    * in no project runs in the folder the user picked for it in that
    * drop-down (tabWorkDirPicks), else in the default of Settings.
    * Until the daemon has named a default, either runs in the folder
@@ -3077,16 +4202,8 @@
     const tab = getTab(activeTabId);
     if (!tab) return;
     if (tab.isContentTab) return;
-    // visibletask-coverage:start
-    // The status row may be describing a neighbouring task the reader
-    // scrolled into. That is a viewing position, not the tab's
-    // identity, so a tab is always saved under its own task. This has to
-    // be read before the transcript is detached below, while #output
-    // still has the geometry the reader was looking at.
-    const shownRegion = visibleRegion();
-    const neighbour = shownRegion && regionNeighbour(shownRegion);
-    // visibletask-coverage:end
     tab.welcomeVisible = welcome ? welcome.style.display !== 'none' : true;
+    leaveWelcome();
     if (welcome && welcome.parentNode === O) O.removeChild(welcome);
     // Compact mode is a view of the transcript on screen: the tab
     // leaves without it, and the one that comes on screen gets it
@@ -3094,6 +4211,9 @@
     // update: the poll stops here and starts anew, with a request at
     // once, when the card of the tab that comes is on screen.
     compactOff();
+    // Nor does the Task Info line of its task travel: it is the
+    // page's, and waits for the transcript that comes (syncTaskInfo).
+    parkTaskInfo();
     syncMetaInfoPolling();
     saveLockedSubpanelOffsets();
     // Reading back to a task (seekSoughtTask) ends with the reader
@@ -3118,28 +4238,22 @@
     compactOpened = false;
     tab.outputFragment.compactTimelineOpened = compactTimelineOpened;
     compactTimelineOpened = false;
+    // And whether the reader had the Task Info line and the
+    // Artifacts line of the transcript open (parkTaskInfo,
+    // dropCompactArtifacts).
+    tab.outputFragment.taskInfoOpened = taskInfoOpened;
+    taskInfoOpened = false;
+    tab.outputFragment.compactArtifactsOpened = compactArtifactsOpened;
+    compactArtifactsOpened = false;
     // visibletask-coverage:start
+    // A tab is saved under its own task, whichever task of the thread
+    // the reader had scrolled onto: that is a viewing position, not
+    // the tab's identity.
     tab.taskText = currentTaskName;
     tab.pendingTaskText = pendingTaskText;
-    // Always the tab's OWN task's settings: the info block may be
-    // showing a neighbour's, but that is a viewing position too.
     tab.taskSettings = currentTaskSettings;
     tab.statusTextContent = statusText ? statusText.textContent : 'Ready';
-    tab.statusTokensText = neighbour
-      ? currentTaskMetrics.tokens
-      : statusTokens
-        ? statusTokens.textContent
-        : '';
-    tab.statusBudgetText = neighbour
-      ? currentTaskMetrics.budget
-      : statusBudget
-        ? statusBudget.textContent
-        : '';
-    tab.statusStepsText = neighbour
-      ? currentTaskMetrics.steps
-      : statusSteps
-        ? statusSteps.textContent
-        : '';
+    saveStatusRowTo(tab);
     // visibletask-coverage:end
     tab.agentModel = agentModel;
     tab.attachments = attachments;
@@ -3277,6 +4391,10 @@
     // records which chat is on screen. Content tabs deliberately do not
     // report: viewing a file leaves the represented chat untouched.
     reportChatTab(tab.id);
+    // The Task Info line is the page's: it waits unseen for the
+    // transcript that comes (syncTaskInfo), whatever becomes of the
+    // one that goes.
+    parkTaskInfo();
     O.innerHTML = '';
     // A switched-to (or newly created) tab is a fresh view, so any
     // scroll lock the user engaged on the previous tab's chat no
@@ -3291,6 +4409,15 @@
     compactOpened = restoredTranscript && !!tab.outputFragment.compactOpened;
     compactTimelineOpened =
       restoredTranscript && !!tab.outputFragment.compactTimelineOpened;
+    taskInfoOpened = restoredTranscript && !!tab.outputFragment.taskInfoOpened;
+    compactArtifactsOpened =
+      restoredTranscript && !!tab.outputFragment.compactArtifactsOpened;
+    // The task id lands before the lines of the chat are back
+    // (syncTaskInfo: an open Timeline line asks for the chart of this
+    // tab's task) and before the Task Info repaint: without settings
+    // to read the ids from, the repaint reports the tab's own task id
+    // to the history list, not the previous tab's.
+    currentTaskId = tab.currentTaskId !== undefined ? tab.currentTaskId : null;
     if (restoredTranscript) {
       O.appendChild(tab.outputFragment);
       tab.outputFragment = null;
@@ -3303,15 +4430,19 @@
       // and that repaint must read this tab's, not the one the user
       // just left.
       restoreLockedSubpanelOffsets();
+      // The Task Info line is back in the transcript before the chat
+      // lands: a line that came after the landing would leave a
+      // running tab one line short of its end.  The lines after it
+      // are those of a task that is over, which the tab says here:
+      // the page's flag is still that of the tab that left (the
+      // callers set it next), and lines stood for a task that runs
+      // would leave the landing past the end once they go.
+      syncTaskInfo(tab.isRunning);
     }
     currentTaskSettings = tab.taskSettings || null;
     currentTaskName = (tab.taskText || '').trim();
     pendingTaskText = tab.pendingTaskText || '';
-    // The task id lands before the Task Info repaint: without settings
-    // to read the ids from, the repaint reports the tab's own task id
-    // to the history list, not the previous tab's.
-    currentTaskId = tab.currentTaskId !== undefined ? tab.currentTaskId : null;
-    metaTimeNeighbour = null;
+    visibleNeighbour = null;
     updateMetaTaskDetails(currentTaskSettings);
     // Both land before the shown task: its repaint follows the tab's
     // machine (syncChatMachine), and the machine of a new chat must not
@@ -3325,8 +4456,7 @@
     if (statusBudget) statusBudget.textContent = tab.statusBudgetText;
     if (statusSteps) statusSteps.textContent = tab.statusStepsText;
     // visibletask-coverage:start
-    // The restored numbers are this tab's own: they are what the status
-    // row must come back to after the reader visits a neighbour.
+    // The restored numbers are those of this tab's own task.
     currentTaskMetrics = {
       tokens: tab.statusTokensText || '',
       budget: tab.statusBudgetText || '',
@@ -3401,8 +4531,8 @@
   // default) or 'high' (body.high-contrast: the full-contrast
   // palettes web_server.py inlines).  The text size is the root font
   // size in px, which every CSS size is a rem or em of: 13 unless the
-  // font buttons of the Chats strip changed it.  All three are
-  // persisted in localStorage.
+  // font buttons of the side panel's strip (#meta-footer) changed it.
+  // All three are persisted in localStorage.
   const REMOTE_THEME_KEY = 'kissRemoteTheme';
   const REMOTE_CONTRAST_KEY = 'kissRemoteContrast';
   const REMOTE_FONT_SIZE_KEY = 'kissRemoteFontSize';
@@ -3416,10 +4546,10 @@
   const AUTO_THEME_CHECK_MS = 60 * 1000;
 
   const THEME_SUN_SVG =
-    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>';
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>';
 
   const THEME_MOON_SVG =
-    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
 
   /**
    * A saved appearance choice, or `fallback` when nothing valid is
@@ -3506,8 +4636,9 @@
   // with a moon while the page is light, "Light mode" with a sun while
   // it is dark.  The contrast and auto buttons are on/off buttons: each
   // keeps its name and is pressed while high contrast, or auto mode,
-  // is on.  All three are icon buttons of the strip under the Chats
-  // list, so the name is the button's tooltip and its accessible name.
+  // is on.  All three are icon buttons of the strip at the bottom of
+  // the side panel, so the name is the button's tooltip and its
+  // accessible name.
   function updateThemeButton(btn) {
     const light = document.body.classList.contains('light-theme');
     const label = light ? 'Dark mode' : 'Light mode';
@@ -3530,7 +4661,7 @@
     );
   }
 
-  /** Refresh the three appearance buttons of the Chats strip. */
+  /** Refresh the three appearance buttons of the side panel's strip. */
   function updateAppearanceButtons() {
     const themeBtn = document.getElementById('theme-btn');
     if (themeBtn) updateThemeButton(themeBtn);
@@ -3815,8 +4946,8 @@
    * the root's (--theme-font-size, which tips.js reads too); the
    * Monaco editors and the terminals take theirs from JS, and an open
    * preview is told: its menu and a rendered Markdown document hold
-   * the size they were built with.  A font button of the Chats strip
-   * is disabled when its step would leave the limits.
+   * the size they were built with.  A font button of the side panel's
+   * strip is disabled when its step would leave the limits.
    */
   function applyFontSize() {
     const size = appearance.fontSize;
@@ -3845,8 +4976,8 @@
   }
 
   /**
-   * Click on a font button of the Chats strip: move the text size by
-   * the button's data-font-step (-1 or 1) px and remember it.
+   * Click on a font button of the side panel's strip: move the text
+   * size by the button's data-font-step (-1 or 1) px and remember it.
    * @param {Event} e The click.
    */
   function onFontStepClick(e) {
@@ -3857,11 +4988,10 @@
     applyFontSize();
   }
 
-  // The buttons of the two strips: the one under the Chats list
-  // (#sidebar-footer: appearance, text size) and the one under the
-  // task-info panel (#meta-footer: git commit, pull request); the
-  // tiles of the panel's Apps tab (terminal, browser, office) and the
-  // rows over the Chats list ("+ New", Settings).  One that opens a
+  // The buttons of the strip under the task-info panel's sections
+  // (#meta-footer: appearance, text size); the tiles of that panel's Apps
+  // tab (terminal, browser, office) and the rows over the Chats list
+  // ("+ New", Settings).  One that opens a
   // tab, a chat or a sheet first leaves the drawer it is in on a
   // phone or a narrow window, which would cover what it opens; a
   // docked panel stays (closeMetaDrawer, closeSidebar).
@@ -3898,7 +5028,10 @@
    * machine is signed in to, in a tab of its own, or say why it cannot
    * be opened.  The link is good for one use, so every answer gets a
    * new frame; the frame is another origin's and talks to the office
-   * alone, never to this page.  An office of this page's own origin is
+   * alone.  Of this page it asks one thing, a chat with a model of
+   * the user's (the AI bridge below), and says the nonce this page
+   * adds to its link (`ai`) when it does.  An office of this page's
+   * own origin is
    * not framed: the sandbox lets the office's scripts run as their
    * origin, which the office needs for its own requests, and that
    * origin would be this page's, with this page in their reach.
@@ -3921,8 +5054,44 @@
       });
       return;
     }
+    const tab = newFrameTab('Office');
+    const frame = document.createElement('iframe');
+    frame.className = 'office-frame';
+    frame.setAttribute(
+      'sandbox',
+      'allow-scripts allow-same-origin allow-downloads allow-popups allow-forms allow-modals allow-presentation',
+    );
+    // Copying needs the clipboard; a slide show of a presentation needs the whole screen, a
+    // screen that stays awake and, to be sent to another screen, allow-presentation above;
+    // recording one or captioning it needs the camera and the microphone, which the office
+    // itself refuses unless its administrator started it with --capture.
+    frame.setAttribute(
+      'allow',
+      'clipboard-write; fullscreen; camera; microphone; screen-wake-lock',
+    );
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    const nonce = frameNonce();
+    tab.officeAi = {
+      frame: frame,
+      origin: new URL(ev.url, location.href).origin,
+      nonce: nonce,
+      // What bounds a chat: the daemon's answer to the frame's hello.
+      limits: null,
+    };
+    frame.src = ev.url + '&ai=' + nonce;
+    newContentViewEl(tab, 'office-tab-view').appendChild(frame);
+    switchToTab(tab.id);
+  }
+
+  /**
+   * Add the tab that shows an app of the tunnel server in a frame (the
+   * Office, Connect).
+   * @param {string} title The tab's name.
+   * @returns {Object} The new tab, not yet shown.
+   */
+  function newFrameTab(title) {
     const workspace = ownerWorkspace();
-    const tab = makeTab('Office');
+    const tab = makeTab(title);
     tab.isContentTab = true;
     tab.contentNotAFile = true;
     tab.contentPath = '';
@@ -3931,17 +5100,273 @@
     tab.ownerBrowseMachine = workspace.machine;
     tab.ownerBrowseWorkDir = workspace.workDir;
     tabs.push(tab);
+    return tab;
+  }
+
+  /**
+   * @returns {string} 16 random bytes in hex, for the link of a frame:
+   *     only that frame can say them.
+   */
+  function frameNonce() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), b =>
+      b.toString(16).padStart(2, '0'),
+    ).join('');
+  }
+
+  /** Ask the daemon for the link that shows KISS Connect to this page's user. */
+  function onConnectClick() {
+    closeMetaDrawer();
+    api.connectOpen({
+      theme: document.body.classList.contains('light-theme') ? 'light' : 'dark',
+    });
+  }
+
+  /**
+   * The daemon's answer to connectOpen (kiss/server/commands.py): show
+   * KISS Connect, where this page's user signs the connectors in, in a
+   * tab of its own, or say why it cannot be opened.  The tunnel server
+   * this machine is signed in to serves it beside KISS Office.  The
+   * link is good for one use, so every answer gets a new frame; the
+   * frame is another origin's and talks to KISS Connect alone.  A
+   * sign-in opens the provider's own page in a window that the frame's
+   * sandbox does not reach (a provider shows its page to no sandbox),
+   * and a device code is there to be copied.  The frame tells this
+   * page one thing, that something changed (onConnectMessage), and
+   * says the nonce this page adds to its link (`n`) when it does.
+   * As with the office, a KISS Connect of this page's own origin is
+   * not framed.
+   * @param {{url: (string|undefined), error: (string|undefined)}} ev
+   *     The answer.
+   */
+  function openConnectTab(ev) {
+    const own =
+      ev.url && new URL(ev.url, location.href).origin === location.origin;
+    if (!ev.url || own) {
+      showNotification({
+        id: 'connect-open-error',
+        severity: 'error',
+        message: own
+          ? 'KISS Connect must be served from another origin than this page.'
+          : ev.error || 'KISS Connect could not be opened.',
+      });
+      return;
+    }
+    const tab = newFrameTab('Connect');
     const frame = document.createElement('iframe');
     frame.className = 'office-frame';
     frame.setAttribute(
       'sandbox',
-      'allow-scripts allow-same-origin allow-downloads allow-popups allow-forms allow-modals',
+      'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals',
     );
     frame.setAttribute('allow', 'clipboard-write');
     frame.setAttribute('referrerpolicy', 'no-referrer');
-    frame.src = ev.url;
+    tab.connect = {
+      frame: frame,
+      origin: new URL(ev.url, location.href).origin,
+      nonce: frameNonce(),
+    };
+    frame.src = ev.url + '&n=' + tab.connect.nonce;
     newContentViewEl(tab, 'office-tab-view').appendChild(frame);
     switchToTab(tab.id);
+  }
+
+  /**
+   * A message some window posted to this page: when the frame of a
+   * Connect tab says that something changed there (a connector was
+   * signed in or out), have the daemon bring the connectors of this
+   * page's user in step.  A window is heard when it is the frame of a
+   * Connect tab, shows KISS Connect and says the nonce this page wrote
+   * into that frame's link; any other message is ignored.
+   * @param {MessageEvent} event The message.
+   */
+  function onConnectMessage(event) {
+    const msg = event.data;
+    // A daemon frame has no source window, and neither has the frame of
+    // a tab whose view is off the page: it must not pass for that one.
+    if (!msg || msg.kissConnect !== 1 || !event.source) return;
+    const tab = tabs.find(
+      t => t.connect && t.connect.frame.contentWindow === event.source,
+    );
+    if (!tab || msg.type !== 'changed') return;
+    if (event.origin !== tab.connect.origin || msg.nonce !== tab.connect.nonce)
+      return;
+    api.connectSync({});
+  }
+
+  /**
+   * The daemon's connectSynced: the connectors of this page's user are
+   * in step with KISS Connect, so the Connectors panel shows them anew;
+   * or what kept one of them, or all, from it.
+   * @param {{ok: (boolean|undefined), error: (string|undefined),
+   *     errors: (Object<string, string>|undefined)}} ev The answer.
+   */
+  function onConnectSynced(ev) {
+    const refused = Object.keys(ev.errors || {}).map(
+      key => key.split('/')[0] + ': ' + ev.errors[key],
+    );
+    if (ev.error) refused.unshift(ev.error);
+    if (refused.length) {
+      showNotification({
+        id: 'connect-sync-error',
+        severity: 'error',
+        message: refused.join('\n'),
+      });
+    }
+    if (ev.ok) requestAppsRefresh();
+  }
+
+  // ---- The AI bridge of KISS Office (protocol "kiss-office-ai" 1) ----
+  //
+  // KISS Office asks the models of this page's user through this page,
+  // a chat or what was said into its microphone to be written down:
+  // the office's frame posts a request (Office.ai, the office's ai.js),
+  // the page sends it to the daemon as an officeAi command
+  // (kiss/server/office_ai.py) and posts the daemon's officeAiReply
+  // events back into the frame.  The page relays and nothing more: it
+  // knows no model and keeps no request.  A window is heard when it is
+  // the frame of an Office tab, shows the office and says the nonce
+  // this page wrote into that frame's link; any other message gets no
+  // answer.  A command leaves on the connection that is up or not at
+  // all: the daemon answers the connection that asked, and stops the
+  // chats of one that closed.
+
+  /**
+   * Post a message of the AI bridge into the office frame of a tab.
+   * It arrives only while the frame shows the office.
+   * @param {Object} tab An Office tab.
+   * @param {Object} message The message: its type and its fields.
+   */
+  function postToOffice(tab, message) {
+    const bridge = tab.officeAi;
+    const frameWindow = bridge.frame.contentWindow;
+    if (!frameWindow) return;
+    frameWindow.postMessage(
+      Object.assign({kissOfficeAi: 1, nonce: bridge.nonce}, message),
+      bridge.origin,
+    );
+  }
+
+  /**
+   * Why a chat an office frame asks for is not sent to the daemon, or
+   * null when it may go.  A request is measured as the daemon measures
+   * it, by the length of its JSON text: one over the limit must not
+   * get onto this page's connection.
+   * @param {Object} bridge The officeAi of the frame's tab.
+   * @param {*} request The chat request.
+   * @return {?{code: string, message: string}} The error, or null.
+   */
+  function officeChatRefusal(bridge, request) {
+    if (!bridge.limits) {
+      return {code: 'unavailable', message: 'Say hello first.'};
+    }
+    let length = 0;
+    try {
+      length = JSON.stringify(request).length;
+    } catch (_e) {
+      return {code: 'bad_request', message: 'A chat request is JSON.'};
+    }
+    if (length <= bridge.limits.request_chars) return null;
+    return {
+      code: 'too_large',
+      message:
+        'A request has at most ' + bridge.limits.request_chars + ' characters.',
+    };
+  }
+
+  /**
+   * Why a sound an office frame wants written down is not sent to the
+   * daemon, or null when it may go.  The daemon takes base64 text of
+   * at most the `audio_chars` its `ready` named: a longer one must not
+   * get onto this page's connection.
+   * @param {Object} bridge The officeAi of the frame's tab.
+   * @param {*} audio The sound.
+   * @return {?{code: string, message: string}} The error, or null.
+   */
+  function officeAudioRefusal(bridge, audio) {
+    if (!bridge.limits) {
+      return {code: 'unavailable', message: 'Say hello first.'};
+    }
+    if (typeof audio !== 'string') {
+      return {code: 'bad_request', message: 'A sound is base64 text.'};
+    }
+    if (audio.length <= bridge.limits.audio_chars) return null;
+    return {
+      code: 'too_large',
+      message:
+        'A sound has at most ' +
+        bridge.limits.audio_chars +
+        ' characters of base64.',
+    };
+  }
+
+  /**
+   * A message some window posted to this page: when it is a request of
+   * the AI bridge from the frame of an Office tab, send it to the
+   * daemon.  A chat, a sound or a list of models that cannot leave is
+   * answered here with its error; a hello or a cancel that cannot
+   * leave needs no answer.
+   * @param {MessageEvent} event The message.
+   */
+  function onOfficeAiMessage(event) {
+    const msg = event.data;
+    // A daemon frame has no source window, and neither has the frame of
+    // a tab whose view is off the page: it must not pass for that one.
+    if (!msg || msg.kissOfficeAi !== 1 || !event.source) return;
+    const tab = tabs.find(
+      t => t.officeAi && t.officeAi.frame.contentWindow === event.source,
+    );
+    if (!tab) return;
+    const bridge = tab.officeAi;
+    if (event.origin !== bridge.origin || msg.nonce !== bridge.nonce) return;
+    const op = msg.type;
+    const ops = ['hello', 'models', 'chat', 'transcribe', 'cancel'];
+    if (ops.indexOf(op) < 0) return;
+    const id = typeof msg.id === 'string' ? msg.id : '';
+    const command = {type: 'officeAi', op: op, bridge: tab.id, id: id};
+    let error = null;
+    if (op === 'chat') {
+      error = officeChatRefusal(bridge, msg.request);
+      command.request = msg.request;
+    } else if (op === 'transcribe') {
+      error = officeAudioRefusal(bridge, msg.audio);
+      command.audio = msg.audio;
+    }
+    if (!error && transport.postLive(command)) return;
+    if (op === 'hello' || op === 'cancel') return;
+    postToOffice(tab, {
+      type: 'error',
+      id: id,
+      error: error || {
+        code: 'unavailable',
+        message: 'KISS Sorcar has lost the connection to its daemon.',
+      },
+    });
+  }
+
+  /**
+   * The daemon's answer to an officeAi command: post it into the frame
+   * of the Office tab that asked.  The limits its `ready` names are
+   * kept, for officeChatRefusal and officeAudioRefusal.
+   * @param {Object} ev The officeAiReply event.
+   */
+  function onOfficeAiReply(ev) {
+    const tab = tabs.find(t => t.officeAi && t.id === ev.bridge);
+    if (!tab) return;
+    if (ev.event === 'ready') tab.officeAi.limits = ev.limits;
+    const message = Object.assign({}, ev, {type: ev.event});
+    delete message.bridge;
+    delete message.event;
+    postToOffice(tab, message);
+  }
+
+  /**
+   * The connection to the daemon dropped: tell every office frame.
+   * The chats it was waiting for are stopped there and never answer.
+   */
+  function officeAiDown() {
+    tabs.forEach(t => {
+      if (t.officeAi) postToOffice(t, {type: 'down'});
+    });
   }
 
   /**
@@ -4021,7 +5446,7 @@
   //
   // The daemon sends `signin` after `ready` while the brand's sign-in
   // hook ($KISS_HOME/signin, kiss/server/signin.py) says the user is
-  // not logged in: a panel under the chat header (chat.html
+  // not logged in: a panel at the top of the chat pane (chat.html
   // #chat-panels), in the flow of the page, with one button per
   // provider.  It covers nothing: the page beside it stays in use, and
   // "Not now" (or Escape, with the keyboard inside it) puts it away.
@@ -4282,6 +5707,19 @@
   // where it stands among the panes, and how wide, is the pane
   // layout's business (layoutPanes).
 
+  // The content pane (chat.html): its own tab row and, under it, the
+  // area of the content tabs' views (ensureContentArea).  It is what
+  // fills the window at "Expand contents" (media/panelExpand.js), on
+  // every layout, and the row lists the content tabs meanwhile on a
+  // stacked surface too, whose strip lies under the pane then: the
+  // rows are painted again when the pane takes the window and when it
+  // gives it back.
+  const contentPane = document.getElementById('content-pane');
+  contentPane.addEventListener('kiss-panel-expand', renderTabBar);
+  contentPane
+    .querySelector('.content-pane-close')
+    .addEventListener('click', onContentPaneClose);
+
   /** Whether the chat and content panes sit side by side (desktop remote). */
   function splitLayout() {
     return document.body.classList.contains('remote-desktop');
@@ -4427,9 +5865,12 @@
   }
 
   /**
-   * The content pane's tab row (split layout): every file, browser and
-   * terminal tab in tab order, the pane's tab highlighted.  Empty, and
-   * hidden by CSS, on a stacked surface.
+   * The content pane's own tab row: every file, browser and terminal
+   * tab in tab order, the tab on show highlighted.  The split layout
+   * lists them here.  A stacked surface lists them in the strip
+   * (renderTabBar) and here only while the pane fills the window,
+   * over that strip; otherwise the row is empty and holds the pane's
+   * expand button alone (main.css).
    */
   function renderContentTabBar(split) {
     const list = document.getElementById('content-tab-list');
@@ -4438,14 +5879,16 @@
     list.setAttribute('aria-label', 'Open files');
     const focused = focusedStripEntry(list);
     const contentTabs = tabs.filter(t => t.isContentTab);
-    renderStrip(list, split ? contentTabs : [], activeContentTabId);
+    const listed = split || fillsWindow(contentPane);
+    const shownId = shownContentTabId();
+    renderStrip(list, listed ? contentTabs : [], shownId);
     syncContentPaneOpen(split && contentTabs.length > 0);
     // @@singularity:userchat-tabs-sync@@
-    if (!split) return;
+    if (!listed) return;
     const activeEl = list.querySelector('.chat-tab.active');
-    if (activeEl && activeContentTabId !== lastScrolledContentTabId)
+    if (activeEl && shownId !== lastScrolledContentTabId)
       activeEl.scrollIntoView({block: 'nearest', inline: 'nearest'});
-    lastScrolledContentTabId = activeContentTabId;
+    lastScrolledContentTabId = shownId;
     restoreStripFocus(list, focused);
   }
 
@@ -4727,6 +6170,8 @@
     activateAdjacentTab(tab);
     renderTabBar();
     persistTabState();
+    // The phone's composer follows the chat now on screen.
+    syncMobileInputDrawer();
   }
 
   // Which tab takes over when the tab the user was on is closed.
@@ -4743,8 +6188,12 @@
   // tabs, landing on an unrelated chat would be a surprise.  A file
   // that filled the screen in place of the chat hands over to a file of
   // its group only; otherwise the chat it was reached from comes back,
-  // the one a swipe back returns to.  In the split layout the chat pane
-  // never shows a content tab, so only chat tabs are candidates there.
+  // the one a swipe back returns to.  The content pane that fills the
+  // window lists the files of every chat and keeps the window until
+  // the last of them closes: the nearest takes over there, of whichever
+  // group, as in the split layout's pane (closeContentTab).  In the
+  // split layout the chat pane never shows a content tab, so only chat
+  // tabs are candidates there.
   // Returns null when no tab is left (the caller opens a fresh chat tab
   // then).
   function pickSuccessorTab(closed, origIdx) {
@@ -4755,6 +6204,10 @@
       if (parent && isChat(parent)) return parent;
       return nearestTab(origIdx, isChat) || nearestTab(origIdx, ok);
     }
+    const inPane = fillsWindow(contentPane)
+      ? nearestTab(origIdx, t => ok(t) && t.isContentTab)
+      : null;
+    if (inPane) return inPane;
     const owner = tabOwner(closed);
     const root = owner ? rootTabOf(owner) : null;
     const inGroup = root
@@ -4911,10 +6364,14 @@
    * Task Info rows and the usage numbers said of its task.
    */
   function clearChatSurface() {
+    parkTaskInfo();
     O.innerHTML = '';
-    // What compact mode kept of that transcript goes with it.
+    // What compact mode and the lines of the chat kept of that
+    // transcript goes with it.
     compactOpened = false;
     compactTimelineOpened = false;
+    taskInfoOpened = false;
+    compactArtifactsOpened = false;
     setRunningState(false);
     currentTaskName = '';
     currentTaskId = null;
@@ -4956,11 +6413,11 @@
   /**
    * Forget the per-tab state of a chat tab that closed here (closeTab)
    * or on another surface (reconcileTabs): its pending file links, its
-   * machine pick and binding, the project, folder and model picked for
-   * it, the ready reports it had not delivered, and the answers the
-   * page holds for it (the ones it sent, sentAnswers, and the one kept
-   * for its question, savedAskDrafts), which have no text box to come
-   * back to.
+   * machine pick and binding, the project, folder, model and budget
+   * picked for it, the ready reports it had not delivered, and the
+   * answers the page holds for it (the ones it sent, sentAnswers, and
+   * the one kept for its question, savedAskDrafts), which have no text
+   * box to come back to.
    * @param {string} id The closed tab's id.
    */
   function forgetClosedTabState(id) {
@@ -4973,6 +6430,8 @@
     // machine's check is that machine's, whichever tab picked.)
     endWorkDirCheck(workDirCheckKey('', id));
     tabModelPicks.delete(id);
+    tabBudgetPicks.delete(id);
+    tabBudgetAsks.delete(id);
     tabBoundMachines.delete(id);
     discardReadyReports(id);
     // sharing-coverage:start
@@ -5023,8 +6482,7 @@
       '<p>Files the agent opens, files picked in the Explorer, the ' +
       'browser and the terminal (from the \u2026 menu) show here.</p>';
     contentArea.appendChild(empty);
-    const app = document.getElementById('app');
-    if (app) app.insertBefore(contentArea, inputAreaEl);
+    contentPane.appendChild(contentArea);
     return contentArea;
   }
 
@@ -5091,7 +6549,7 @@
     sidebar: 'History panel',
     chat: 'Chat',
     content: 'Editor',
-    meta: 'Task info panel',
+    meta: 'Side panel',
   };
   const PANE_ORDER_KEY = 'kiss-pane-order';
   const PANE_WIDTH_KEYS = {
@@ -5102,10 +6560,9 @@
   // The rows of the chat pane's column under the row of the grips, top
   // to bottom: the areas remote-codex.css puts the chat's parts in.
   const CHAT_PANE_AREAS = [
-    'machine',
+    'strip',
     'panels',
     'settings',
-    'strip',
     'chat',
     'sheet',
     'composer',
@@ -5249,7 +6706,7 @@
   function paneColumnAreas(name) {
     if (name === 'chat') return ['gchat', ...CHAT_PANE_AREAS];
     const rows = CHAT_PANE_AREAS.map(() => name);
-    // The content pane's tab row stands beside the chat's header.
+    // The content pane's tab row stands beside the chat's tab row.
     if (name === 'content') rows[0] = 'ctabs';
     return ['g' + name, ...rows];
   }
@@ -5284,6 +6741,8 @@
     const rows = columns[0].areas.map(
       (_area, row) => '"' + columns.map(c => c.areas[row]).join(' ') + '"',
     );
+    // The strip along the bottom of the window runs under every pane.
+    rows.push('"' + columns.map(() => 'bottom').join(' ') + '"');
     app.style.setProperty(
       'grid-template-columns',
       columns.map(c => c.width).join(' '),
@@ -5749,7 +7208,7 @@
   // block is the tab plumbing.  Only the surface showing the tab
   // receives frames: showContentTab / hideContentArea report the
   // visible size through browserViewport.  For a chat bound to a
-  // registered machine (the header's drop-down) the page opens in
+  // registered machine (the strip's drop-down) the page opens in
   // THAT machine's browser: browserOpen carries `machine`, the daemon
   // (kiss/server/remote_views.py) relays the machine's events stamped
   // `machine` with the tab id namespaced `browser__N@machine`, and
@@ -5887,7 +7346,7 @@
     // The shell starts in the workspace the surface is browsing (the
     // chat's folder), which the side views keep showing for this tab
     // as they do for a file opened from that chat.  For a chat bound
-    // to a registered machine (the header's drop-down) the shell runs
+    // to a registered machine (the strip's drop-down) the shell runs
     // on that machine, in the chat's folder there (kiss/server/
     // remote_views.py forwards the commands), and the tab names it.
     const owner = getTab(ownerChatTabId());
@@ -6021,6 +7480,10 @@
     // The transcript comes in pieces: the folded panels are fetched
     // when they are opened (loadLazyPanel).
     req.lazy = true;
+    // A running task that the tab shows in compact mode comes without
+    // what the panels behind its Trajectory line hold: a gone panel
+    // stands for each (appendGonePanels).
+    req.compact = compactOn(tab);
     api.resumeSession(req);
   }
 
@@ -6281,11 +7744,38 @@
       } catch (_e) {}
       tab.contentBlobUrl = '';
     }
-    // The sticky save-conflict toast belongs to the editor being torn down;
-    // orphaned, its "Reload from disk" action would open a surprise new tab
-    // for a closed editor's path.
-    removeNotification('file-save-conflict-' + tab.id);
-    removeNotification('close-dirty-' + tab.id);
+  }
+
+  /**
+   * Put a question about file tab *tab* into the tab's own view, under
+   * its Save bar, and bring the tab on screen so that the question is
+   * seen: nothing stays over it, neither a drawer of a phone or a
+   * narrow window nor a panel that fills the window (a save may be
+   * refused long after it was asked for).  A panel that holds the tab
+   * shows the question and keeps the window: the content pane does.
+   * The chat view holds every pane and gives the window back all the
+   * same: it shows no file on the desktop page, and on a narrow page
+   * the file stands in the chat's place, so it is the chat no longer
+   * that fills the window.  The question leaves the page with the
+   * view (disposeTabContentView), so none outlives its editor.  One
+   * question at a time across the file tabs: a question another one
+   * still has open gets its safe answer, so none waits unseen in a
+   * view that is not on screen.
+   * @param {object} tab The content tab.
+   * @param {HTMLElement} el The question.
+   */
+  function mountInContentTab(tab, el) {
+    for (const open of document.querySelectorAll(
+      '#content-tab-area .content-tab-view > .inline-question',
+    ))
+      open.querySelector('[data-inline-cancel]').click();
+    if (shownContentTabId() !== tab.id) switchToTab(tab.id);
+    tab.contentSaveBar.after(el);
+    closeSidebar();
+    closeMetaDrawer();
+    const filling = window.PanelExpand && window.PanelExpand.expanded();
+    if (filling && (filling.id === 'app' || !filling.contains(el)))
+      window.PanelExpand.close();
   }
 
   /**
@@ -6293,30 +7783,42 @@
    * close (the close follows the daemon's fileSaved reply), Don't save,
    * or Keep editing.  Keep editing is the focused choice and the one
    * Escape takes, so no habitual key press throws the edits away.
+   *
+   * @param {object} tab The content tab.
+   * @param {function(): void} [then] What goes on once the tab is on
+   *     its way out (the tabs still to close, closeContentTabsInTurn).
+   *     Keep editing does not run it.
    */
-  function askToSaveBeforeClose(tab) {
-    confirmAction({
+  function askToSaveBeforeClose(tab, then) {
+    askInline({
       id: 'close-dirty-' + tab.id,
       message: "'" + (tab.title || 'This file') + "' has unsaved changes.",
-      confirmLabel: 'Save and close',
-      onConfirm: function () {
-        saveAndCloseContentTab(tab);
-      },
-      otherActions: [
+      actions: [
+        {
+          label: 'Save and close',
+          onClick: function () {
+            saveAndCloseContentTab(tab);
+            if (then) then();
+          },
+        },
         {
           label: "Don't save",
           danger: true,
           onClick: function () {
             closeContentTab(tab.id, true);
+            if (then) then();
           },
         },
       ],
       cancelLabel: 'Keep editing',
       onCancel: function () {
-        // Keep editing (or Escape / X) while a Save-bar save is in flight
+        // Keep editing (or Escape) while a Save-bar save is in flight
         // withdraws the close, not the save: the reply just marks the
         // tab clean.
         tab.contentCloseAfterSave = false;
+      },
+      mount: function (el) {
+        mountInContentTab(tab, el);
       },
     });
   }
@@ -6355,6 +7857,10 @@
     // Closing a terminal tab hangs its shell up, as closing a terminal
     // window does.
     if (tab.isTerminalTab) api.terminalClose({tab_id: tabId});
+    // Nobody reads what the models still write for a closed Office tab.
+    if (tab.officeAi) {
+      transport.postLive({type: 'officeAi', op: 'cancel', bridge: tabId});
+    }
     // A file opened from this one (the Explorer names the tab on screen
     // as the owner) stays in the same group: it moves up to this tab's
     // own owner (see rootTabOf).
@@ -7045,7 +8551,8 @@
       Math.max(0, Math.min(r.left, window.innerWidth - el.offsetWidth - 4)) +
       'px';
     el.style.top = r.bottom + 'px';
-    el.style.maxHeight = Math.max(80, window.innerHeight - r.bottom - 4) + 'px';
+    el.style.maxHeight =
+      Math.max(80, window.innerHeight - r.bottom - dropdownGap()) + 'px';
     btn.classList.add('open');
     btn.setAttribute('aria-expanded', 'true');
     openContentMenu = {bar: bar, btn: btn, el: el};
@@ -7400,10 +8907,8 @@
       );
       return;
     }
-    // 16 random bytes in hex: nobody else can name the document.
-    const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), b =>
-      b.toString(16).padStart(2, '0'),
-    ).join('');
+    // Nobody else can name the document.
+    const token = randomHex();
     const name = pathBaseName(tab.contentPath);
     window.open(
       '/view/' + token + '/' + encodeURIComponent(name),
@@ -7681,7 +9186,18 @@
     fileOpenSeq += 1;
     return 'open:' + fileOpenSeq;
   }
-  function reloadContentTab(tab) {
+
+  /**
+   * Re-read *tab*'s file from disk under a new `reload:` token (see
+   * contentReloadSeq).  With *download*, or in a tab that shows a
+   * file's bytes as a download, the bytes are asked for as a file to
+   * save (askFileBytes).  The tab is marked as such by the reply
+   * alone: a failed download leaves its next reload a plain one.
+   *
+   * @param {Object} tab The content tab.
+   * @param {boolean=} download True to ask for the file's bytes.
+   */
+  function reloadContentTab(tab, download) {
     contentReloadSeq += 1;
     tab.contentReloadRequested = 'reload:' + contentReloadSeq;
     tab.contentReloadVersionId = contentVersionId(tab);
@@ -7690,7 +9206,7 @@
       tabId: tab.ownerTabId || activeTabId,
       token: tab.contentReloadRequested,
     };
-    if (tab.contentDownload) fields.download = true;
+    if (download || tab.contentDownload) fields.download = true;
     api.send(contentTabCommand(tab, fields));
   }
 
@@ -7747,27 +9263,30 @@
     const error = ev.error || 'Save failed';
     setContentSaveStatus(tab, error, true);
     if (ev.conflict) {
-      updateNotification({
+      // Asked in the file's own view; Keep editing answers neither and
+      // leaves the reason in the Save bar.
+      askInline({
         id: 'file-save-conflict-' + tab.id,
         message:
           error + '. Overwrite it with your edits, or reload it and lose them?',
-        severity: 'warning',
         actions: [
-          // The closures outlive the toast's tab if the toast is somehow
-          // still up after the tab closed; acting on a dead tab must no-op.
           {
             label: 'Overwrite',
-            onClick: () => {
-              if (getTab(tab.id)) saveContentTab(tab, true);
+            onClick: function () {
+              saveContentTab(tab, true);
             },
           },
           {
             label: 'Reload from disk',
-            onClick: () => {
-              if (getTab(tab.id)) reloadContentTab(tab);
+            onClick: function () {
+              reloadContentTab(tab);
             },
           },
         ],
+        cancelLabel: 'Keep editing',
+        mount: function (el) {
+          mountInContentTab(tab, el);
+        },
       });
       return;
     }
@@ -7859,28 +9378,26 @@
   // The channel must be one the PREVIEWED PAGE cannot forge — its own
   // scripts run in this same iframe, and a plain window message from
   // them is indistinguishable from one sent by this bootstrap. So the
-  // parent hands the bootstrap a private MessagePort instead (see
-  // wireContentPreviewSaveKey): only the holder of a port can talk on
-  // it. To keep the page from stealing the port or spoofing its
-  // delivery, this script is inserted BEFORE any previewed markup
-  // (withContentSaveKeyBridge) and captures every primitive it needs
-  // (Reflect.apply, the MessageEvent getters, stopImmediatePropagation,
-  // MessagePort.postMessage) while the realm is still pristine; its
-  // window listener is therefore FIRST in line and hides the delivery
-  // event from later listeners with the captured native
-  // stopImmediatePropagation. e.isTrusted is [LegacyUnforgeable], so
-  // synthetic events the page dispatches can never pass for the real
-  // delivery or a real keypress.
-  function contentSaveKeyBridgeHtml() {
+  // bootstrap talks on a private MessagePort: only the holder of a
+  // port can talk on it. It makes the channel itself and hands the
+  // parent the other end in a hello that names *nonce*, which the
+  // parent wrote into this document alone (onPreviewHello). The page
+  // never learns the nonce, so it cannot say that hello, not even
+  // from a document it puts in the frame in place of this one (it may
+  // navigate its frame, or write over its document). For that, this
+  // script is inserted BEFORE any previewed markup (withFirstScript)
+  // and, while the realm is still pristine, takes its own element,
+  // whose text holds the nonce, out of the document and captures
+  // every primitive it needs later (Reflect.apply, preventDefault,
+  // MessagePort.postMessage, the KeyboardEvent getters). e.isTrusted
+  // is [LegacyUnforgeable], so synthetic events the page dispatches
+  // can never pass for a real keypress.
+  function contentSaveKeyBridgeHtml(nonce) {
     return (
       '<script>(function(){"use strict";' +
+      'document.currentScript.remove();' +
       'var app=Reflect.apply;' +
-      'var MP=MessageEvent.prototype;' +
       'var gd=Object.getOwnPropertyDescriptor;' +
-      'var dataGet=gd(MP,"data").get;' +
-      'var srcGet=gd(MP,"source").get;' +
-      'var portsGet=gd(MP,"ports").get;' +
-      'var stopNow=Event.prototype.stopImmediatePropagation;' +
       'var prevent=Event.prototype.preventDefault;' +
       'var portPost=MessagePort.prototype.postMessage;' +
       'var KP=KeyboardEvent.prototype;' +
@@ -7889,16 +9406,11 @@
       'var metaGet=gd(KP,"metaKey").get;' +
       'var altGet=gd(KP,"altKey").get;' +
       'var shiftGet=gd(KP,"shiftKey").get;' +
-      'var parentWin=window.parent;' +
-      'var port=null;' +
-      'window.addEventListener("message",function(e){' +
-      'var d=null;try{d=app(dataGet,e,[])}catch(_e){return}' +
-      'if(!d||d.kissPreviewSavePort!==true)return;' +
-      'app(stopNow,e,[]);' +
-      'if(port!==null||!e.isTrusted||app(srcGet,e,[])!==parentWin)return;' +
-      'var ps=null;try{ps=app(portsGet,e,[])}catch(_e){return}' +
-      'if(ps&&ps[0])port=ps[0];' +
-      '});' +
+      'var channel=new MessageChannel();' +
+      'var port=channel.port1;' +
+      'parent.postMessage({kissPreviewSavePort:true,nonce:"' +
+      nonce +
+      '"},"*",[channel.port2]);' +
       'document.addEventListener("keydown",function(e){' +
       // e.isTrusted is [LegacyUnforgeable]; every OTHER property is
       // read through the getters captured above, because the page can
@@ -7910,20 +9422,21 @@
       'var k=app(keyGet,e,[]);' +
       'if(k!=="s"&&k!=="S")return;' +
       'app(prevent,e,[]);' +
-      'if(port!==null)try{app(portPost,port,["save"])}catch(_e){}' +
+      'try{app(portPost,port,["save"])}catch(_e){}' +
       '},true);' +
       '})();</' +
       'script>'
     );
   }
 
-  // The bridge goes right after the doctype (or at the very start):
-  // it must be the FIRST script the iframe parses, so it runs before
-  // any script of the previewed page — see contentSaveKeyBridgeHtml.
-  // (Inserting before an existing doctype would push the document
-  // into quirks mode and change how the preview renders.)
-  function withContentSaveKeyBridge(html) {
-    const boot = contentSaveKeyBridgeHtml();
+  // A bridge (*boot*: the Ctrl/Cmd+S one, the one that lets pictures
+  // and links be dragged out) goes right after the doctype (or at the
+  // very start): it must be among the FIRST scripts the iframe
+  // parses, so it runs before any script of the previewed page — see
+  // contentSaveKeyBridgeHtml.  (Inserting before an existing doctype
+  // would push the document into quirks mode and change how the
+  // preview renders.)
+  function withFirstScript(html, boot) {
     const m = /^\s*<!doctype[^>]*>/i.exec(html);
     if (!m) return boot + html;
     const at = m.index + m[0].length;
@@ -7932,59 +9445,112 @@
 
   // Render *html* inside *view* in a sandboxed iframe (`allow-scripts`
   // only, i.e. an opaque origin), with the Copy / Select All context
-  // menu shipped into the document (see withContentContextMenu) and,
-  // for an editable preview, the Ctrl/Cmd+S bridge. Returns the
-  // iframe so the caller can wire its save port.  The pictures the
-  // document names by file path (relative to content tab *tab*'s
-  // file) are fetched first, so the document appears once they are
-  // in (see inlinePreviewImages); an opaque origin could not load
-  // them itself.
+  // menu shipped into the document (see withContentContextMenu), for
+  // an editable preview the Ctrl/Cmd+S bridge, and on a page that
+  // drags the bridge that lets its pictures and links be dragged out
+  // (previewDragBridge); the bridges say hello by a nonce made for
+  // this iframe (onPreviewHello). Returns the iframe so the caller
+  // can name the tab its saves are for.  The pictures the document
+  // names by file path (relative to content tab *tab*'s file) are
+  // fetched first, so the document appears once they are in (see
+  // inlinePreviewImages); an opaque origin could not load them itself.
   function appendContentHtmlFrame(view, html, saveKeyBridge, tab) {
     const iframe = document.createElement('iframe');
     iframe.className = 'content-html-frame';
     iframe.setAttribute('sandbox', 'allow-scripts');
     iframe.addEventListener('load', onPreviewFrameLoad);
-    if (saveKeyBridge) html = withContentSaveKeyBridge(html || '');
+    const nonce = randomHex();
+    previewNonces.set(iframe, nonce);
+    if (saveKeyBridge) {
+      html = withFirstScript(html || '', contentSaveKeyBridgeHtml(nonce));
+    }
+    if (window.KissDrag && typeof MessageChannel === 'function') {
+      html = withFirstScript(html || '', previewDragBridgeHtml(nonce));
+    }
     view.appendChild(iframe);
-    inlinePreviewImages(html, tab, ready => {
+    inlinePreviewImages(html, tab, (ready, pictures) => {
+      previewPictures.set(iframe, pictures);
       iframe.srcdoc = withMobileSwipe(withContentContextMenu(ready));
     });
     return iframe;
   }
 
-  // Hand the bridge inside *iframe* its private save port. A message
-  // on port1 can only come from the port2 the bootstrap holds in a
-  // closure — the previewed page has no way to reach either port, so
-  // unlike a window message it cannot fake a Ctrl/Cmd+S (verified by
+  // What the bridges of each preview say hello by: iframe -> the
+  // nonce in the document this page wrote for it.
+  const previewNonces = new WeakMap();
+  // The preview each bridge's port came from: port -> iframe.
+  const previewOfPort = new WeakMap();
+  // The tab a Ctrl/Cmd+S in each editable preview saves: iframe -> tab.
+  const previewSaveTabs = new WeakMap();
+
+  /** A name nobody can guess: 16 random bytes in hex. */
+  function randomHex() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), b =>
+      b.toString(16).padStart(2, '0'),
+    ).join('');
+  }
+
+  /**
+   * A bridge of a preview says hello (*e*: a message at this window)
+   * and hands over the port it talks on.  A bridge is the first
+   * script of the document this page wrote into a preview's frame,
+   * and names the nonce written there for it.  The previewed page
+   * never learns that nonce: neither it, nor a document it puts in
+   * its frame in place of this page's, nor a frame of its own is
+   * taken for a bridge, so none of them has a port to make up a save
+   * or a drag on.
+   */
+  function onPreviewHello(e) {
+    const said = e.data;
+    // Not what the daemon says, nor an event that is no message's.
+    const port = e.ports && e.ports[0];
+    if (!port || !said || typeof said.nonce !== 'string') return;
+    const iframe = Array.from(
+      document.querySelectorAll('iframe.content-html-frame'),
+    ).find(frame => frame.contentWindow === e.source);
+    if (!iframe || previewNonces.get(iframe) !== said.nonce) return;
+    if (said.kissPreviewSavePort === true) takePreviewSavePort(iframe, port);
+    else if (said.kissPreviewDragPort === true) {
+      takePreviewDragPort(iframe, port);
+    }
+  }
+
+  // A Ctrl/Cmd+S in *iframe*, an editable preview, saves *tab*: its
+  // bridge tells of one on a port of its own (takePreviewSavePort).
+  // A message on that port can only come from the bridge, which holds
+  // the other end in a closure, so unlike a window message the
+  // previewed page cannot fake a Ctrl/Cmd+S (verified by
   // test_hostile_preview_page_cannot_forge_a_save).
   function wireContentPreviewSaveKey(tab, iframe) {
-    if (typeof MessageChannel !== 'function') return;
     // The port of the iframe this one replaces is done with.
     closeContentPreviewPort(tab);
-    // Every load of the frame gets a fresh channel: a transferred
-    // port2 is spent, and the frame loads again when a picture of
-    // the document arrives late (see inlinePreviewImages).
-    iframe.addEventListener('load', () => {
-      // A frame already replaced must not take over the port of the
-      // one that replaced it.
-      if (!iframe.isConnected) return;
-      closeContentPreviewPort(tab);
-      // eslint-disable-next-line no-undef -- MessageChannel is a browser global
-      const channel = new MessageChannel();
-      tab.contentPreviewPort = channel.port1;
-      channel.port1.onmessage = () => {
-        // Saves only while this tab is the one on screen and still
-        // shows THIS iframe (a re-rendered preview gets a new port).
-        if (shownContentTabId() !== tab.id || !tab.contentEditor) return;
-        if (!iframe.isConnected) return;
-        saveContentTab(tab, false);
-      };
-      try {
-        iframe.contentWindow.postMessage({kissPreviewSavePort: true}, '*', [
-          channel.port2,
-        ]);
-      } catch (_e) {}
-    });
+    previewSaveTabs.set(iframe, tab);
+  }
+
+  /**
+   * The Ctrl/Cmd+S bridge of the document in *iframe* hands over its
+   * *port* (onPreviewHello).  Every document of the frame has a port
+   * of its own (the frame loads again when a picture of the document
+   * arrives late, see inlinePreviewImages): the one before is done
+   * with.
+   */
+  function takePreviewSavePort(iframe, port) {
+    const tab = previewSaveTabs.get(iframe);
+    closeContentPreviewPort(tab);
+    tab.contentPreviewPort = port;
+    previewOfPort.set(port, iframe);
+    port.onmessage = onPreviewSaveSaid;
+  }
+
+  /** The bridge of a preview tells of a Ctrl/Cmd+S in it (*e*: its message). */
+  function onPreviewSaveSaid(e) {
+    const iframe = previewOfPort.get(e.target);
+    const tab = previewSaveTabs.get(iframe);
+    // Saves only while this tab is the one on screen and still shows
+    // THIS iframe (a re-rendered preview gets a new port).
+    if (shownContentTabId() !== tab.id || !tab.contentEditor) return;
+    if (!iframe.isConnected) return;
+    saveContentTab(tab, false);
   }
 
   /** Close a previewable tab's save port (its iframe is going away). */
@@ -8060,6 +9626,10 @@
     // listing): never "the file open in the editor" (editorContext).
     tab.contentNotAFile = ev.isVirtual === true || ev.isDirectory === true;
     tab.contentDownload = ev.download === true;
+    // A lost player's request (renderMediaPlayer) is over with any
+    // reply but its own: the player of another starts at the beginning.
+    const retry = tab.contentMediaRetry;
+    if (retry && retry.token !== ev.token) tab.contentMediaRetry = null;
     renderContentBody(tab, view, ev);
     // Everything that lives on disk (a file of any kind, a folder
     // listing) can be re-read from it; a commit's patch or a search
@@ -8111,8 +9681,15 @@
       renderCodeContent(tab, dirHolder, ev.content || '', 'plaintext', false);
       return;
     }
+    // A file whose content no tab shows (binary, past its cap): what it
+    // is, and what can be done with it.
+    if (ev.unsupported) {
+      renderFileInfo(tab, view, ev, '');
+      return;
+    }
     // A PDF or an image the daemon served as bytes: pdfView.js draws
-    // the PDF's pages, an <img> shows the picture.
+    // the PDF's pages, an <img> shows the picture; a video or a sound
+    // file plays from its link.
     if (ev.binary) {
       renderBinaryContent(tab, view, ev);
       return;
@@ -8148,7 +9725,13 @@
       renderPreviewableContent(tab, view, ev, true);
       return;
     }
-    if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+    // An SVG picture is a document of its own: previewed like an HTML
+    // page (scripts sandboxed), its source a toggle away.
+    if (
+      lower.endsWith('.html') ||
+      lower.endsWith('.htm') ||
+      lower.endsWith('.svg')
+    ) {
       renderPreviewableContent(tab, view, ev, false);
       return;
     }
@@ -8175,15 +9758,33 @@
   }
 
   /**
-   * Show a binary file's bytes (base64 in *ev*) in *view*: a PDF in the
-   * pdf.js viewer (pdfView.js), an image as a picture, anything else as
-   * a download link.  The bytes asked for as a `download`
-   * (openUnsupportedFile) are a download link too, whatever their type.
-   * The blob: URL is released when the tab is disposed.
+   * Show a binary file in *view*: a video or a sound file in a player
+   * streaming it from its /file/ link, and from its bytes (base64 in
+   * *ev*) a PDF in the pdf.js viewer (pdfView.js), an image as a
+   * picture, anything else as what it is with a download link.  The
+   * bytes asked for as a `download` (askFileBytes) are a download link
+   * too, whatever their type.  The blob: URL is released when the tab
+   * is disposed.
    */
   function renderBinaryContent(tab, view, ev) {
     const mime = String(ev.mime || 'application/octet-stream');
     const shown = ev.download !== true;
+    if (shown && !ev.base64 && /^(video|audio)\//.test(mime)) {
+      // The /file/ link of a registered machine's daemon is not one
+      // this page can reach.
+      if (ev.url && !tab.ownerBrowseMachine) {
+        renderMediaPlayer(tab, view, ev, mime);
+      } else {
+        renderFileInfo(
+          tab,
+          view,
+          ev,
+          '',
+          'Files of another machine cannot be streamed; download it to play it.',
+        );
+      }
+      return;
+    }
     let url = '';
     let bytes = null;
     try {
@@ -8227,50 +9828,239 @@
       holder.appendChild(img);
       return;
     }
-    const link = document.createElement('a');
-    link.className = 'content-binary-note';
-    link.href = url;
-    link.download = ev.name || 'file';
-    link.textContent = 'Download ' + (ev.name || 'file');
-    holder.appendChild(link);
+    holder.remove();
+    renderFileInfo(tab, view, ev, url);
+  }
+
+  /**
+   * Play the video or sound file *ev* names in *view*, streamed from
+   * the /file/ link the daemon gave it (the player asks for the parts
+   * it plays).  A player whose parts stop coming has lost its link (the
+   * daemon keeps its links in memory, and was restarted): it asks for
+   * the file again (tab.contentMediaRetry), and the player of that
+   * request's reply goes on where it was.  That is tried once until a
+   * player of the tab plays or the tab shows another reply; a player
+   * that cannot ask, or whose tab's reload brings no file (that
+   * request, or the reload the user asked for in its place:
+   * failContentReload), leaves the sentence that it stopped loading.
+   * A file the browser cannot play (a codec it lacks) is shown as what
+   * it is instead, with its download.
+   *
+   * @param {Object} tab The content tab.
+   * @param {Element} view The tab's `.content-tab-view` element.
+   * @param {Object} ev The fileContent reply (`url`, `name`, `size`).
+   * @param {string} mime The file's `video/*` or `audio/*` type.
+   */
+  function renderMediaPlayer(tab, view, ev, mime) {
+    const holder = document.createElement('div');
+    holder.className = 'content-binary-holder content-media-holder';
+    view.appendChild(holder);
+    const player = document.createElement(
+      mime.indexOf('video/') === 0 ? 'video' : 'audio',
+    );
+    player.className = 'content-media';
+    player.controls = true;
+    player.preload = 'metadata';
+    player.addEventListener('playing', () => {
+      // A lost player that is started again reports that it plays,
+      // and plays nothing.
+      if (!player.error) tab.contentMediaRetry = null;
+    });
+    player.addEventListener('error', () => {
+      if (!holder.isConnected) return;
+      // MEDIA_ERR_NETWORK: it played, and its parts stopped coming.
+      if (!player.error || player.error.code !== 2) {
+        holder.remove();
+        renderFileInfo(tab, view, ev, '', 'This browser cannot play it.');
+      } else if (tab.contentMediaRetry || !daemonConnected) {
+        showMediaStopped(tab, holder, ev);
+      } else {
+        reloadContentTab(tab);
+        tab.contentMediaRetry = {
+          token: tab.contentReloadRequested,
+          time: player.currentTime,
+          ev,
+          holder,
+        };
+      }
+    });
+    player.src = ev.url;
+    if (tab.contentMediaRetry) player.currentTime = tab.contentMediaRetry.time;
+    holder.appendChild(player);
+  }
+
+  /**
+   * Say in *tab*, in place of the player in *holder*, that the file of
+   * the fileContent reply *ev* stopped loading: the player's /file/
+   * link died and no new one came (renderMediaPlayer).  The card's
+   * Download asks for the file's bytes: its link is the dead one.
+   * Nothing when that player is no longer what the tab shows: the tab
+   * says so already, or shows another reply.
+   *
+   * @param {Object} tab The content tab.
+   * @param {Element} holder The player's `.content-media-holder`.
+   * @param {Object} ev The fileContent reply the player showed.
+   */
+  function showMediaStopped(tab, holder, ev) {
+    if (!holder.isConnected) return;
+    const view = holder.parentNode;
+    holder.remove();
+    renderFileInfo(
+      tab,
+      view,
+      {...ev, url: ''},
+      '',
+      'It stopped loading. Reload it to play it again.',
+    );
+  }
+
+  /**
+   * *tab*'s pending reload brings no file (an error, a dropped
+   * connection): nothing awaits its token any more.  A player that
+   * lost its link and is still in the tab awaited that reload (the
+   * request it made, or the reload the user asked for in its place):
+   * it says that it stopped loading (showMediaStopped).
+   *
+   * @param {Object} tab The content tab.
+   */
+  function failContentReload(tab) {
+    const retry = tab.contentMediaRetry;
+    if (retry) showMediaStopped(tab, retry.holder, retry.ev);
+    tab.contentReloadRequested = false;
+  }
+
+  /**
+   * A file size for people: bytes, KB, MB or GB (powers of 1024).
+   *
+   * @param {number} bytes The size.
+   * @returns {string} E.g. "12 bytes", "3.4 MB".
+   */
+  function fileSizeText(bytes) {
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    if (bytes < 1024) return bytes + (bytes === 1 ? ' byte' : ' bytes');
+    let size = bytes / 1024;
+    let unit = 0;
+    while (size >= 1024 && unit < units.length - 1) {
+      size /= 1024;
+      unit += 1;
+    }
+    return (size < 10 ? size.toFixed(1) : Math.round(size)) + ' ' + units[unit];
+  }
+
+  /**
+   * Say in *view* what the file of *ev* is when its content is not
+   * shown (a binary file, one past its cap, a video the browser cannot
+   * play, bytes asked for as a download): its name, size and type, a
+   * sentence on why, and its actions.  Download saves it: from
+   * *blobUrl* (its bytes are here), from its /file/ link, or, for a
+   * file of a registered machine (whose links this page cannot reach),
+   * by asking for its bytes first (askFileBytes).  A file of this
+   * machine too large for its link to answer whole (`noDownload`) has
+   * no Download, and the sentence says so.  A page on the daemon's own
+   * machine that may start programs can also have the file opened by
+   * its default application (openWithDefaultApp).
+   *
+   * @param {Object} tab The content tab.
+   * @param {Element} view The tab's `.content-tab-view` element.
+   * @param {Object} ev The fileContent reply.
+   * @param {string} blobUrl The file's bytes as a blob: URL, or ''.
+   * @param {string=} why The sentence on why nothing is shown, when
+   *     not the reply's own.
+   */
+  function renderFileInfo(tab, view, ev, blobUrl, why) {
+    const name = ev.name || pathBaseName(ev.path || '') || 'file';
+    const machine = String(tab.ownerBrowseMachine || '');
+    const card = document.createElement('div');
+    card.className = 'content-file-info';
+    const title = document.createElement('div');
+    title.className = 'content-file-info-name';
+    title.textContent = name;
+    const meta = document.createElement('div');
+    meta.className = 'content-file-info-meta';
+    const facts = [];
+    if (typeof ev.size === 'number') facts.push(fileSizeText(ev.size));
+    facts.push(ev.mime || 'unknown type');
+    meta.textContent = facts.join(' \u00b7 ');
+    const note = document.createElement('div');
+    note.className = 'content-file-info-note';
+    if (why) note.textContent = why;
+    else if (blobUrl) note.textContent = 'Ready to save.';
+    else if (ev.tooLarge) note.textContent = 'Too large to show here.';
+    else note.textContent = 'There is no preview for this type of file.';
+    const actions = document.createElement('div');
+    actions.className = 'content-file-info-actions';
+    card.append(title, meta, note, actions);
+    if (ev.noDownload === true && !machine && !blobUrl) {
+      note.textContent += ' It is also too large to download here.';
+    } else if (blobUrl || (ev.url && !machine)) {
+      const link = document.createElement('a');
+      link.className = 'content-file-info-btn';
+      link.href = blobUrl || ev.url + '?download=1';
+      link.download = name;
+      link.textContent = 'Download';
+      actions.appendChild(link);
+    } else {
+      appendFileInfoButton(actions, 'Download', () => askFileBytes(tab));
+    }
+    if (daemonOpensBrowser && onDaemonMachine() && !machine && ev.path) {
+      appendFileInfoButton(actions, 'Open with Default App', () =>
+        openWithDefaultApp(tab, ev),
+      );
+    }
+    view.appendChild(card);
+  }
+
+  /** Add a button labelled *label* that runs *onClick* to *actions*. */
+  function appendFileInfoButton(actions, label, onClick) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'content-file-info-btn';
+    btn.textContent = label;
+    btn.addEventListener('click', onClick);
+    actions.appendChild(btn);
   }
 
   // The openWithDefaultApp requests the daemon has not answered yet,
-  // by the token each carries: the chat tab the file was opened for
-  // and the sentence to show there when the daemon opened nothing (the
-  // error of the fileContent reply that led to the request).  An
+  // by the token each carries: the file's content tab whose button
+  // asked and the sentence to show there when the daemon opened nothing
+  // (the error of the fileContent reply the tab shows).  An
   // outage empties it: those answers never come.
   let defaultAppOpenSeq = 0;
   const pendingDefaultAppOpens = new Map();
 
   /**
-   * Open a file no tab can show (an `unsupported` fileContent reply to
-   * a file the user opened) outside this page.  A daemon on this
-   * machine that can start programs opens the file with the default
-   * application of its type (openWithDefaultApp, answered by
-   * openWithDefaultAppResult).  Everywhere else (a remote page, a
-   * headless daemon, a file of a registered machine) the daemon is
-   * asked for the file's bytes, which open as a download link
-   * (renderBinaryContent) for this device to save and open.
+   * Have the daemon on this machine open the file of content tab *tab*
+   * with the default application of its type (openWithDefaultApp,
+   * answered by openWithDefaultAppResult): the "Open with Default App"
+   * button of renderFileInfo.
    *
-   * @param {{path: string, error: string}} ev The reply: the resolved
-   *     file and the sentence to show should nothing open.
-   * @param {string} owner The chat tab the file was opened for.
-   * @param {string} machine The registered machine the file is on, or ''.
+   * @param {Object} tab The content tab.
+   * @param {{path: string, error: string}} ev The reply the tab shows:
+   *     the resolved file and the sentence to say should nothing open.
    */
-  function openUnsupportedFile(ev, owner, machine) {
-    if (daemonOpensBrowser && onDaemonMachine() && !machine) {
-      const token = 'app:' + ++defaultAppOpenSeq;
-      pendingDefaultAppOpens.set(token, {tabId: owner, error: ev.error});
-      api.openWithDefaultApp({path: ev.path, tabId: owner, token: token});
-      return;
-    }
-    api.openFile(
-      onMachine(
-        {path: ev.path, tabId: owner, token: fileOpenToken(), download: true},
-        machine,
-      ),
-    );
+  function openWithDefaultApp(tab, ev) {
+    const owner = tab.ownerTabId || activeTabId;
+    const token = 'app:' + ++defaultAppOpenSeq;
+    pendingDefaultAppOpens.set(token, {
+      fileTabId: tab.id,
+      error: ev.error || 'Could not open ' + (ev.name || ev.path),
+    });
+    api.openWithDefaultApp({path: ev.path, tabId: owner, token: token});
+  }
+
+  /**
+   * Ask the daemon for the bytes of content tab *tab*'s file (openFile
+   * with `download`): the Download button of a file of a registered
+   * machine, whose /file/ links this page cannot reach.  The request
+   * is a reload of the tab (reloadContentTab): its reply shows the
+   * bytes in that tab as a download link (renderBinaryContent)
+   * wherever the user is by then, never by bringing the tab forward
+   * like a new open, and has no taker once the tab is closed.
+   *
+   * @param {Object} tab The content tab.
+   */
+  function askFileBytes(tab) {
+    reloadContentTab(tab, true);
   }
 
   /**
@@ -8288,7 +10078,8 @@
     const request = pendingDefaultAppOpens.get(ev.token);
     if (!request) return;
     pendingDefaultAppOpens.delete(ev.token);
-    if (ev.opened || !isForActiveTab(request)) return;
+    // Said only while the file's tab, whose button asked, is on screen.
+    if (ev.opened || shownContentTabId() !== request.fileTabId) return;
     updateNotification({
       id: 'file-open-error',
       message: request.error,
@@ -8336,18 +10127,21 @@
         : 0;
     if (openSeq && openSeq <= (closedFileOpens.get(path + '\n' + machine) || 0))
       return;
-    // A file no tab can show, which the user asked to see (a clicked
-    // link, an Explorer row): it opens outside this page.  One opened
-    // in the background or for another tab is left alone.
-    if (ev.unsupported === true && openSeq && mayFocus) {
-      openUnsupportedFile(ev, owner, machine);
-      return;
-    }
-    if (ev.error) {
+    // A file whose content no tab can show (binary, past its cap) that
+    // was opened (a clicked link, an Explorer row) or reloaded still
+    // gets its tab, which says what the file is and offers its
+    // download (renderFileInfo).  A reply without a token (a path sent
+    // as a prompt) is the error it says.
+    const described = ev.unsupported === true && (openSeq > 0 || !!reloadTab);
+    if (ev.error && !described) {
       // tableak-coverage:start
       // A background task's failed file open is that task's problem. Toasting
       // it would interrupt the conversation the user is actually reading.
-      if (mayFocus) {
+      // A failed reload (or download) is said while its tab is the
+      // content tab on screen: on a stacked surface that tab is the
+      // active one, so the reply, addressed to the chat that owns the
+      // file, reads as a background one.
+      if (mayFocus || (reloadTab && shownContentTabId() === reloadTab.id)) {
         updateNotification({
           id: 'file-open-error',
           message: ev.error,
@@ -8361,7 +10155,7 @@
       // of the same path must not cancel this tab's in-flight reload,
       // or its success reply would only reveal a line instead of
       // replacing the text.
-      if (reloadTab) reloadTab.contentReloadRequested = false;
+      if (reloadTab) failContentReload(reloadTab);
       return;
     }
     // One content tab per path, like one editor per file in VS Code --
@@ -8514,15 +10308,15 @@
       markdownFontSize() +
       '}' +
       'body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,' +
-      'Helvetica,Arial,sans-serif;line-height:1.6;color:#0b0b0b;' +
+      'Helvetica,Arial,sans-serif;line-height:1.6;color:#0b0f14;' +
       'background:#fff;max-width:860px;margin:0 auto;padding:2em 1.5em}' +
-      'pre{background:#f4f4f2;padding:12px;border-radius:6px;' +
-      'overflow-x:auto}code{background:#f4f4f2;padding:.1em .3em;' +
+      'pre{background:#edf2f7;padding:12px;border-radius:6px;' +
+      'overflow-x:auto}code{background:#edf2f7;padding:.1em .3em;' +
       'border-radius:4px}pre code{background:none;padding:0}' +
-      'table{border-collapse:collapse}td,th{border:1px solid #0b0b0b1a;' +
+      'table{border-collapse:collapse}td,th{border:1px solid #0b0f141a;' +
       'padding:5px 10px}img{max-width:100%}' +
-      'blockquote{border-left:4px solid #0b0b0b26;margin-left:0;' +
-      'padding-left:1em;color:#5e5d59}' +
+      'blockquote{border-left:4px solid #0b0f1426;margin-left:0;' +
+      'padding-left:1em;color:#4a5666}' +
       '</style><script>addEventListener("message",function(e){' +
       'if(e.source===parent&&e.data&&typeof e.data.kissFontSize==="string")' +
       'document.documentElement.style.fontSize=e.data.kissFontSize})<' +
@@ -9140,8 +10934,45 @@
     const ids = tabs
       .filter(t => t.isContentTab && t.id !== keptId)
       .map(t => t.id);
-    ids.filter(id => id !== activeTabId).forEach(id => closeTab(id));
-    if (ids.includes(activeTabId)) closeTab(activeTabId);
+    // The content tab on screen, on either layout (the active tab of a
+    // split layout is a chat).
+    const last = shownContentTabId();
+    const inTurn = ids.filter(id => id !== last);
+    if (ids.includes(last)) inTurn.push(last);
+    closeContentTabsInTurn(inTurn);
+  }
+
+  /**
+   * A press on the content pane's close button (chat.html, the "x" at
+   * the pane's top right): every content tab closes
+   * (closeContentTabsActiveLast), and the pane leaves the page with
+   * the last of them, also when it filled the window
+   * (syncContentPaneOpen, setChatSurfaceVisible).
+   */
+  function onContentPaneClose() {
+    closeContentTabsActiveLast();
+  }
+
+  /**
+   * Close the content tabs *ids* in order.  One with unsaved edits
+   * comes on screen to ask about them, and the tabs after it wait for
+   * the answer, so one question is asked at a time, where it is seen:
+   * "Save and close" and "Don't save" go on with the rest, "Keep
+   * editing" keeps the rest open too.
+   * @param {string[]} ids The tabs still to close.
+   */
+  function closeContentTabsInTurn(ids) {
+    while (ids.length) {
+      const id = ids.shift();
+      const tab = tabs.find(t => t.id === id);
+      // Closed by hand while an earlier tab asked.
+      if (!tab) continue;
+      if (tab.contentDirty) {
+        askToSaveBeforeClose(tab, () => closeContentTabsInTurn(ids));
+        return;
+      }
+      closeTab(id);
+    }
   }
 
   /**
@@ -9255,8 +11086,13 @@
   // The handle's close() is what the sidebar's tree menus call so only
   // one context menu is ever open (showTreeMenu).
   const parentContentContextMenu = installParentContentContextMenu();
+  // Escape is the open menu's key: a content pane that fills the
+  // window, whose row the menu was opened from, keeps the window
+  // (media/panelExpand.js).
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') closeTabContextMenu();
+    if (e.key !== 'Escape' || !tabCtxMenu.classList.contains('open')) return;
+    e.preventDefault();
+    closeTabContextMenu();
   });
 
   /**
@@ -9423,7 +11259,7 @@
    *
    * @param {string=} machine The registered machine the new chat's
    *     tasks run on, '' for this machine; omitted for the machine the
-   *     header's drop-down shows when the chat is asked for (the one
+   *     strip's drop-down shows when the chat is asked for (the one
    *     of the chat the user is on, tabMachine), whatever the global
    *     pick is.
    */
@@ -9478,7 +11314,7 @@
    * Have the new chat `tab` run its first task on `machine`: where its
    * drop-down would show another machine (tabMachine), `machine`
    * becomes its pick, kept until the submit like one made in the
-   * drop-down, and the header of the chat on screen is repainted.
+   * drop-down, and the bottom strip is repainted.
    *
    * @param {Object} tab A chat tab no task has touched (isFreshChat).
    * @param {string} machine The registered machine's name, '' for
@@ -9505,7 +11341,7 @@
     if (!t) return;
     currentTaskName = t;
     setShownTask(t);
-    if (welcome) welcome.style.display = 'none';
+    hideWelcome();
     setOwnTaskPanel(O, t);
   }
 
@@ -9514,7 +11350,7 @@
    * the answer in the answer box of a chat that asks stays there).
    *
    * @param {string=} machine The registered machine the chat's tasks
-   *     run on (its header drop-down shows it picked); '' or omitted
+   *     run on (the strip's drop-down shows it picked); '' or omitted
    *     for this machine.
    */
   function createNewTab(machine) {
@@ -9653,6 +11489,7 @@
       // sharing-coverage:end
       tabMachinePicks: Object.fromEntries(tabMachinePicks),
       tabProjectPicks: Object.fromEntries(tabProjectPicks),
+      tabBudgetPicks: Object.fromEntries(tabBudgetPicks),
       inputDrawerCollapsed: inputDrawerCollapsed,
       inputDrawerUserSet: inputDrawerUserSet,
       drawersVersion: DRAWERS_VERSION,
@@ -10098,11 +11935,11 @@
     }
     savedActiveTabId = '';
     savedInputDrafts = null;
-    // Nor does a saved machine or project pick outlive its tab: a tab
-    // that closed while this page was away never closes here
-    // (forgetClosedTabState).
+    // Nor does a saved machine, project or budget pick outlive its
+    // tab: a tab that closed while this page was away never closes
+    // here (forgetClosedTabState).
     const openIds = new Set(tabs.map(t => t.id));
-    for (const picks of [tabMachinePicks, tabProjectPicks]) {
+    for (const picks of [tabMachinePicks, tabProjectPicks, tabBudgetPicks]) {
       for (const id of picks.keys()) {
         if (!openIds.has(id)) picks.delete(id);
       }
@@ -10270,6 +12107,18 @@
           tabProjectPicks.set(id, projectPicks[id]);
       });
     }
+    // taskinfo-coverage:start
+    // The budgets set in the Task Info line (takeMetaBudget): what is
+    // no amount of dollars above zero was not saved by this page.
+    const budgetPicks = saved && saved.tabBudgetPicks;
+    if (budgetPicks && typeof budgetPicks === 'object') {
+      Object.keys(budgetPicks).forEach(id => {
+        const amount = budgetPicks[id];
+        if (typeof amount === 'number' && isFinite(amount) && amount > 0)
+          tabBudgetPicks.set(id, amount);
+      });
+    }
+    // taskinfo-coverage:end
     if (saved && saved.chatId) savedActiveTabId = String(saved.chatId);
     const initial = makeTab('new chat');
     if (savedInputDrafts && savedActiveTabId) {
@@ -10302,7 +12151,6 @@
   const statusText = document.getElementById('status-text');
   const menuBtn = document.getElementById('menu-btn');
   const sidebar = document.getElementById('sidebar');
-  const sidebarOverlay = document.getElementById('sidebar-overlay');
   const sidebarClose = document.getElementById('sidebar-close');
   const historySearch = document.getElementById('history-search');
   const modelSearchClear = document.getElementById('model-search-clear');
@@ -10373,24 +12221,36 @@
   const statusSteps = document.getElementById('status-steps');
 
   /**
-   * Mirror one #tab-status-bar value into its bullet item inside the
-   * docked task-info panel (#meta-panel, remote desktop mode only).
+   * The value of a status-bar text: the text without its "Tokens: "
+   * style label.
+   *
+   * @param {*} text A status span's text (`Cost: $0.12`); none for a
+   *   span that says nothing.
+   * @returns {string} The value (`$0.12`), '' for none.
+   */
+  function statusValue(text) {
+    return (text || '').trim().replace(/^[^:]*:\s*/, '');
+  }
+
+  /**
+   * Mirror one #tab-status-bar value into its row of the Task Info
+   * line of the tab's own task (#task-info).
    *
    * The status spans have a dozen independent writers (usage events,
-   * tab switches, config replies, the running timer), so the panel
+   * tab switches, config replies, the running timer), so the row
    * observes the DOM instead of patching every write site: whatever
    * lands in the status bar lands in the list.  The status span keeps
-   * the "Tokens: " style prefix; the bullet item already carries its
-   * own label, so the mirrored text is the value without the prefix.
-   * The Time item has a painter of its own (paintMetaTime).
+   * the "Tokens: " style prefix; the row already carries its own
+   * label, so the mirrored text is the value without the prefix
+   * (statusValue).  The Time row has a painter of its own
+   * (paintMetaTime).
    */
   function mirrorStatusIntoMetaPanel(srcId, dstId) {
     const src = document.getElementById(srcId);
     const dst = document.getElementById(dstId);
     if (!src || !dst || typeof MutationObserver !== 'function') return;
     const mirror = () => {
-      const text = (src.textContent || '').trim().replace(/^[^:]*:\s*/, '');
-      dst.textContent = text || '\u2014';
+      dst.textContent = statusValue(src.textContent) || '\u2014';
       dst.style.color = src.style.color || '';
     };
     watchStatusSpan(src, mirror);
@@ -10415,21 +12275,14 @@
   const metaTimeEl = document.getElementById('meta-time');
 
   /**
-   * Paint the Task Info panel's Time row.
+   * Paint the Time row of the Task Info line of the tab's own task.
    *
-   * It shows the status label of the tab's own task (#status-text:
-   * Ready before any task, "Running 2m 5s" while it runs, the time it
-   * took once it is over) in the label's colour (--running-fg while
-   * running, dim when over).  While the panel's rows are lent to a
-   * neighbouring task of the thread (metaTimeNeighbour) it shows the
-   * time THAT task took.
+   * It shows the status label of that task (#status-text: Ready
+   * before any task, "Running 2m 5s" while it runs, the time it took
+   * once it is over) in the label's colour (--running-fg while
+   * running, dim when over).
    */
   function paintMetaTime() {
-    if (metaTimeNeighbour) {
-      metaTimeEl.textContent = metaTimeNeighbour.dataset.metricTime;
-      metaTimeEl.style.color = 'var(--dim)';
-      return;
-    }
     metaTimeEl.textContent = statusText.textContent;
     metaTimeEl.style.color = statusText.style.color;
   }
@@ -10437,12 +12290,16 @@
   // donelabel-coverage:end
 
   // metasections-coverage:start
-  /** The task-info panel (null on a page without one). */
+  /**
+   * The side panel (null on a page without one).  Comments call it
+   * the task-info panel too, after the Task Info section it held
+   * before that became a line of the chat (taskInfoLine).
+   */
   const metaPanel = document.getElementById('meta-panel');
   // ---- Task-info panel sections: collapse, scroll, vertical resize ----
   //
-  // #meta-panel stacks <section class="meta-section"> elements (Task
-  // Info, Explorer, whatever comes next).  Each is a header row with
+  // #meta-panel stacks <section class="meta-section"> elements
+  // (Machines, Explorer, whatever comes next).  Each is a header row with
   // a chevron toggle button (.meta-section-toggle) and a scrolling body
   // (.meta-section-body); the section wrappers are `display: contents`,
   // so headers and bodies are the panel's own flex items and a header
@@ -10605,27 +12462,58 @@
   }
 
   /**
+   * The lowest bottom edge of the boxes laid out in *box*: its
+   * children, and for a child that is `display: contents` (a section,
+   * the panes of a tabbed section) that child's own, as far down as
+   * that goes.  A box ends where its bottom margin does: the bottom
+   * strip's takes the panel's bottom padding back (main.css
+   * #meta-footer), so the strip itself ends that much lower.
+   * -Infinity when none has a box.
+   *
+   * @param {Element} box The flex container.
+   * @returns {number} The bottom edge, in viewport pixels.
+   */
+  function flexItemsBottom(box) {
+    let bottom = -Infinity;
+    for (const child of box.children) {
+      const style = window.getComputedStyle(child);
+      if (style.display === 'contents') {
+        bottom = Math.max(bottom, flexItemsBottom(child));
+        continue;
+      }
+      const r = child.getBoundingClientRect();
+      if (r.width || r.height) {
+        bottom = Math.max(
+          bottom,
+          r.bottom + (parseFloat(style.marginBottom) || 0),
+        );
+      }
+    }
+    return bottom;
+  }
+
+  /**
    * How much of its column #meta-panel, which does not scroll, cuts
    * off at the bottom, in fractions of a pixel: 0 while the column
-   * fits.  Measured at the bottom strip (#meta-footer), the column's
-   * last item, whose bottom margin takes the panel's bottom padding
-   * back (main.css): the strip ends at the panel's edge unless the
-   * column is too tall, and then that much under it (a panel that
-   * the keyboard focus scrolled shows it that much higher up).  The
-   * panel's scrollHeight does not tell: it counts whole pixels, to
-   * the nearest, so half a pixel of the strip under the edge is
-   * nothing to it, and where the rows are not whole pixels tall (the
-   * fonts of Windows) a size worked out from it left that much cut
-   * off.  0 without layout (jsdom, a display:none panel).
+   * fits.  Measured at the lowest shown item of the column against
+   * the panel's content edge (its bottom padding is the panel's own):
+   * the item ends at that edge or above it unless the column is too
+   * tall, and then that much under it (a panel that the keyboard
+   * focus scrolled shows it that much higher up).  The panel's
+   * scrollHeight does not tell: it counts whole pixels, to the
+   * nearest, so half a pixel under the edge is nothing to it, and
+   * where the rows are not whole pixels tall (the fonts of Windows) a
+   * size worked out from it left that much cut off.  0 without layout
+   * (jsdom, a display:none panel).
    */
   function metaPanelCut() {
-    const strip = document.getElementById('meta-footer');
-    return Math.max(
-      0,
-      strip.getBoundingClientRect().bottom +
-        metaPanel.scrollTop -
-        metaPanel.getBoundingClientRect().bottom,
-    );
+    const bottom = flexItemsBottom(metaPanel);
+    const style = window.getComputedStyle(metaPanel);
+    const edge =
+      metaPanel.getBoundingClientRect().bottom -
+      (parseFloat(style.paddingBottom) || 0) -
+      (parseFloat(style.borderBottomWidth) || 0);
+    return Math.max(0, bottom + metaPanel.scrollTop - edge);
   }
 
   /**
@@ -10657,10 +12545,10 @@
     }
     const picker = metaPanel.querySelector('#folder-picker');
     if (picker) bodies += picker.getBoundingClientRect().height;
-    const holder =
-      metaPanel.querySelector('.meta-pin-start') ||
-      document.getElementById('meta-footer');
-    const slack = parseFloat(window.getComputedStyle(holder).marginTop) || 0;
+    const holder = metaPanel.querySelector('.meta-pin-start');
+    const slack = holder
+      ? parseFloat(window.getComputedStyle(holder).marginTop) || 0
+      : 0;
     const free = Math.max(0, bodies + slack - metaPanelCut());
     const share = expanded.length ? free / expanded.length : 0;
     metaPanel.style.setProperty('--meta-body-share', share.toFixed(2) + 'px');
@@ -10693,24 +12581,6 @@
     } catch (_e) {
       /* storage unavailable: the choice lasts for this page only */
     }
-  }
-
-  /** The sections a task start expands (ids); every other one folds. */
-  const RUN_START_SECTIONS = ['meta-section-info'];
-
-  /**
-   * A task just started: expand Task Info and collapse every other
-   * section of the stack, so the panel shows the run's progress and
-   * its figures.  The choice persists like a click on the chevrons;
-   * the user folds or unfolds sections again as they like.
-   */
-  function showMetaSectionsForRun() {
-    for (const section of stackedMetaSections())
-      markMetaSectionCollapsed(
-        section,
-        !RUN_START_SECTIONS.includes(section.id),
-      );
-    applyMetaSectionLayout();
   }
 
   /** localStorage key: the version whose fresh layout this profile saw. */
@@ -11055,17 +12925,16 @@
   setupMetaSections();
   // metasections-coverage:end
 
-  // The progress block of the Task Info section (#meta-info, the first
-  // thing in the section's body, over the list of the task's
-  // properties) shows the TASK UPDATE: the /eta agent's
+  // The progress block of the Task Info line of the tab's own task
+  // (#meta-info, the first thing in the line's body, over the list of
+  // the task's properties) shows the TASK UPDATE: the /eta agent's
   // (src/kiss/agents/seas/eta/eta_sea.py) short answer to "what has
   // this task done so far, and what are its partial results?" for the
-  // task running in the visible tab.  The daemon owns the update
-  // (kiss.server.task_update): it runs the agent with the first poll
-  // of the tab's task, so from the task's start, again every 5
-  // minutes while the panel keeps polling, and at once when the
-  // refresh button in the section's header is pressed.  So the client
-  // polls getTaskUpdate every META_INFO_POLL_MS while the task runs;
+  // task running in the visible tab. The daemon shares this update
+  // with the sidebar. It runs /eta automatically every 30 minutes or
+  // when the user presses Refresh. The client checks for the latest
+  // result every META_INFO_POLL_MS while the task runs and something
+  // on screen shows it (taskUpdateWanted);
   // the reply's sig makes an unchanged update cost one small message
   // per poll, and a run in flight renders as the block's "updating"
   // state: so does a task that starts, before the daemon has an id to
@@ -11076,10 +12945,9 @@
   const metaInfoContent = document.getElementById('meta-info-content');
   const metaInfoStatus = document.getElementById('meta-info-status');
   const metaInfoRefreshBtn = document.getElementById('meta-info-refresh');
-  // The task-info panel's mobile-drawer controls (the toggle in the
-  // composer's footer tools, the in-panel close button, the dimming
-  // backdrop — all remote mobile only, see remote-codex.css).
-  const metaOverlay = document.getElementById('meta-overlay');
+  // The controls of the task-info panel as a card of the phone layout
+  // (the toggle in the composer's footer tools, the in-panel close
+  // button — both remote mobile only, see remote-codex.css).
   const metaDrawerBtn = document.getElementById('meta-drawer-btn');
   const metaCloseBtn = document.getElementById('meta-close');
   const META_INFO_POLL_MS = 5000;
@@ -11095,12 +12963,28 @@
   // transcript in it since.  The next `clear` is then that of a task
   // that starts (taskUpdateOnClear).
   let metaInfoFresh = true;
+  // The last task update painted of each task, by task id, newest
+  // last (rememberTaskUpdate): the tab of a running task shows its
+  // progress again the moment it is on screen, before the poll that
+  // brings it back is answered (showCachedTaskUpdate).
+  const taskUpdateCache = new Map();
+  // How many tasks taskUpdateCache holds the update of.
+  const TASK_UPDATE_CACHE_MAX = 50;
+  // The task whose update the progress block shows, as the daemon's
+  // reply or the kept update named it (renderTaskUpdateEvent,
+  // showCachedTaskUpdate): '' while the block shows none, or the
+  // first update being prepared for a task that has no id yet.
+  let metaInfoTask = '';
+  // The running task the polled tab named last (showCachedTaskUpdate):
+  // an answer still on its way is of it.  '' from a `clear` or a
+  // change of tab until the tab names one.
+  let metaInfoOf = '';
 
   /**
    * Paint *html* into the progress block's content div.  The `visible`
-   * class on #meta-info and the refresh button in the Task Info header
-   * follow: while there is nothing to show both stay hidden, so an
-   * idle tab's Task Info section is the list of its properties alone.
+   * class on #meta-info and the block's refresh button follow: while
+   * there is nothing to show both stay hidden, so the Task Info line
+   * of an idle tab opens to the list of its task's properties alone.
    *
    * @param {string} html Sanitized markup, '' to empty and hide.
    */
@@ -11110,9 +12994,6 @@
     const shown = html !== '';
     if (metaInfoEl) metaInfoEl.classList.toggle('visible', shown);
     if (metaInfoRefreshBtn) metaInfoRefreshBtn.hidden = !shown;
-    // The button is taller than the header's title, and the bodies
-    // share the height the headers leave.
-    applyMetaSectionLayout();
   }
 
   /**
@@ -11354,7 +13235,7 @@
    * Ask the daemon for the visible tab's task update.
    *
    * @param {boolean} [refresh] Make the daemon run the agent now (the
-   *   refresh button) instead of waiting out its 5-minute interval.
+   *   refresh button) instead of waiting for the next automatic update.
    */
   function requestTaskUpdate(refresh) {
     if (!metaInfoContent || !daemonConnected) return;
@@ -11368,10 +13249,9 @@
     // running:false` is not the active tab's).
     const pollTab = getTab(chatTargetTabId());
     if (!pollTab || !pollTab.isRunning) return;
-    // Each poll may run the daemon's paid update agent: only a panel on
-    // screen polls (not the closed phone drawer), or compact mode's
-    // Live card, or a
-    // complex task that goes into compact mode with its first report.
+    // A report that nothing on screen shows need not be fetched. The
+    // open Task Info line, the Live card and tasks that switch to
+    // compact mode on the first report use it.
     if (!taskUpdateWanted()) return;
     if (document.visibilityState === 'hidden') return;
     // A tab switch that reached neither updateMetaTaskDetails nor a
@@ -11403,8 +13283,11 @@
    * on.  A change of tab invalidates the held signature and clears the
    * shown report right away — another tab's update must not survive a
    * tab switch, and a late reply for the former target no longer
-   * matches — then polls immediately instead of waiting out the
-   * interval.
+   * matches.  A poll that runs then asks for the new target at once
+   * instead of waiting out the interval.  One that stopped with the
+   * tab that left (saveCurrentTab) starts anew, with a request of
+   * its own, once the tab that comes is on screen (syncCompactMode):
+   * a request here as well would ask twice.
    *
    * @param {boolean} [refresh] Forwarded to that first poll (the refresh
    *   button pressed right after a tab switch must still run the agent).
@@ -11417,8 +13300,91 @@
     metaInfoGen++;
     const tab = getTab(tabId);
     metaInfoFresh = !(tab && tab.isRunning);
+    metaInfoTask = '';
+    metaInfoOf = '';
     renderTaskUpdate(null);
-    requestTaskUpdate(refresh);
+    showCachedTaskUpdate();
+    if (refresh || metaInfoTimer !== null) requestTaskUpdate(refresh);
+  }
+
+  /**
+   * The start of the run of the polled tab, as its status named it:
+   * 0 for a tab that runs nothing or whose status named no start.
+   * @returns {number}
+   */
+  function polledRunStart() {
+    const tab = getTab(metaInfoTabId);
+    return (tab && tab.runStart) || 0;
+  }
+
+  /**
+   * Keep *state*, the task update painted for the task *taskId* in
+   * the run of the polled tab (`run`), for the next time its tab
+   * comes on screen (showCachedTaskUpdate); a null *state* forgets
+   * the task's.
+   *
+   * @param {string} taskId The task the update is of.
+   * @param {object|null} state The state renderTaskUpdate painted.
+   */
+  function rememberTaskUpdate(taskId, state) {
+    if (!taskId) return;
+    taskUpdateCache.delete(taskId);
+    if (!state) return;
+    // Shown again later, it is no run of the update agent under way.
+    taskUpdateCache.set(
+      taskId,
+      Object.assign({}, state, {running: false, run: polledRunStart()}),
+    );
+    if (taskUpdateCache.size > TASK_UPDATE_CACHE_MAX)
+      taskUpdateCache.delete(taskUpdateCache.keys().next().value);
+  }
+
+  /**
+   * The id of the task of the polled tab, while that task runs: the
+   * task whose update the progress block shows.  '' otherwise, and
+   * while a chat the page asked for is on its way into the tab
+   * (requestReplay): the tab then still names the task it showed
+   * before, though the daemon may already say that the new one runs.
+   * @returns {string}
+   */
+  function polledTaskId() {
+    const tab = getTab(metaInfoTabId);
+    return tab && tab.isRunning && !tab.replayRequested
+      ? taskIdStr(tab.currentTaskId)
+      : '';
+  }
+
+  /**
+   * Bring the progress block in line with the running task of the
+   * polled tab, where it shows another task's update or none: the
+   * last update kept of the task is painted (rememberTaskUpdate), so
+   * a switch to a running task's tab shows how far the task got at
+   * once, not a task that seems to have just started.  An update
+   * kept in an earlier run does not count: its task is over, and the
+   * tab names it until the transcript of the new run opens.  With
+   * none kept, the update of another task goes: it is not this
+   * task's.  So does the answer still on its way for another task,
+   * the one on show or else the one the tab named until now
+   * (`metaInfoOf`).  A block that shows no task's update stays as
+   * it is where the tab named no other task (empty, or preparing the
+   * first update of a task whose id came just now).  The next poll
+   * asks for the update whole.  Called whenever the polled tab, its
+   * task or its running state changes.
+   */
+  function showCachedTaskUpdate() {
+    const task = polledTaskId();
+    if (!task) return;
+    const former = metaInfoTask || metaInfoOf;
+    metaInfoOf = task;
+    if (task === metaInfoTask) return;
+    let kept = taskUpdateCache.get(task);
+    if (kept && kept.run !== polledRunStart()) kept = null;
+    const replaced = !!former && former !== task;
+    if (!kept && !replaced) return;
+    if (replaced) metaInfoGen++;
+    metaInfoTask = task;
+    metaInfoSig = '';
+    renderTaskUpdate(kept || null);
   }
 
   // Whether the last syncMetaInfoRunning call saw a running task, so
@@ -11440,13 +13406,15 @@
     if (running === metaInfoSawRunning) return;
     metaInfoSawRunning = running;
     if (running) {
-      // A running poll timer (remote desktop, an open drawer) polls
-      // right away instead of waiting out the interval.
+      showCachedTaskUpdate();
+      // A running poll timer (the update is on screen) polls right
+      // away instead of waiting out the interval.
       if (metaInfoTimer !== null) requestTaskUpdate();
     } else {
       metaInfoSig = '';
       metaInfoGen++;
       metaInfoFresh = true;
+      metaInfoTask = '';
       renderTaskUpdate(null);
     }
   }
@@ -11491,6 +13459,8 @@
   function taskUpdateOnClear() {
     renderTaskUpdate(null);
     metaInfoSig = '';
+    metaInfoTask = '';
+    metaInfoOf = '';
     if (metaInfoFresh) {
       metaInfoFresh = false;
       return;
@@ -11511,11 +13481,18 @@
     if (ev.unchanged) return;
     metaInfoSig = typeof ev.sig === 'string' ? ev.sig : '';
     if (!ev.exists) {
+      // The daemon has no update of the tab's task, which its answer
+      // does not name: the one kept of that task is not shown again,
+      // be the task known by the tab or by the update on show.
+      rememberTaskUpdate(polledTaskId(), null);
+      rememberTaskUpdate(metaInfoTask, null);
+      metaInfoTask = '';
       renderTaskUpdate(null);
+      paintHistoryRowSubLines();
       return;
     }
     const content = typeof ev.content === 'string' ? ev.content : '';
-    renderTaskUpdate({
+    const state = {
       content: content,
       running: !!ev.running,
       updatedAt: Number(ev.updatedAt) || 0,
@@ -11523,7 +13500,14 @@
       cost: Number(ev.cost) || 0,
       error: typeof ev.error === 'string' ? ev.error : '',
       eta: taskUpdateEta(ev),
-    });
+    };
+    metaInfoTask = taskIdStr(ev.taskId);
+    // Only a report is worth showing again, and an estimate is worth
+    // keeping for the Chats rows of the task (historyRowTime): a state
+    // still preparing the first one says no more than an empty block.
+    if (content.trim() || state.eta) rememberTaskUpdate(metaInfoTask, state);
+    renderTaskUpdate(state);
+    paintHistoryRowSubLines();
     // A complex task goes into compact mode with its first report.
     compactOnReport();
   }
@@ -11537,14 +13521,13 @@
 
   /**
    * Start or stop the task-update poll to match taskUpdateWanted: the
-   * docked desktop panel, an open mobile
-   * task-info drawer, compact mode's Live card, or a complex task
-   * waiting for its first report.  Called by applyRemoteDesktop, the
-   * drawer toggle and
-   * syncMetaInfoRunning whenever the answer may have changed.  A timer
-   * that ran unconditionally would tick forever in a page that never
-   * shows the panel — and would keep every jsdom-hosted page's node
-   * process alive after its tests finish.
+   * open Task Info line of the tab's own task, compact mode's Live
+   * card, or a complex task waiting for its first report.  Called
+   * whenever the answer may have changed (the line opens, closes or
+   * moves, compact mode goes on or off, the task's settings arrive).
+   * A timer that ran unconditionally would tick forever in a page
+   * that never shows the update — and would keep every jsdom-hosted
+   * page's node process alive after its tests finish.
    */
   function syncMetaInfoPolling() {
     const want = taskUpdateWanted();
@@ -11559,9 +13542,8 @@
 
   /**
    * Open or close the mobile task-info drawer (remote < 900px): the
-   * right-hand twin of the history drawer, showing the same task-info
-   * panel desktop mode docks. Opening starts the task-update poll
-   * and repolls immediately so the drawer never shows stale contents.
+   * right-hand twin of the history drawer, a card that fills the
+   * screen with the same task-info panel desktop mode docks.
    *
    * @param {boolean} open Whether the drawer should be open.
    */
@@ -11574,7 +13556,6 @@
     if (window.PanelExpand) window.PanelExpand.close(metaPanel);
     const wasOpen = metaPanel.classList.contains('open');
     metaPanel.classList.toggle('open', open);
-    if (metaOverlay) metaOverlay.classList.toggle('open', open);
     if (metaDrawerBtn) {
       metaDrawerBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
     }
@@ -11612,7 +13593,6 @@
     } catch (_e) {
       // Focus is best-effort (detached nodes, jsdom quirks).
     }
-    syncMetaInfoPolling();
     // The Explorer and Source Control sections in the drawer load (or
     // catch up on task news) once the drawer shows them.
     if (open && !wasOpen) refreshSidebarDataViews(false);
@@ -11965,6 +13945,65 @@
       typeof ev.workDir === 'string' &&
       ev.workDir !== skillsListFolder
     );
+  }
+
+  /**
+   * The open inline Delete confirmations of *list* that a rebuild of
+   * the list keeps, each as restoreDeleteConfirm takes one, instead of
+   * silently withdrawing a question the user is about to answer: the
+   * first, and every other one whose Delete was pressed.  Several rows
+   * can await their removal at once, and each must find its Delete
+   * spent after the rebuild: one that worked again would send the
+   * removal a second time.  A question under another one is not kept
+   * while it is not answered: the list that follows the removal of the
+   * row above brings it to where that row's Delete was pressed, and
+   * the second click of a double click there would remove its row too.
+   *
+   * @param {HTMLElement} list A Skills pane's list.
+   * @returns {Array<{key: string, focused: string, spent: boolean}>}
+   *     Per confirmation: its row's data-row-key, the class of its
+   *     button that has the keyboard ('' for neither) and whether its
+   *     Delete was pressed (the removal is in flight).
+   */
+  function openDeleteConfirms(list) {
+    const active = document.activeElement;
+    const kept = [];
+    for (const wrap of list.querySelectorAll('.sidebar-item-confirm')) {
+      if (wrap.style.display === 'none') continue;
+      const spent = wrap.querySelector('.sidebar-confirm-yes').disabled;
+      if (kept.length && !spent) continue;
+      kept.push({
+        key: wrap.closest('.sidebar-panel-row').dataset.rowKey,
+        focused: wrap.contains(active) ? active.className : '',
+        spent: spent,
+      });
+    }
+    return kept;
+  }
+
+  /**
+   * Show again, in the rebuilt list, a Delete confirmation
+   * openDeleteConfirms recorded, its Delete spent when it was, and
+   * give its button the keyboard back.  A row that is gone (the entry
+   * was removed meanwhile) has nothing to restore.
+   *
+   * @param {HTMLElement} list A Skills pane's list.
+   * @param {{key: string, focused: string, spent: boolean}} confirm
+   *     The record.
+   */
+  function restoreDeleteConfirm(list, confirm) {
+    const row = Array.from(list.querySelectorAll('.sidebar-panel-row')).find(
+      r => r.dataset.rowKey === confirm.key,
+    );
+    if (!row) return;
+    showSidebarDeleteConfirm(
+      row.querySelector('.sidebar-item-delete'),
+      row.querySelector('.sidebar-item-confirm'),
+    );
+    if (confirm.spent)
+      row.querySelector('.sidebar-confirm-yes').disabled = true;
+    if (confirm.focused)
+      row.querySelector('.' + confirm.focused).focus({preventScroll: true});
   }
 
   /**
@@ -12807,7 +14846,9 @@
   //   by their authentication state (reply `appsStatus` to
   //   getAppsStatus).  Clicking an app opens the window of its
   //   accounts in the grid, which lists, adds and deletes them (a
-  //   new task connects an account);
+  //   new task connects an account).  The search box over the grid
+  //   narrows it to the apps whose name has the text typed
+  //   (filterAppTiles);
   // * Spend shows the task history's all-time cost, a daily cost
   //   heatmap and cost-by-model bars (reply `spendReport` to
   //   getSpendReport, sidebar_panels.py spend_report).
@@ -12821,6 +14862,7 @@
   const appsList = document.getElementById('meta-apps-list');
   const appsStatusLine = document.getElementById('meta-apps-status');
   const appsRefreshBtn = document.getElementById('meta-apps-refresh');
+  const appsQuery = document.getElementById('meta-apps-query');
   const spendGraph = document.getElementById('meta-spend-graph');
   const spendStatus = document.getElementById('meta-spend-status');
   const spendRefreshBtn = document.getElementById('meta-spend-refresh');
@@ -12832,6 +14874,12 @@
   );
   const recommendationsList = document.getElementById(
     'meta-recommendations-list',
+  );
+  const recommendationsStatus = document.getElementById(
+    'meta-recommendations-status',
+  );
+  const recommendationsEmpty = document.getElementById(
+    'meta-recommendations-empty',
   );
   const recommendationSteps = recommendationsBody.querySelectorAll(
     '.recommendation-step',
@@ -12918,7 +14966,7 @@
   let sidebarPanelsTimer = 0;
   // The registered machine the Schedule, Connectors, Skills
   // Extensions Plugins, Spend and Recommendations subpanels show ('' for
-  // this daemon): the one the chat header's drop-down has picked for
+  // this daemon): the one the bottom strip's drop-down has picked for
   // the active chat (a content tab keeps its owner chat's, like the
   // Explorer: sidebarMachine).
   // Set by each request, compared by syncSidebarPanelsMachine at every
@@ -13007,9 +15055,9 @@
 
   /**
    * Ask the daemon for the Schedule, Connectors, Skills Extensions
-   * Plugins, Spend and Recommendations data of the machine the chat
-   * header shows, and for this daemon's machine registry (the list of
-   * the chat header's drop-down: noteMachines).  When the header's
+   * Plugins, Spend and Recommendations data of the machine the bottom
+   * strip shows, and for this daemon's machine registry (the list of
+   * the strip's drop-down: noteMachines).  When the strip's
    * machine is not the one the subpanels show (however the change
    * came: a pick, a tab switch, the daemon's binding, the owner chat
    * of a content tab closed elsewhere), they are held first
@@ -13032,7 +15080,7 @@
   }
 
   /**
-   * The chat header's machine may have changed (a pick, a tab switch,
+   * The bottom strip's machine may have changed (a pick, a tab switch,
    * the daemon's binding): when the subpanels show another machine,
    * ask for the new one's data (requestSidebarPanels holds them).
    * While the daemon is away they are only held: the reconnect
@@ -13045,7 +15093,7 @@
     else retargetSidebarPanels();
   }
 
-  /** Point the subpanels at the chat header's machine, held if it changed. */
+  /** Point the subpanels at the strip's machine, held if it changed. */
   function retargetSidebarPanels() {
     if (sidebarMachine() === panelsMachine) return;
     panelsMachine = sidebarMachine();
@@ -13107,12 +15155,16 @@
    * and renderRecommendations release it), so the previous machine's
    * jobs, apps, skills, extensions, plugins, spend and tips
    * are never acted on for the new one's.  A row's editor is closed: it
-   * edits a job of the machine left behind.  The spend data stays
+   * edits a job of the machine left behind; so is a row's open menu,
+   * and the replies it held back (cronReplies) are dropped: they are
+   * that machine's.  The spend data stays
    * with the graph it drew (a wider panel redraws it,
    * onSpendGraphResize).
    */
   function holdSidebarPanels() {
     closeScheduleForms();
+    closeRowMenuIn(scheduleList);
+    cronReplies.length = 0;
     holdPanel(scheduleList, scheduleStatus, 'Loading\u2026');
     // No tile of a held grid is pointed at: the status line is back
     // at the count.  The window of an app's accounts on the machine
@@ -13164,6 +15216,12 @@
     appsList.addEventListener('focusout', showAppsStatus);
     appsList.addEventListener('click', onAppsClick);
     appsList.addEventListener('keydown', onAppsKey);
+    appsQuery.addEventListener('input', onAppsQueryInput);
+    appsQuery.parentElement.addEventListener('keydown', onAppsSearchKey);
+    wireSearchClear(
+      appsQuery,
+      document.getElementById('meta-apps-query-clear'),
+    );
     if (typeof ResizeObserver === 'function')
       new ResizeObserver(refitAppWindow).observe(metaPanel);
     startSkillsPanel();
@@ -13223,7 +15281,7 @@
         }
       }
       // A re-probe is for the machine the subpanels show; when the
-      // chat header moved to another, the request re-targets them
+      // bottom strip moved to another, the request re-targets them
       // and that machine's cached answer will do.
       requestSidebarPanels(
         sidebarMachine() === panelsMachine && appsAwaitingAuthShown(),
@@ -13453,6 +15511,17 @@
   // re-renders meanwhile).
   let scheduleEdit = null;
 
+  // The jobs whose rows are unfolded, by id: a rebuild of the list
+  // (every poll reply) leaves a row as the user set it.
+  const scheduleUnfolded = new Set();
+
+  // The `cronJobs` replies for the machine shown that are yet to be
+  // painted, oldest first ([the reply, the form state whose save it
+  // answers]).  A row's open menu holds them back (panelRowMenuParks):
+  // they are painted in the order they came once the menu is closed,
+  // or with the first reply the menu does not hold back.
+  const cronReplies = [];
+
   // The saves the editors sent and still await the reply to, oldest
   // first ({machine, action, key, state}: the machine the subpanels
   // showed, the cronAction, the job it named -- the daemon echoes it
@@ -13627,70 +15696,57 @@
   }
 
   /**
-   * The open inline Delete confirmations of *list* that a rebuild of
-   * the list (every poll reply) keeps, each as restoreDeleteConfirm
-   * takes one, instead of silently withdrawing a question the user is
-   * about to answer: the first, and every other one whose Delete was
-   * pressed.  Several rows can await their removal at once, and each
-   * must find its Delete spent after the rebuild: one that worked
-   * again would send the removal a second time.  A question under
-   * another one is not kept while it is not answered: the list that
-   * follows the removal of the row above brings it to where that
-   * row's Delete was pressed, and the second click of a double click
-   * there would remove its row too.
+   * The row of a list that has the keyboard, itself or through one of
+   * its buttons (its fold button, its "…" button, the link of its last
+   * line, a button of its editor), so a rebuild of the list can give
+   * the keyboard back (restoreRowFocus); null when the keyboard is
+   * elsewhere, or in a field of the row's editor (openFormFocus).
    *
-   * @param {HTMLElement} list The list (the Schedule's, a Skills pane's).
-   * @returns {Array<{key: string, focused: string, spent: boolean}>}
-   *     Per confirmation: its row's data-row-key, the class of its
-   *     button that has the keyboard ('' for neither) and whether its
-   *     Delete was pressed (the removal is in flight).
+   * @param {HTMLElement} list The Schedule list.
+   * @returns {{key: string, cls: string, inForm: boolean}|null} The
+   *     row's key, the button's class names ('' for the row itself)
+   *     and whether the button is of the row's editor.
    */
-  function openDeleteConfirms(list) {
+  function openRowFocus(list) {
     const active = document.activeElement;
-    const kept = [];
-    for (const wrap of list.querySelectorAll('.sidebar-item-confirm')) {
-      if (wrap.style.display === 'none') continue;
-      const spent = wrap.querySelector('.sidebar-confirm-yes').disabled;
-      if (kept.length && !spent) continue;
-      kept.push({
-        key: wrap.closest('.sidebar-panel-row').dataset.rowKey,
-        focused: wrap.contains(active) ? active.className : '',
-        spent: spent,
-      });
-    }
-    return kept;
+    const row = active && active.closest('.sidebar-panel-row');
+    if (!row || !list.contains(row) || active.name) return null;
+    // A rebuilt row's menu is closed: the "…" button stands in for the
+    // menu's buttons.
+    const cls = active.closest('.sidebar-item-actions')
+      ? 'sidebar-item-more'
+      : active.className;
+    return {
+      key: row.dataset.rowKey,
+      cls: active === row ? '' : cls,
+      inForm: !!active.closest('form'),
+    };
   }
 
   /**
-   * Show again, in the rebuilt list, a Delete confirmation
-   * openDeleteConfirms recorded, and give its button the keyboard
-   * back.  A row that is gone (the entry was removed meanwhile) has
-   * nothing to restore.
+   * Give the keyboard back to the row openRowFocus recorded, in the
+   * rebuilt list: to the same button of the row, or to the row when
+   * it no longer has that button (the link to a chat that was
+   * deleted, a button of an editor that closed).  A row that is gone
+   * leaves the keyboard where the rebuild put it.
    *
-   * @param {HTMLElement} list The list (the Schedule's, a Skills pane's).
-   * @param {{key: string, focused: string, spent: boolean}} confirm
-   *     The record.
-   * @param {string|undefined} removed The row key whose `remove` the
-   *     rebuilding reply answers, as the daemon echoes it (undefined
-   *     for any other reply).  A spent Delete stays spent until the
-   *     reply to its own removal (a refusal) re-arms it: a second click
-   *     must not post the removal again, and the reply to another
-   *     row's removal, or one that names no row, says nothing about
-   *     this one.  Cancel, then the trash icon, asks afresh.
+   * @param {HTMLElement} list The Schedule list.
+   * @param {{key: string, cls: string, inForm: boolean}|null} focus
+   *     The record, or null for nothing to restore.
    */
-  function restoreDeleteConfirm(list, confirm, removed) {
-    const row = Array.from(list.querySelectorAll('.sidebar-panel-row')).find(
-      r => r.dataset.rowKey === confirm.key,
+  function restoreRowFocus(list, focus) {
+    if (!focus) return;
+    const row = Array.prototype.find.call(
+      list.children,
+      li => li.dataset.rowKey === focus.key,
     );
     if (!row) return;
-    showSidebarDeleteConfirm(
-      row.querySelector('.sidebar-item-delete'),
-      row.querySelector('.sidebar-item-confirm'),
-    );
-    if (confirm.spent && removed !== confirm.key)
-      row.querySelector('.sidebar-confirm-yes').disabled = true;
-    if (confirm.focused)
-      row.querySelector('.' + confirm.focused).focus({preventScroll: true});
+    // The editor's Cancel has the class names of the Cancel of the
+    // question in the row's menu: a button is looked for where it was.
+    const within = focus.inForm ? row.querySelector('form') : row;
+    const button =
+      (within && within.getElementsByClassName(focus.cls)[0]) || row;
+    button.focus({preventScroll: true});
   }
 
   /**
@@ -13782,18 +15838,312 @@
   }
 
   /**
-   * Render the daemon's `cronJobs` reply into the Schedule subpanel.
-   * Each row shows the job's name, a running / paused badge, buttons
-   * to edit the job in place, run it now, pause or resume it, copy
-   * the scheduled task (the job's prompt, or its shell command) to the
-   * clipboard and delete it (after an inline confirmation), and its
-   * next (or, when paused, last) run; the row's
+   * A job's prompt or shell command, as text.
+   *
+   * @param {Object} job The job.
+   * @returns {string} The text ('' for a job that names none).
+   */
+  function scheduleTask(job) {
+    return String(job.what == null ? '' : job.what);
+  }
+
+  /**
+   * When a job runs next, as its unfolded row says it.
+   *
+   * @param {Object} job The job.
+   * @returns {string} The line.
+   */
+  function scheduleNextText(job) {
+    if (!job.enabled) return 'Next run: none, the job is paused';
+    return (
+      'Next run: ' +
+      (job.nextRunAt ? scheduleTimeText(job.nextRunAt) : 'none scheduled')
+    );
+  }
+
+  /**
+   * The link of a Schedule row to the chat of the job's last run: a
+   * press shows that chat in the chat pane, at the run's task, as a
+   * press on the task's row in the Chats list does.  The panel gives
+   * the chat pane the screen: a phone's card of it closes, and so does
+   * a sub panel that fills the window.
+   *
+   * @param {Object} job The job; its last run has a chat (lastChatId).
+   * @returns {HTMLButtonElement} The link.
+   */
+  function scheduleChatLink(job) {
+    const link = document.createElement('button');
+    link.type = 'button';
+    link.className = 'sched-last-chat';
+    link.textContent = 'Show chat';
+    // Its own tooltip: the row's (the job's prompt) is not about it.
+    link.dataset.tooltip = "Show the last run's chat";
+    link.addEventListener('click', () => {
+      openHistoryTask({
+        id: job.lastChatId,
+        task_id: job.lastTaskId,
+        machine: panelsMachine,
+        title: scheduleTask(job),
+        has_events: true,
+      });
+      setMetaDrawerOpen(false);
+    });
+    return link;
+  }
+
+  // What the last line of a Schedule row says of the job's last run,
+  // and the mark before it, by the status the scheduler kept for the
+  // run: `silent` is a run that had nothing to report, `missed` one
+  // that was due and did not start (the store of its guest was locked).
+  const SCHEDULE_LAST_RUN = new Map([
+    ['ok', ['Last run succeeded', 'status-tick']],
+    ['silent', ['Last run succeeded', 'status-tick']],
+    ['error', ['Last run failed', 'status-cross']],
+    ['missed', ['Last run missed', 'status-cross']],
+  ]);
+
+  /**
+   * The last line of a Schedule row, folded or not: whether the job's
+   * last run succeeded, failed or was missed (a status this page does
+   * not know is shown as it is, with no mark), and the link to that
+   * run's chat when it has one (a shell command has none, and a chat
+   * can be deleted).
+   *
+   * @param {Object} job The job.
+   * @returns {HTMLDivElement} The line.
+   */
+  function scheduleLastRun(job) {
+    const line = document.createElement('div');
+    line.className = 'sidebar-panel-sub sched-last';
+    if (!job.lastStatus) {
+      line.textContent = 'No finished run yet';
+      return line;
+    }
+    const [text, markClass] = SCHEDULE_LAST_RUN.get(job.lastStatus) || [
+      'Last run: ' + job.lastStatus,
+      '',
+    ];
+    if (markClass) {
+      const mark = document.createElement('span');
+      mark.className = 'sched-last-mark ' + markClass;
+      line.appendChild(mark);
+    }
+    line.appendChild(sidebarPanelSpan('sched-last-state', text));
+    if (job.lastChatId) line.appendChild(scheduleChatLink(job));
+    return line;
+  }
+
+  /**
+   * Show a Schedule row folded or unfolded, as scheduleUnfolded has
+   * its job.  Unfolded, the row shows its details (the job's prompt or
+   * command, its next run and when its last run ended); folded, its
    * tooltip (the custom `data-tooltip` one: the native title truncates
-   * long prompts and never opens for keyboard users) shows that same
-   * task verbatim and the last run's outcome.  The reply
-   * to an action carries the `action` and, when the daemon refused
-   * it, `error`: shown on the status line; the reply to a `remove`
-   * names its job (`jobId`).
+   * long prompts and never opens for keyboard users) shows the prompt
+   * or command.
+   *
+   * @param {HTMLLIElement} li The row.
+   */
+  function paintScheduleFold(li) {
+    const open = scheduleUnfolded.has(li.dataset.rowKey);
+    const details = li.querySelector('.sched-details');
+    li.querySelector('.sched-fold').setAttribute('aria-expanded', String(open));
+    details.hidden = !open;
+    if (open) delete li.dataset.tooltip;
+    else li.dataset.tooltip = details.firstChild.textContent;
+  }
+
+  /**
+   * Fold a Schedule row that is unfolded, unfold one that is folded.
+   *
+   * @param {HTMLLIElement} li The row.
+   */
+  function toggleScheduleFold(li) {
+    const key = li.dataset.rowKey;
+    if (!scheduleUnfolded.delete(key)) scheduleUnfolded.add(key);
+    // The tooltip on screen may be the folded row's.
+    hideTooltip();
+    paintScheduleFold(li);
+  }
+
+  /**
+   * The menu of a Schedule row, as the strip of buttons its "…"
+   * button opens (makeSidebarRowMenu): edit the job in place, run it
+   * now, pause or resume it, copy the scheduled task (the job's
+   * prompt, or its shell command) to the clipboard and delete it,
+   * after a confirmation asked in the menu.
+   *
+   * @param {HTMLLIElement} li The row, in which the editor opens.
+   * @param {Object} job The job of the row.
+   * @returns {HTMLDivElement} The strip.
+   */
+  function scheduleRowActions(li, job) {
+    const task = scheduleTask(job);
+    const actions = document.createElement('div');
+    actions.className = 'sidebar-item-actions';
+    actions.appendChild(
+      sidebarRowButton(
+        'sidebar-item-edit',
+        SIDEBAR_EDIT_SVG,
+        'Edit the job',
+        () => {
+          closeScheduleForms();
+          focusFirstFormField(
+            openScheduleEditor(li, job, {
+              id: job.id,
+              values: {
+                name: String(job.name),
+                schedule: String(job.schedule),
+                what: task,
+              },
+              saving: false,
+            }),
+          );
+        },
+      ),
+    );
+    const play = sidebarRowButton(
+      'sidebar-item-edit sched-play',
+      SIDEBAR_PLAY_SVG,
+      'Run the job now',
+      () => cronAction({action: 'run_now', jobId: job.id}),
+    );
+    play.disabled = Boolean(job.running);
+    actions.appendChild(play);
+    actions.appendChild(
+      sidebarRowButton(
+        'sidebar-item-edit sched-toggle',
+        job.enabled ? SIDEBAR_PAUSE_SVG : SIDEBAR_PLAY_SVG,
+        job.enabled ? 'Disable the job' : 'Enable the job',
+        () =>
+          cronAction({
+            action: job.enabled ? 'pause' : 'resume',
+            jobId: job.id,
+          }),
+      ),
+    );
+    actions.appendChild(
+      makeCopyButton(
+        task,
+        'sidebar-item-copy',
+        'the scheduled ' + (job.kind === 'command' ? 'command' : 'task'),
+      ),
+    );
+    const del = makeSidebarDeleteConfirm({
+      ariaLabel: 'Delete the job',
+      onConfirm: () => cronAction({action: 'remove', jobId: job.id}),
+    });
+    actions.appendChild(del.delBtn);
+    actions.appendChild(del.confirmWrap);
+    actions.addEventListener('toggle', onScheduleMenuToggle);
+    return actions;
+  }
+
+  /**
+   * The row of a job in the Schedule list.  Its first line is the
+   * job's name, a running / paused badge, the button that folds and
+   * unfolds the row and the "…" button of its menu
+   * (scheduleRowActions).  Unfolded, the row shows the job's prompt or
+   * shell command, verbatim, when it runs next and when its last run
+   * ended (paintScheduleFold).  Its last line, folded or not, is the
+   * outcome of the job's last run (scheduleLastRun).
+   *
+   * @param {Object} job The job, as the daemon lists it.
+   * @returns {HTMLLIElement} The row.
+   */
+  function scheduleRow(job) {
+    const li = document.createElement('li');
+    li.className = 'sidebar-panel-row sched-row';
+    li.classList.toggle('paused', !job.enabled);
+    li.tabIndex = 0;
+    li.dataset.rowKey = String(job.id);
+    const top = document.createElement('div');
+    top.className = 'sidebar-panel-row-top';
+    top.appendChild(sidebarPanelSpan('sidebar-panel-name', job.name));
+    if (job.running)
+      top.appendChild(
+        sidebarPanelSpan('sidebar-panel-badge running', 'running'),
+      );
+    else if (!job.enabled)
+      top.appendChild(sidebarPanelSpan('sidebar-panel-badge', 'paused'));
+    top.appendChild(
+      sidebarRowButton(
+        'sidebar-item-collapse sched-fold',
+        SIDEBAR_COLLAPSE_SVG,
+        'Details',
+        () => toggleScheduleFold(li),
+      ),
+    );
+    const actions = scheduleRowActions(li, job);
+    top.appendChild(makeSidebarRowMenu(actions, 'Job actions'));
+    top.appendChild(actions);
+    li.appendChild(top);
+    const details = document.createElement('div');
+    details.className = 'sched-details';
+    details.appendChild(
+      sidebarPanelSpan(
+        'sched-what',
+        (job.kind === 'command' ? '$ ' : '') + scheduleTask(job),
+      ),
+    );
+    details.appendChild(
+      sidebarPanelSpan('sidebar-panel-sub', scheduleNextText(job)),
+    );
+    if (job.lastEndedAt)
+      details.appendChild(
+        sidebarPanelSpan(
+          'sidebar-panel-sub',
+          'Last run: ' + scheduleTimeText(job.lastEndedAt),
+        ),
+      );
+    li.appendChild(details);
+    li.appendChild(scheduleLastRun(job));
+    paintScheduleFold(li);
+    return li;
+  }
+
+  /**
+   * Take a `cronJobs` reply for the machine shown: it is painted,
+   * after the replies held back before it, unless a row's open menu
+   * holds it back too (panelRowMenuParks).
+   *
+   * @param {Object} ev The reply (renderCronJobs).
+   * @param {Object|null} saved The form state whose save it answers
+   *     (takePendingSave), or null.
+   */
+  function showCronJobs(ev, saved) {
+    cronReplies.push([ev, saved]);
+    const removed = ev.action === 'remove' ? String(ev.jobId) : '';
+    if (!panelRowMenuParks(scheduleList, removed)) paintCronReplies();
+  }
+
+  /** Paint the `cronJobs` replies held back, oldest first. */
+  function paintCronReplies() {
+    for (const [ev, saved] of cronReplies.splice(0)) renderCronJobs(ev, saved);
+  }
+
+  /**
+   * A Schedule row's menu opened or closed: closed, it holds no reply
+   * back any more, unless the user opened the menu of another row
+   * (the browser shows one menu at a time and closed this one for
+   * it), which holds them back in its turn.
+   *
+   * @param {Event} e The menu's `toggle` event.
+   */
+  function onScheduleMenuToggle(e) {
+    if (e.newState !== 'open' && !openRowMenuIn(scheduleList))
+      paintCronReplies();
+  }
+
+  /**
+   * Render the daemon's `cronJobs` reply into the Schedule subpanel:
+   * a row per job (scheduleRow).  The reply to an action carries the
+   * `action` and, when the daemon refused it, `error`: shown on the
+   * status line; the reply to a `remove` names its job (`jobId`).
+   * An open editor is rebuilt with what was typed into it, and the
+   * keyboard stays where it was: in the editor's field, on the row or
+   * on the row's button.  No row's menu is open meanwhile, or it is
+   * the menu that asked for the removal the reply answers
+   * (showCronJobs holds every other reply back).
    *
    * @param {{jobs: Array<Object>, action?: string, error?: string,
    *     jobId?: string}} ev The reply.
@@ -13802,14 +16152,14 @@
    */
   function renderCronJobs(ev, saved) {
     ensureSidebarPanelsPoll();
-    // Held rows are the previous machine's: none of what is open in
-    // them (a confirmation, the field with the keyboard) carries over.
+    // Held rows are the previous machine's: the field with the
+    // keyboard in them does not carry over.
     if (releaseView(scheduleList)) scheduleList.textContent = '';
     const jobs = Array.isArray(ev.jobs) ? ev.jobs : [];
     const error = String(ev.error || '');
     keepScheduleDraft();
     const focus = openFormFocus(scheduleList);
-    const confirms = openDeleteConfirms(scheduleList);
+    const rowFocus = openRowFocus(scheduleList);
     scheduleList.textContent = '';
     scheduleStatus.textContent =
       error ||
@@ -13828,99 +16178,18 @@
     if (!error && scheduleEdit && !jobs.some(j => j.id === scheduleEdit.id))
       scheduleEdit = null;
     for (const job of jobs) {
-      const li = document.createElement('li');
-      li.className = 'sidebar-panel-row sched-row';
-      li.classList.toggle('paused', !job.enabled);
-      li.tabIndex = 0;
-      li.dataset.rowKey = String(job.id);
-      const task = String(job.what == null ? '' : job.what);
-      const kind = job.kind === 'command' ? 'command' : 'task';
-      const top = document.createElement('div');
-      top.className = 'sidebar-panel-row-top';
-      top.appendChild(sidebarPanelSpan('sidebar-panel-name', job.name));
-      if (job.running)
-        top.appendChild(
-          sidebarPanelSpan('sidebar-panel-badge running', 'running'),
-        );
-      else if (!job.enabled)
-        top.appendChild(sidebarPanelSpan('sidebar-panel-badge', 'paused'));
-      const values = {
-        name: String(job.name),
-        schedule: String(job.schedule),
-        what: task,
-      };
-      top.appendChild(
-        sidebarRowButton(
-          'sidebar-item-edit',
-          SIDEBAR_EDIT_SVG,
-          'Edit the job',
-          () => {
-            closeScheduleForms();
-            focusFirstFormField(
-              openScheduleEditor(li, job, {
-                id: job.id,
-                values: values,
-                saving: false,
-              }),
-            );
-          },
-        ),
-      );
-      const play = sidebarRowButton(
-        'sidebar-item-edit sched-play',
-        SIDEBAR_PLAY_SVG,
-        'Run the job now',
-        () => cronAction({action: 'run_now', jobId: job.id}),
-      );
-      play.disabled = Boolean(job.running);
-      top.appendChild(play);
-      top.appendChild(
-        sidebarRowButton(
-          'sidebar-item-edit sched-toggle',
-          job.enabled ? SIDEBAR_PAUSE_SVG : SIDEBAR_PLAY_SVG,
-          job.enabled ? 'Disable the job' : 'Enable the job',
-          () =>
-            cronAction({
-              action: job.enabled ? 'pause' : 'resume',
-              jobId: job.id,
-            }),
-        ),
-      );
-      top.appendChild(
-        makeCopyButton(
-          task,
-          'sidebar-item-copy',
-          'the scheduled ' + kind,
-          true,
-        ),
-      );
-      const del = makeSidebarDeleteConfirm({
-        ariaLabel: 'Delete the job',
-        onConfirm: () => cronAction({action: 'remove', jobId: job.id}),
-      });
-      top.appendChild(del.delBtn);
-      top.appendChild(del.confirmWrap);
-      li.appendChild(top);
-      const when = job.enabled
-        ? job.nextRunAt && 'next ' + scheduleTimeText(job.nextRunAt)
-        : job.lastRunAt && 'last ' + scheduleTimeText(job.lastRunAt);
-      if (when) li.appendChild(sidebarPanelSpan('sidebar-panel-sub', when));
-      const tip = [(job.kind === 'command' ? '$ ' : '') + task];
-      if (job.lastStatus) tip.push('Last run: ' + job.lastStatus);
-      li.dataset.tooltip = tip.join('\n\n');
+      const li = scheduleRow(job);
       scheduleList.appendChild(li);
       if (scheduleEdit && scheduleEdit.id === job.id)
         openScheduleEditor(li, job, scheduleEdit);
     }
     restoreOpenFormFocus(scheduleList, focus);
-    const removed = ev.action === 'remove' ? ev.jobId : undefined;
-    for (const confirm of confirms)
-      restoreDeleteConfirm(scheduleList, confirm, removed);
+    restoreRowFocus(scheduleList, rowFocus);
     applyMetaSectionLayout();
   }
 
   // -------------------------------------------------------------------
-  // The machine drop-down at the top of the chat pane shows the
+  // The machine drop-down of the bottom strip (#bottom-strip) shows the
   // registered machine the active tab's next task runs on (tabMachine;
   // '' = this machine): the machine of the task the chat shows, or the
   // global pick for a new chat.  A pick is the global setting (the
@@ -13929,8 +16198,11 @@
   // `machine`, and the daemon binds the tab to that machine's daemon
   // and relays its events (kiss.server.remote_tabs).  Unsent picks
   // are persisted with the drafts across reloads (persistTabState).
-  // Next to it, after a ":", the working directory drop-down
-  // (renderChatWorkDir).
+  // Next to it, after a ">", the working directory drop-down
+  // (renderChatWorkDir).  Each drop-down is a select that is never
+  // shown, which holds the entries and the pick, behind a button that
+  // shows the entry in use (stripButton, renderStripLabel) and opens
+  // the list with its search box (setupStripLists).
   const chatMachineSelect = document.getElementById('chat-machine');
   const chatWorkDirSelect = document.getElementById('chat-workdir');
   // The project of the chat on screen (renderChatProject).
@@ -13953,16 +16225,18 @@
   const machineStates = new Map();
   const machineLabels = new Map();
   // What the drop-down says of itself (its tooltip) while the machine
-  // it shows can take a task: the title chat.html gives it.
-  const chatMachineTitle = chatMachineSelect.title;
+  // it shows can take a task: the title chat.html gives its button.
+  const chatMachineTitle = stripButton(chatMachineSelect).title;
   // The Machines pane (media/machinesPane.js), where the page has a
   // place for it: the Machines part of the side panel
   // (#meta-machines-pane).  Null on a page without the place or
   // without the pane's script.  The daemon lists its registry for the
-  // machine's owner alone (a guest's getMachines is answered an empty
-  // list and the reason), who is also the one it takes a
-  // machineAction from: a page that was sent the list may change it
-  // (registryListed).
+  // machine's owner alone, who is also the one it takes a
+  // machineAction from: a page that was sent the registry, which has
+  // the row of this machine, may change it (registryListed).  A guest
+  // is listed the registered machines that let the guest sign in, to
+  // read in the pane and no more: the list has no row of this
+  // machine, and its machines take nothing a guest sends from here.
   const machinesPaneEl = document.getElementById('meta-machines-pane');
   let registryListed = false;
   const machinesPane =
@@ -13977,6 +16251,8 @@
   // sidebarpanels-coverage:end
 
   // @@singularity:userspanel@@
+
+  // @@singularity:drive-home@@
 
   // welcomebrand-coverage:start
   // The welcome screen greets with the brand installed on the machine
@@ -14258,18 +16534,16 @@
    * refuses the submit with the reason).  A remote pick is `remote`
    * (green: its machine answered the daemon's last ping) and, once a
    * `machines` reply has shown the machine down, `down` as well
-   * (red): its entry, and so the header, then says so, and the
+   * (red): its entry, and so the strip, then says so, and the
    * tooltip why (chatMachineTooltip).  Stays enabled while the chat
    * runs: the running task is not moved, a pick opens a new chat on
    * the picked machine (the `change` listener below) and the chat left
    * behind keeps its own.  Empty (hidden) until a name is known.
    *
    * The options are rebuilt only when their values or labels differ
-   * from what is shown: a phone opens the native picker on the focus
-   * that asks the daemon for a fresh list (the `focus` listener
-   * below), and iOS dismisses a picker whose options are replaced
-   * under it (or keeps showing the old ones), so a reply that changes
-   * nothing must not touch them.
+   * from what is shown: the list asks the daemon for a fresh one as it
+   * opens (onMachineListOpen) and is painted again when its entries
+   * change, so a reply that changes nothing must not touch them.
    */
   function renderChatMachine() {
     const chosen = activeMachine();
@@ -14281,13 +16555,7 @@
       entries.push(['', localMachineName || 'this machine']);
       names.forEach(name => entries.push([name, machineOptionLabel(name)]));
     }
-    const shown = Array.from(chatMachineSelect.options);
-    const same =
-      shown.length === entries.length &&
-      shown.every(
-        (o, i) => o.value === entries[i][0] && o.textContent === entries[i][1],
-      );
-    if (!same) {
+    if (!showsOptions(chatMachineSelect, entries)) {
       chatMachineSelect.textContent = '';
       entries.forEach(([value, label]) =>
         appendOption(chatMachineSelect, value, label),
@@ -14300,10 +16568,10 @@
         'down',
         !!chosen && machineIsDown(chosen),
       );
-      chatMachineSelect.title = chatMachineTooltip(chosen);
+      stripButton(chatMachineSelect).title = chatMachineTooltip(chosen);
     }
-    renderChatHeaderLabel(chatMachineSelect);
-    renderChatHeaderSeparator();
+    renderStripLabel(chatMachineSelect);
+    renderStripSeparator();
     // The project drop-down beside it is for a chat of this machine.
     renderChatProject();
     // The welcome screen greets with the machine's brand.
@@ -14361,7 +16629,10 @@
 
   /**
    * A `machines` event of this daemon: its registry, for the
-   * drop-down (noteMachines) and for the Machines pane.  A machine it
+   * drop-down (noteMachines) and for the Machines pane.  A list that
+   * is not the registry (a guest's: the machines that let the guest
+   * sign in) is for the pane alone: the drop-down offers where a task
+   * can be sent from this page.  A machine it
    * tells renamed (`renamed`) keeps the chats headed to it: a pick
    * not submitted yet names the machine as it is called now (what the
    * daemon keeps, a tab's binding and the global pick, it renames
@@ -14380,7 +16651,7 @@
       persistTabState();
     }
     registryListed = rows.some(m => m && m.local);
-    noteMachines(rows);
+    noteMachines(registryListed ? rows : []);
     if (machinesPane) machinesPane.machines(ev);
   }
 
@@ -14416,8 +16687,8 @@
     return changed;
   }
 
-  // A change comes from a chat tab: the header (and so the drop-down)
-  // is hidden while a content tab is shown.
+  // A change comes from a chat tab: the strip (and so the drop-down)
+  // is hidden while a content tab is shown in the chat's place.
   chatMachineSelect.addEventListener('change', () => {
     const picked = chatMachineSelect.value;
     const shown = activeMachine();
@@ -14442,11 +16713,43 @@
     renderChatMachine();
     showMachineWorkDirs(picked);
   });
-  // The list is as fresh as the daemon's last ping: ask again when
-  // the user reaches for the drop-down.
-  chatMachineSelect.addEventListener('focus', () => {
+  attachStripList(chatMachineSelect, 'Machine', onMachineListOpen);
+
+  /**
+   * The machine list opens.  It is as fresh as the daemon's last
+   * ping: ask again when the user reaches for it.
+   */
+  function onMachineListOpen() {
     if (daemonConnected) api.getMachines();
-  });
+  }
+
+  /**
+   * The button of a drop-down of the bottom strip: it shows the entry
+   * in use and opens the list, and is the first thing in the span
+   * that holds the drop-down (chat.html).
+   *
+   * @param {HTMLSelectElement} select #chat-machine, #chat-workdir or
+   *     #chat-project.
+   * @returns {HTMLButtonElement} Its button.
+   */
+  function stripButton(select) {
+    return select.parentNode.firstElementChild;
+  }
+
+  /**
+   * Give a drop-down of the bottom strip its list with a search box
+   * (media/searchSelect.js): the button opens it, and a pick in it is
+   * the select's `change`.  On a page without the script the button
+   * shows the entry in use and opens nothing.
+   *
+   * @param {HTMLSelectElement} select The drop-down.
+   * @param {string} name What the list is called ("Machine").
+   * @param {function(): void} [onOpen] Called as the list opens.
+   */
+  function attachStripList(select, name, onOpen) {
+    if (!window.SearchSelect) return;
+    window.SearchSelect.attach(select, stripButton(select), name, onOpen);
+  }
 
   /**
    * The linear-light value of one sRGB channel (the term of WCAG 2's
@@ -14704,6 +17007,50 @@
   }
 
   /**
+   * Whether the Connectors search box asks for *app*: the text typed
+   * there, the blanks around it left out, is in the app's name,
+   * whatever the case of either.  An empty box asks for every app.
+   *
+   * @param {{label: string}} app The app.
+   * @returns {boolean} Whether its tile is on show.
+   */
+  function appMatchesQuery(app) {
+    return String(app.label)
+      .toLowerCase()
+      .includes(appsQuery.value.trim().toLowerCase());
+  }
+
+  /**
+   * Whether the grid has tiles and the search box asks for none of
+   * them: the status line says so (showAppsStatus).
+   *
+   * @returns {boolean} Whether every tile is hidden.
+   */
+  function noAppMatchesQuery() {
+    return (
+      appsShown.size > 0 &&
+      !Array.from(appsShown.values()).some(appMatchesQuery)
+    );
+  }
+
+  /**
+   * Show the tiles of the apps the Connectors search box asks for
+   * and hide the others (appMatchesQuery): a hidden tile has no box,
+   * so the tiles left close ranks in the grid and the Tab key finds
+   * no button in it.  No tile is built for it: a tile that stays on
+   * show keeps the focus it holds and the window of accounts open
+   * under it.  The window under a tile that is hidden is closed, and
+   * the pointer is at no hidden tile, so the status line names none.
+   */
+  function filterAppTiles() {
+    for (const tile of appsList.querySelectorAll('.app-tile'))
+      tile.hidden = !appMatchesQuery(appsShown.get(tile.dataset.app));
+    if (appTilePointed && appTilePointed.hidden) appTilePointed = null;
+    if (appWindow && appWindow.previousElementSibling.hidden)
+      closeAppWindow(false);
+  }
+
+  /**
    * Write the Connectors status line: what the tile the pointer is at
    * says, else the tile with the keyboard focus, else, in the error
    * colour, everything that went wrong: with the app actions
@@ -14711,10 +17058,12 @@
    * and with the text at rest when that tells of a failure
    * (appsFailed: a button pressed while the daemon is away,
    * appsOffline); then what the action sent last is doing, when one
-   * is under way.  So no action under way, no other account's
-   * failure and no press that sent nothing takes a failure off the
-   * line.  With nothing wrong and nothing under way the line is the
-   * text at rest (appsSummary).  While the line tells of the app
+   * is under way; then that no connector is found, in the words of a
+   * Skills tab's search, when the search box asks for none of the
+   * tiles (noAppMatchesQuery).  So no action under way, no other
+   * account's failure, no press that sent nothing and no search takes
+   * a failure off the line.  With none of these to tell the line is
+   * the text at rest (appsSummary).  While the line tells of the app
    * actions (appsActionTold) it names no tile.  A tile's text
    * keeps to one line (main.css `.names-tile`): a second line would
    * push the grid down, from under the pointer.  The line is a live
@@ -14736,6 +17085,7 @@
     const underWay = notes.filter(note => !note.failed).pop();
     const told = Array.from(wrong);
     if (underWay) told.push(underWay.told);
+    if (noAppMatchesQuery()) told.push('No connectors found');
     appsStatusLine.setAttribute('aria-live', tile ? 'off' : 'polite');
     appsStatusLine.textContent = tile
       ? appTileText(appsShown.get(tile.dataset.app))
@@ -14794,6 +17144,32 @@
    */
   function onAppsKey(e) {
     if (e.target.closest('.app-tile')) pressOnEscape(e, '.app-accounts-close');
+  }
+
+  /**
+   * The text of the Connectors search box changed: the grid shows the
+   * tiles it asks for now (filterAppTiles) and the status line says
+   * when it asks for none.  A grid without tiles has nothing to
+   * narrow, and its line is left as it is: it says what the grid
+   * waits for or why it is empty.
+   */
+  function onAppsQueryInput() {
+    if (!appsShown.size) return;
+    filterAppTiles();
+    showAppsStatus();
+  }
+
+  /**
+   * A key pressed in the Connectors search row: Escape empties the
+   * box that has a text, as the row's × does (wireSearchClear), and
+   * closes nothing else then.  In an empty box the key is left to
+   * what else closes on it (a drawer, the panel that fills the
+   * window), as in the search box of a Skills tab.
+   *
+   * @param {KeyboardEvent} e The row's keydown.
+   */
+  function onAppsSearchKey(e) {
+    if (appsQuery.value) pressOnEscape(e, '.search-clear-btn');
   }
 
   /**
@@ -15477,7 +17853,8 @@
    * go in around it, and its rows are painted anew only when the
    * reply finds its app, a task at work on it or an action on it
    * changed (paintAppWindow).  The window of an app the reply does
-   * not name is closed.
+   * not name is closed.  The tiles a reply builds are narrowed to
+   * the apps the search box asks for (filterAppTiles).
    *
    * An account the reply finds connected is awaited no more, and
    * neither is the task channel of an account that has one.
@@ -15576,6 +17953,7 @@
         if (focused && app.name === focused.dataset.app)
           tile.firstChild.focus({preventScroll: true});
       }
+      filterAppTiles();
     }
     paintAppWindow();
     // Set last: the focus a tile built above took over is no move of
@@ -16019,10 +18397,14 @@
   // (`recommendationClicked`), which is what the next run learns from.
   // The chevron of the section's header folds the
   // body away (the metasections block), and the rotation rests until
-  // it is back.  Without a task (none suggested yet, none still open,
-  // or the machine's reply is an error) the section is hidden.  The
-  // list is asked for with the other subpanels' data and again at the
-  // daemon's task news (refreshRecommendations).
+  // it is back.  The section is hidden until the machine has answered
+  // and stays from then on: without a task its body says in the
+  // cards' place why there is none, the machine's error
+  // (#meta-recommendations-status), else that none is suggested yet or
+  // still open, with the command that suggests some now
+  // (#meta-recommendations-empty).  The list is asked for with the
+  // other subpanels' data and again at the daemon's task news
+  // (refreshRecommendations).
   const RECOMMENDATIONS_CYCLE_MS = 30000;
   /** The index of the row on show. */
   let recommendationShown = 0;
@@ -16039,11 +18421,16 @@
   function renderRecommendations(ev) {
     ensureSidebarPanelsPoll();
     releaseView(recommendationsBody);
-    const tasks = (Array.isArray(ev.tasks) ? ev.tasks : [])
+    const error = String(ev.error || '');
+    const tasks = (Array.isArray(ev.tasks) && !error ? ev.tasks : [])
       .map(task => String(task || '').trim())
       .filter(Boolean);
-    paintRecommendations(ev.error ? [] : tasks);
-    // The card may have come or gone: re-measure the bodies' share.
+    recommendationsSection.hidden = false;
+    recommendationsStatus.textContent = error;
+    recommendationsEmpty.hidden = Boolean(error) || tasks.length > 0;
+    paintRecommendations(tasks);
+    // The section came on show, or its card came or went: re-measure
+    // the bodies' share.
     applyMetaSectionLayout();
   }
 
@@ -16082,7 +18469,6 @@
       li.appendChild(sidebarPanelSpan('sidebar-panel-name', task));
       recommendationsList.appendChild(li);
     }
-    recommendationsSection.hidden = !tasks.length;
     // A lone task has none before or after it.
     for (const btn of recommendationSteps) btn.disabled = tasks.length < 2;
     if (tasks.length) showRecommendation(0);
@@ -16944,8 +19330,10 @@
     if (!document.body.classList.contains('remote-desktop'))
       setMetaDrawerOpen(false);
     // Nor does a panel that fills the window stay over the tab
-    // (media/panelExpand.js).
-    if (window.PanelExpand) window.PanelExpand.close();
+    // (media/panelExpand.js), but for the content pane, which shows
+    // the tab.
+    if (window.PanelExpand && !fillsWindow(contentPane))
+      window.PanelExpand.close();
   }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -17427,6 +19815,110 @@
   /** The top-level folder an Explorer row belongs to. */
   function explorerRowRoot(row) {
     return (row && row.dataset.explorerRoot) || explorerRoot;
+  }
+
+  /**
+   * The Explorer row a click or a key in the tree is meant for, or
+   * null: it is on no row, or it belongs to the row's name box or to a
+   * question asked in the row (askInline).
+   * @param {Event} e The event, delegated to the tree.
+   * @returns {HTMLElement|null} The row.
+   */
+  function explorerEventRow(e) {
+    const row = e.target.closest('.explorer-row');
+    if (!row || row.classList.contains('is-editing')) return null;
+    return e.target.closest('.inline-question') ? null : row;
+  }
+
+  /**
+   * The row the tree has now for the entry of *row*, a row that a menu
+   * captured: the tree may have been listed again or built anew since,
+   * for another machine or folder too.  An entry is the same one while
+   * its machine, its top-level folder, its path and its kind (file or
+   * folder) are: a row made anew for it is its row, the row of a file
+   * that took a folder's place is not.
+   *
+   * @param {string} machine The machine the entry is on.
+   * @param {HTMLElement} row The row the menu captured.
+   * @returns {HTMLElement|null} The entry's row; null when the tree
+   *     lists the entry no longer.
+   */
+  function explorerEntryRow(machine, row) {
+    if (machine !== explorerMachine) return null;
+    // A re-listing keeps the row of an entry that is still what it was
+    // (handleDirListing): a row in the tree is its own answer.
+    if (explorerTree.contains(row)) return row;
+    const isDir = row.classList.contains('is-dir');
+    for (const now of explorerTree.querySelectorAll('.explorer-row'))
+      if (
+        samePath(now.dataset.explorerPath, row.dataset.explorerPath) &&
+        samePath(explorerRowRoot(now), explorerRowRoot(row)) &&
+        now.classList.contains('is-dir') === isDir
+      )
+        return now;
+    return null;
+  }
+
+  /**
+   * The row an action of a menu asks in.  The menu stays open while
+   * the tree is listed again, built anew, kept for another folder or
+   * put out of sight: the row is the one the tree has now for the
+   * entry of *row*, and the user must see and reach it (inReach).
+   * The action is about every row of *rows*, the menu's selection:
+   * the tree must still list each as the entry it was
+   * (explorerEntryRow).  Otherwise a notice names the entry the
+   * Explorer shows no longer and the result is null: asked or answered
+   * then, the action would be about something the user did not pick.
+   *
+   * @param {string} machine The machine the entries are on.
+   * @param {HTMLElement} row The row to ask in, as the menu had it.
+   * @param {Array<HTMLElement>} [rows] The rows the action is about
+   *     (*row* alone by default).
+   * @returns {HTMLElement|null} The row to ask in, or null.
+   */
+  function explorerRowNow(machine, row, rows = [row]) {
+    const gone = rows.find(r => !explorerEntryRow(machine, r));
+    const now = gone ? null : explorerEntryRow(machine, row);
+    if (inReach(now)) return now;
+    sidebarError(
+      "The Explorer no longer shows '" +
+        pathBaseName((gone || row).dataset.explorerPath) +
+        "'.",
+    );
+    return null;
+  }
+
+  /**
+   * The row a question about the Explorer entry at *path* is asked in:
+   * the entry's own row, else the row of the nearest folder above it,
+   * whichever the user can see and reach (inReach: the entry may lie
+   * in a folded folder).
+   *
+   * @param {string} machine The machine the entry is on.
+   * @param {string} root The entry's top-level folder.
+   * @param {string} path The entry's path in the tree.
+   * @returns {HTMLElement|null} The row; null when there is no place
+   *     to ask: the tree shows another machine or folder by now, is
+   *     kept for the next one, or is out of sight.
+   */
+  function explorerQuestionRow(machine, root, path) {
+    if (String(machine || '') !== explorerMachine) return null;
+    // The deepest row in reach that is the entry or a folder above it.
+    let found = null;
+    for (const row of explorerTree.querySelectorAll('.explorer-row')) {
+      // The row of a name box has no path yet; a file is above nothing.
+      const at = row.dataset.explorerPath;
+      if (
+        at &&
+        samePath(explorerRowRoot(row), root) &&
+        pathWithin(path, at) &&
+        (row.classList.contains('is-dir') || pathWithin(at, path)) &&
+        (!found || at.length > found.dataset.explorerPath.length) &&
+        inReach(row)
+      )
+        found = row;
+    }
+    return found;
   }
 
   /**
@@ -18208,12 +20700,16 @@
       // them; one that shows none says it is loading, or that there is
       // no workspace.  The expanded commits belong to the old
       // repository: a sha expanded there must not auto-expand in the
-      // next one.
+      // next one, and a question asked under one of its commits must
+      // not turn up under a commit of the next one.
       scmStatus = null;
       scmLog = null;
       scmExpanded.clear();
       renderScmChanges();
       renderScmGraph();
+      // After the lists are out of reach: the focus a question held
+      // must not go back to a commit row that is about to be replaced.
+      withdrawCommitQuestions();
     }
     if (!wd) return;
     sendScmRequest(api.gitStatus, wd, machine, {});
@@ -18950,8 +21446,104 @@
     return list.filter(wt => wt && !wt.current && wt.head === sha);
   }
 
+  /**
+   * The graph's row of commit *sha*, or null.
+   * @param {string} sha The commit.
+   * @returns {HTMLElement|null} Its `.scm-commit`.
+   */
+  function scmCommitRow(sha) {
+    for (const row of scmGraphList.querySelectorAll('.scm-commit'))
+      if (row.dataset.scmSha === sha && !row.classList.contains('is-worktree'))
+        return row;
+    return null;
+  }
+
+  /**
+   * Put a question about commit *sha* under the commit's row in the
+   * graph, where it stays through the graph's repaints
+   * (renderScmGraph).  A commit the graph no longer lists has no row:
+   * the question stays off the page.
+   * @param {string} sha The commit.
+   * @param {HTMLElement} el The question.
+   */
+  function mountAtCommit(sha, el) {
+    el.dataset.scmSha = sha;
+    const row = scmCommitRow(sha);
+    if (row) row.after(el);
+  }
+
+  /**
+   * Ask for a line of text about commit *sha* of the repository
+   * *target*, under the commit's row in the graph.  The menu stays
+   * open while the graph changes: by the time the item is picked the
+   * graph may show another repository (which may list the same
+   * commit), list the commit no longer, be kept for the next folder or
+   * be out of sight.  Nothing is asked then, and a notice says why.
+   *
+   * @param {string} sha The commit.
+   * @param {{workDir: string, machine: string}} target The repository
+   *     the commit is of (gitTarget).
+   * @param {object} opts The options of askInlineText, but `mount`.
+   */
+  function askAtCommit(sha, target, opts) {
+    const row =
+      target.machine === scmMachine && samePath(target.repo, scmRepo())
+        ? scmCommitRow(sha)
+        : null;
+    // No row that the user can see and reach: asking would cancel, for
+    // nothing, a question open under another commit.
+    if (!inReach(row)) {
+      sidebarError(
+        'Source Control no longer shows the repository of commit ' +
+          String(sha).slice(0, 7) +
+          '.',
+      );
+      return;
+    }
+    opts.mount = function (el) {
+      mountAtCommit(sha, el);
+    };
+    askInlineText(opts);
+  }
+
+  /**
+   * The repository the Source Control view shows: its root as the
+   * daemon names it, else (no reply yet) the folder the view asked for.
+   */
+  function scmRepo() {
+    return (
+      (scmLog && scmLog.repo) || (scmStatus && scmStatus.repo) || scmWorkDir
+    );
+  }
+
+  /** Withdraw the questions open under commits of the graph. */
+  function withdrawCommitQuestions() {
+    if (!scmGraphList) return;
+    for (const el of scmGraphList.querySelectorAll('.inline-question'))
+      closeInlineQuestion(el);
+  }
+
+  /**
+   * Repaint the graph.  Its rows are made anew, so the questions open
+   * under commits are put back under theirs, with the keyboard if one
+   * had it; the question of a commit that is no longer listed is
+   * withdrawn.
+   */
   function renderScmGraph() {
-    if (!scmGraphList || scmListKept(scmGraphList, scmLog)) return;
+    if (!scmGraphList) return;
+    const asked = Array.from(scmGraphList.querySelectorAll('.inline-question'));
+    const focused = document.activeElement;
+    if (scmListKept(scmGraphList, scmLog)) return;
+    paintScmGraph();
+    for (const el of asked) {
+      mountAtCommit(el.dataset.scmSha, el);
+      if (!el.isConnected) closeInlineQuestion(el);
+      else if (el.contains(focused)) focused.focus({preventScroll: true});
+    }
+  }
+
+  /** Fill the emptied graph list from the log and the status on hand. */
+  function paintScmGraph() {
     if (scmEmptyState(scmGraphList, scmLog)) {
       scmGraphCount.textContent = '';
       return;
@@ -19299,6 +21891,7 @@
       copy: 'copy',
       newFile: 'create the file',
       newFolder: 'create the folder',
+      upload: 'upload',
       findInFolder: 'search',
       compare: 'compare',
       checkoutDetached: 'check out',
@@ -19473,22 +22066,20 @@
     if (typeof request.machine !== 'string') request.machine = explorerMachine;
     if (typeof request.tabId !== 'string') request.tabId = activeTabId;
     pendingSidebarRequests.set(token, request);
-    api.fsAction(
-      onMachine(
-        {
-          action: request.action,
-          path: request.path,
-          dest: request.dest || '',
-          name: request.name || '',
-          query: request.query || '',
-          overwrite: request.overwrite === true,
-          workDir: workDir,
-          tabId: request.tabId,
-          token: token,
-        },
-        request.machine,
-      ),
-    );
+    const command = {
+      action: request.action,
+      path: request.path,
+      dest: request.dest || '',
+      name: request.name || '',
+      query: request.query || '',
+      overwrite: request.overwrite === true,
+      workDir: workDir,
+      tabId: request.tabId,
+      token: token,
+    };
+    // The bytes of a file that is uploaded, as base64 (sendUpload).
+    if (request.action === 'upload') command.data = request.data;
+    api.fsAction(onMachine(command, request.machine));
   }
 
   /**
@@ -19524,13 +22115,39 @@
   }
 
   /**
+   * The Explorer row a question about what is in the way of *request*
+   * is asked in: the row of the entry there (at the new path of a
+   * rename, else under the entry's name in the destination folder of
+   * a copy or a move), or of the nearest folder above it that the tree
+   * shows.
+   *
+   * @param {object} request The request (sendFsAction).
+   * @returns {HTMLElement|null} The row, or null (explorerQuestionRow).
+   */
+  function fsClashRow(request) {
+    // An upload names the folder (`path`) and the file in it (`name`).
+    const clash =
+      request.action === 'upload'
+        ? joinPath(request.path, request.name)
+        : request.action === 'rename'
+          ? request.dest
+          : joinPath(request.dest, pathBaseName(request.path));
+    return explorerQuestionRow(
+      request.machine,
+      request.root || explorerRoot,
+      clash,
+    );
+  }
+
+  /**
    * Send *request* again, to replace what is in its entry's way --
    * once the unsaved edits that go with what is replaced are given up.
    * The editors of the replaced files close with them
    * (editorsReplacedBy): where some have unsaved edits the user is
-   * asked first.  "Keep editing" sends nothing, so every editor stays
-   * the one of its own file; "Replace" gives up the text those editors
-   * hold then (sendReplacing).
+   * asked first, in the row the first question was in.  "Keep
+   * editing" sends nothing, so every editor stays the one of its own
+   * file; "Replace" gives up the text those editors hold then
+   * (sendReplacing).
    *
    * @param {object} request The request the daemon refused because the
    *     entry exists.
@@ -19543,21 +22160,34 @@
       return;
     }
     const realTo = fsActionRealTarget(request);
-    confirmAction({
+    const reason =
+      "'" +
+      pathBaseName(realTo) +
+      "' has unsaved changes" +
+      (unsaved.length > 1 ? ' in ' + unsaved.length + ' files' : '') +
+      '.';
+    const row = fsClashRow(request);
+    if (!row) {
+      sidebarError(reason + ' Nothing was replaced.');
+      return;
+    }
+    askInline({
       // Not the id of the question that led here (handleFsResult): that
-      // toast is removed once its button has run.
+      // one is off the page once its button has run.
       id: 'fs-overwrite-unsaved:' + JSON.stringify([request.machine, realTo]),
-      message:
-        "'" +
-        pathBaseName(realTo) +
-        "' has unsaved changes" +
-        (unsaved.length > 1 ? ' in ' + unsaved.length + ' files' : '') +
-        '. Replacing it discards them.',
-      confirmLabel: 'Replace',
+      message: reason + ' Replacing it discards them.',
+      actions: [
+        {
+          label: 'Replace',
+          danger: true,
+          onClick: function () {
+            sendReplacing(request, unsaved);
+          },
+        },
+      ],
       cancelLabel: 'Keep editing',
-      danger: true,
-      onConfirm: function () {
-        sendReplacing(request, unsaved);
+      mount: function (el) {
+        row.appendChild(el);
       },
     });
   }
@@ -19580,24 +22210,51 @@
         .filter(t => !t.contentDirty || givenUp.includes(t))
         .map(t => [t.contentEditor, contentVersionId(t)]),
     );
-    sendFsAction(request);
+    // An upload reads the bytes of its file again (sendUpload).
+    if (request.action === 'upload') sendUpload(request);
+    else sendFsAction(request);
   }
 
   /** Handle an fsResult reply: refresh the tree, open results, report errors. */
   function handleFsResult(ev) {
     const request = takeSidebarRequest(ev);
     if (!request) return;
+    // A file a drop uploads is one of several: at its first answer its
+    // batch goes on with the next, and lists them all in the tree when
+    // the last is answered for (uploadSettled).
+    const ofBatch = request.action === 'upload' && !request.settled;
+    if (ofBatch) uploadSettled(request, ev);
     if (ev.error) {
-      if (ev.exists && !request.overwrite) {
+      // A rename, a copy, a move and an upload name where the entry
+      // goes and can replace what is there.  A new file or folder
+      // replaces nothing: its refusal is reported as the error it is,
+      // below.
+      const replaces = request.dest || request.action === 'upload';
+      if (ev.exists && !request.overwrite && replaces) {
         // VS Code asks before replacing: "A file or folder with the
         // name 'x' already exists in the destination folder. Do you
         // want to replace it?"
-        const target = pathBaseName(
-          request.action === 'rename' ? request.dest : request.path,
-        );
-        confirmAction({
-          // One toast per clashing entry: a multi-entry paste or move
-          // asks once per clash, and a shared id would replace the
+        const target =
+          request.action === 'upload'
+            ? request.name
+            : pathBaseName(
+                request.action === 'rename' ? request.dest : request.path,
+              );
+        const reason =
+          "A file or folder named '" +
+          target +
+          "' already exists in the destination folder.";
+        // Asked in the row of the entry that is in the way.  The tree
+        // may show another machine or folder by the time the daemon
+        // answers: nothing is replaced then, and the notice says so.
+        const row = fsClashRow(request);
+        if (!row) {
+          sidebarError(reason + ' Nothing was replaced.');
+          return;
+        }
+        askInline({
+          // One question per clashing entry: a multi-entry paste or
+          // move asks once per clash, and a shared id would replace the
           // earlier question (and lose its Replace) with the later one.
           // For copy/move `dest` is the destination folder, so the
           // entry's own name is part of the key, and so is the machine
@@ -19610,15 +22267,19 @@
               request.dest || request.path,
               target,
             ]),
-          message:
-            "A file or folder named '" +
-            target +
-            "' already exists in the destination folder. Replace it?",
-          confirmLabel: 'Replace',
+          message: reason + ' Replace it?',
+          actions: [
+            {
+              label: 'Replace',
+              danger: true,
+              onClick: function () {
+                sendOverwrite(request);
+              },
+            },
+          ],
           cancelLabel: 'Keep existing',
-          danger: true,
-          onConfirm: function () {
-            sendOverwrite(request);
+          mount: function (el) {
+            row.appendChild(el);
           },
         });
         return;
@@ -19626,6 +22287,7 @@
       sidebarError(ev.error, describeSidebarFailure(request));
       return;
     }
+    if (ofBatch) return;
     if (request.action === 'findInFolder') {
       const text = ev.text
         ? ev.text + (ev.truncated ? '\n[... more results not shown ...]\n' : '')
@@ -19682,16 +22344,10 @@
     const target =
       request.action === 'copy' || request.action === 'move'
         ? request.dest
-        : request.action === 'newFile' || request.action === 'newFolder'
+        : ['newFile', 'newFolder', 'upload'].includes(request.action)
           ? request.path
           : '';
-    const targetNode =
-      target && String(request.machine || '') === explorerMachine
-        ? explorerDirs.get(explorerKey(request.root || explorerRoot, target))
-        : null;
-    if (targetNode && !targetNode.row.classList.contains('expanded')) {
-      toggleExplorerDir(targetNode.row, true);
-    }
+    if (target) openExplorerFolder(request.machine, request.root, target);
     if (request.action === 'newFile' && ev.path) {
       // Like VS Code, a new file opens in an editor right away -- for
       // the chat that created it: a reply landing after a switch to
@@ -19976,10 +22632,33 @@
     ];
   }
 
+  // dragdrop-coverage:start
+  /**
+   * The "Add to Chat" item for *rows*: what dropping them on the chat
+   * does (takeDrop), for whoever does not drag.  The files are
+   * attached to the message, the paths of the folders put into it.
+   */
+  function explorerAddToChatItem(rows) {
+    // Captured now, with the machine the entries are on: the tree may
+    // show another by the time an item of a menu left open runs.
+    const items = explorerItemsOf(rows);
+    return {
+      id: 'add-to-chat',
+      label: 'Add to Chat',
+      run: () => dropOnChat({items, files: [], folders: [], urls: []}),
+    };
+  }
+  // dragdrop-coverage:end
+
   /**
    * The Delete item for *rows*: asks first, since the server has no
-   * trash.  A top-level folder is removed from the Explorer instead
-   * (see explorerMenuItems), never deleted.
+   * trash, in the row that has the keyboard (the one the menu was
+   * opened on, or the first).  Every row must still be the entry that
+   * was picked when the question is asked, and again when it is
+   * answered: the folder may be listed again under the open menu and
+   * under the open question (explorerRowNow).  A top-level folder is
+   * removed from the Explorer instead (see explorerMenuItems), never
+   * deleted.
    */
   function explorerDeleteItem(rows) {
     const machine = explorerMachine;
@@ -20001,23 +22680,35 @@
       key: keyLabel('Delete', '\u2318\u232B'),
       enabled: !rows.some(explorerRowIsRoot),
       run: () => {
-        confirmAction({
+        const anchor =
+          rows.find(r => r.contains(document.activeElement)) || rows[0];
+        const row = explorerRowNow(machine, anchor, rows);
+        if (!row) return;
+        askInline({
           id: 'fs-delete',
           message: 'Delete ' + what,
-          confirmLabel: 'Delete',
+          actions: [
+            {
+              label: 'Delete',
+              danger: true,
+              onClick: function () {
+                if (!explorerRowNow(machine, anchor, rows)) return;
+                rows.forEach((r, i) => {
+                  sendFsAction({
+                    machine: machine,
+                    tabId: tabId,
+                    action: 'delete',
+                    path: r.dataset.explorerPath,
+                    realPath: realPaths[i],
+                    root: explorerRowRoot(r),
+                  });
+                });
+              },
+            },
+          ],
           cancelLabel: 'Keep',
-          danger: true,
-          onConfirm: function () {
-            rows.forEach((r, i) => {
-              sendFsAction({
-                machine: machine,
-                tabId: tabId,
-                action: 'delete',
-                path: r.dataset.explorerPath,
-                realPath: realPaths[i],
-                root: explorerRowRoot(r),
-              });
-            });
+          mount: function (el) {
+            row.appendChild(el);
           },
         });
       },
@@ -20075,6 +22766,7 @@
     items.push(...explorerCutCopyItems(rows));
     items.push({separator: true});
     items.push(...explorerCopyPathItems(rows));
+    items.push(explorerAddToChatItem(rows));
     items.push({separator: true});
     items.push(explorerDeleteItem(rows));
     return items;
@@ -20194,7 +22886,9 @@
         label: 'Find in Folder...',
         key: keyLabel('Shift+Alt+F', '\u21E7\u2325F'),
         run: () => {
-          promptText({
+          const at = explorerRowNow(machine, row);
+          if (!at) return;
+          askInlineText({
             id: 'find-in-folder',
             message: "Find in '" + name + "'",
             placeholder: 'Text to search for',
@@ -20211,6 +22905,10 @@
                 query: query,
                 root: root,
               });
+            },
+            // In the row of the folder to search.
+            mount: function (el) {
+              at.appendChild(el);
             },
           });
         },
@@ -20249,6 +22947,7 @@
     });
     items.push({separator: true});
     items.push(...explorerCopyPathItems(rows));
+    items.push(explorerAddToChatItem(rows));
     items.push({separator: true});
     if (isRoot) {
       // The top-level folder items VS Code's root menu ends with (Add
@@ -20368,6 +23067,7 @@
    */
   function gitTarget() {
     return {
+      repo: scmRepo(),
       workDir: scmWorkDir || sidebarWorkDir(),
       tabId: activeTabId,
       machine: scmWorkDir ? scmMachine : sidebarMachine(),
@@ -20551,7 +23251,7 @@
    * tag is a lightweight one, as in VS Code; Cancel creates no tag.
    */
   function askTagMessage(sha, name, target) {
-    promptText({
+    askAtCommit(sha, target, {
       id: 'git-create-tag-message',
       message:
         "Message for tag '" + name + "' (leave empty for a lightweight tag)",
@@ -20593,7 +23293,7 @@
         id: 'create-branch',
         label: 'Create Branch...',
         run: () => {
-          promptText({
+          askAtCommit(sha, target, {
             id: 'git-create-branch',
             message: 'New branch from ' + short,
             placeholder: 'Branch name',
@@ -20610,7 +23310,7 @@
         id: 'create-tag',
         label: 'Create Tag...',
         run: () => {
-          promptText({
+          askAtCommit(sha, target, {
             id: 'git-create-tag',
             message: 'New tag at ' + short,
             placeholder: 'Tag name',
@@ -20633,7 +23333,7 @@
         id: 'compare-with',
         label: 'Compare with...',
         run: () => {
-          promptText({
+          askAtCommit(sha, target, {
             id: 'git-compare-with',
             message: 'Compare ' + short + ' with a branch, tag or commit',
             placeholder: 'Branch, tag or commit',
@@ -20742,7 +23442,7 @@
   //
   // A browser of the host's folders: the path box and the list
   // navigate (listDir with a `picker:` token), "Select Folder" makes the
-  // folder the workspace — the same pin the chat header's drop-down
+  // folder the workspace — the same pin the bottom strip's drop-down
   // sets — so the Explorer, the Source Control view and new tasks
   // follow it.  In "Add Folder to Explorer" mode the dialog also offers
   // the working directories selected so far (renderPickerRecentFolders),
@@ -21367,8 +24067,9 @@
    * @param {HTMLElement} [opener] The control the dialog opens for,
    *     which gets the keyboard back when it closes: the drop-down's
    *     button the pick goes into ('select' mode), the composer's Save
-   *     button ('save' mode), the chat header's drop-down ('workdir'
-   *     mode); when absent, the focused element (the Explorer's row
+   *     button ('save' mode), the button of the bottom strip's working
+   *     directory drop-down ('workdir' mode); when absent, the focused
+   *     element (the Explorer's row
    *     whose menu asked, in 'add' mode).
    */
   function openFolderPicker(mode, machine, opener) {
@@ -21428,8 +24129,8 @@
    * asked for the folder: right above the composer for the composer's
    * prompt, under the row of the "Default working directory" button
    * the pick goes into (in that button's form), at the top of the
-   * Explorer for a folder to add there, and under the chat header for
-   * the chat's working directory.
+   * Explorer for a folder to add there, and at the top of the chat
+   * pane for the chat's working directory.
    * @param {HTMLElement} el The dialog.
    */
   function placeFolderPicker(el) {
@@ -21630,8 +24331,8 @@
 
   // chatdefaults-coverage:start
   /**
-   * The user picked folder *dir* for the chat of tab *tabId* (the chat
-   * header's drop-down, the folder picker), and the daemon listed it.
+   * The user picked folder *dir* for the chat of tab *tabId* (the
+   * strip's drop-down, the folder picker), and the daemon listed it.
    * For a chat of this machine it is that chat's folder from now on
    * (tabWorkDirPicks) -- unless it is the folder the chat's defaults
    * give, which the chat then follows again, and unless the chat is in
@@ -21644,7 +24345,7 @@
    * default of Settings stay as they are.  A
    * folder of a registered *machine* (the drop-down of a chat whose
    * tasks go there) is adopted by that machine's daemon as its working
-   * directory, and the chat header follows the daemon's
+   * directory, and the bottom strip follows the daemon's
    * machineWorkDirs answer (handleMachineWorkDirs): until that answer
    * the pick is the machine's check in flight (startWorkDirCheck), for
    * a task sent meanwhile would name the folder being left.  A check
@@ -21705,8 +24406,8 @@
 
   /**
    * Folder *dir* was just selected on this machine, for a chat or as
-   * the default: the Explorer, SCM view, history filter, the chat
-   * header's drop-down and Task Info show the folder of the chat on
+   * the default: the Explorer, SCM view, history filter, the
+   * strip's drop-down and Task Info show the folder of the chat on
    * screen, which may be another one now (a running task keeps the
    * folder it started in).
    *
@@ -21720,7 +24421,7 @@
     refreshSidebarDataViews(true);
     // The daemon records every selected directory at the front of
     // recent_work_dirs (record_recent_work_dir: one row per directory,
-    // the list capped); mirror that here so the chat header's
+    // the list capped); mirror that here so the bottom strip's
     // drop-down, the CHATS WORKDIR filter and an open folder picker
     // list it right away, before the next configData or history reply.
     recentWorkDirs = [{path: dir, ts: Date.now() / 1000}]
@@ -21729,7 +24430,7 @@
     renderPickerRecentFolders();
     renderChatWorkDir();
     refreshHistoryWorkDirOptions(chatWorkDirList(''));
-    // The task-info panel's Workdir item falls back to the chat's
+    // The Task Info line's Workdir item falls back to the chat's
     // folder while the visible task has no settings of its own.
     updateMetaTaskDetails(metaShownSettings);
     // An ``@`` mention being typed lists the new directory's files: its
@@ -21738,7 +24439,7 @@
     if (inp && getAtCtx()) checkAutocomplete();
   }
 
-  // ---- The working directory drop-down of the chat header -------------
+  // ---- The working directory drop-down of the bottom strip ------------
   // The directories selected so far as the daemon reports them in
   // configData.recent_work_dirs: {path, ts} rows, ts = epoch seconds of
   // the last selection, kept most recently selected first.
@@ -21767,7 +24468,7 @@
 
   /**
    * Report why a working directory was refused, as an error
-   * notification: the refusal of a pick in the chat header's
+   * notification: the refusal of a pick in the bottom strip's
    * drop-down is never silent.
    *
    * @param {string} text The reason; '' reports nothing.
@@ -21860,7 +24561,7 @@
   // chatdefaults-coverage:end
 
   /**
-   * Append an option to one of the chat header's drop-downs.
+   * Append an option to one of the bottom strip's drop-downs.
    *
    * @param {HTMLSelectElement} select The drop-down.
    * @param {string} value The option's value.
@@ -21878,6 +24579,28 @@
     return el;
   }
 
+  /**
+   * Whether one of the bottom strip's drop-downs lists exactly
+   * `entries`.  Its list is painted again whenever its options change,
+   * under a press of its user too (media/searchSelect.js), so a
+   * repaint leaves options that already read the same alone.
+   *
+   * @param {HTMLSelectElement} select The drop-down.
+   * @param {Array<Array<string>>} entries Per option in order, its
+   *     value and the text shown.
+   * @returns {boolean} False when an option is missing, is not wanted
+   *     or reads otherwise.
+   */
+  function showsOptions(select, entries) {
+    const options = Array.from(select.options);
+    return (
+      options.length === entries.length &&
+      options.every(
+        (o, i) => o.value === entries[i][0] && o.textContent === entries[i][1],
+      )
+    );
+  }
+
   // ---- The working directories of remote machines --------------------
   // Per registered machine, from the daemon's machineWorkDirs reply:
   // that machine's working directory (workDir), the directories
@@ -21885,7 +24608,7 @@
   // first) and its configured default task budget (maxBudget: what a
   // task submitted there without one of its own runs under; null
   // until known), or the error of a machine that could not be asked.
-  // The chat header's drop-down lists the directories, not this
+  // The bottom strip's drop-down lists the directories, not this
   // daemon's, while the active tab runs its tasks on the machine; the
   // Task Info rows of a chat headed there show the directory and the
   // budget until its task has settings of its own.
@@ -22114,8 +24837,8 @@
 
   /**
    * The directories a WORKDIR menu offers: every directory selected so
-   * far on the machine, most recent first.  For this machine (the chat
-   * header's drop-down of a local tab and the CHATS filter) two
+   * far on the machine, most recent first.  For this machine (the
+   * bottom strip's drop-down of a local tab and the CHATS filter) two
    * folders nobody may have selected lead the list: the directory the
    * active chat's next task runs in and the one its defaults give
    * (its project's, else the default of Settings), so a chat that has
@@ -22144,7 +24867,7 @@
   }
 
   /**
-   * Repaint the chat header's working directory drop-down: the
+   * Repaint the bottom strip's working directory drop-down: the
    * directory the active chat's next task runs in (selected), every
    * other directory selected so far (configData.recent_work_dirs: a
    * directory is listed only once someone selected it as the working
@@ -22160,6 +24883,9 @@
    * For a chat of this machine that is in a project the drop-down is
    * locked (disabled) on the project's default folder, the one its
    * tasks run in: that folder is changed in the project's settings.
+   * As in renderChatMachine, options that already read the same are
+   * left alone: the list asks the daemon for the folders as it opens
+   * (onWorkDirListOpen).
    */
   function renderChatWorkDir() {
     if (!chatWorkDirSelect) return;
@@ -22176,28 +24902,32 @@
     const current = chatWorkDir(machine);
     const locked = !machine && tabInProject(activeTabId);
     chatWorkDirSelect.disabled = locked;
-    chatWorkDirSelect.textContent = '';
     const dirs = chatWorkDirList(machine);
     const listed = current ? dirs.find(p => samePath(p, current)) : undefined;
+    // What the drop-down lists, each as its value, its text and, for
+    // the two entries that are no directory, its id.  Both of those
+    // carry the empty value (no path is empty); only "Choose ..." can
+    // be picked, and it is told apart by its id.
+    const entries = dirs.map(dir => [dir, dir]);
+    // @@singularity:drive-home-entries@@
     if (!listed) {
-      appendOption(
-        chatWorkDirSelect,
-        '',
-        'No working directory',
-        'chat-workdir-none',
-      ).disabled = true;
+      entries.unshift(['', 'No working directory', 'chat-workdir-none']);
     }
-    dirs.forEach(dir => appendOption(chatWorkDirSelect, dir, dir));
-    // Both non-directory entries carry the empty value (no path is
-    // empty); only "Choose ..." can be picked, and it is told apart
-    // by its id.
-    appendOption(chatWorkDirSelect, '', 'Choose ...', 'chat-workdir-choose');
-    // Phone widths lay the drop-down out right to left so a long path
-    // is cut at its beginning (main.css); a left-to-right mark at each
-    // end of the shown label keeps its leading "/" (and the trailing
-    // "..." of "Choose ...") where they belong.
-    for (const option of chatWorkDirSelect.options) {
-      option.label = '\u200e' + option.textContent + '\u200e';
+    entries.push(['', 'Choose ...', 'chat-workdir-choose']);
+    if (!showsOptions(chatWorkDirSelect, entries)) {
+      chatWorkDirSelect.textContent = '';
+      for (const [value, text, id] of entries) {
+        // The strip and the list lay a folder out right to left so a
+        // long path is cut at its beginning (main.css); a left-to-right
+        // mark at each end of the shown label keeps its leading "/"
+        // (and the trailing "..." of "Choose ...") where they belong.
+        appendOption(chatWorkDirSelect, value, text, id).label =
+          '\u200e' + text + '\u200e';
+      }
+      chatWorkDirSelect.firstElementChild.disabled = !listed;
+      // "Choose ..." is an action, no folder to search for: the list
+      // keeps it while a search narrows the folders (searchSelect.js).
+      chatWorkDirSelect.lastElementChild.dataset.action = 'choose';
     }
     if (listed) {
       chatWorkDirSelect.value = listed;
@@ -22205,50 +24935,52 @@
       chatWorkDirSelect.selectedIndex = 0;
     }
     const where = machine ? ' on ' + machineLabel(machine) : '';
+    const button = stripButton(chatWorkDirSelect);
     if (locked) {
-      chatWorkDirSelect.title =
+      button.title =
         'This chat runs in the default working directory of its project' +
         (current ? ': ' + current : '');
     } else {
-      chatWorkDirSelect.title = current
+      button.title = current
         ? 'The next task runs in ' + current + where
         : 'Choose the working directory the next task runs in' + where;
     }
-    renderChatHeaderLabel(chatWorkDirSelect);
-    renderChatHeaderSeparator();
+    renderStripLabel(chatWorkDirSelect);
+    // @@singularity:drive-home-status@@
+    renderStripSeparator();
   }
 
   /**
-   * Show a chat header drop-down's selected entry in the label the
-   * transparent select lies over (chat.html).  The label is as wide
-   * as that one name, where a native select is as wide as its longest
-   * option, so the down chevron follows the name directly.  A label
-   * that already shows the entry is left alone: like the options (see
-   * renderChatMachine), nothing moves under a phone's open picker.
+   * Show the entry in use of a drop-down of the bottom strip in the
+   * label of its button (chat.html).  The button is as wide as that
+   * one name, so its down chevron follows the name directly.  A label
+   * that already shows the entry is left alone.
    *
-   * @param {HTMLSelectElement} select #chat-machine or #chat-workdir.
+   * @param {HTMLSelectElement} select #chat-machine, #chat-workdir or
+   *     #chat-project.
    */
-  function renderChatHeaderLabel(select) {
+  function renderStripLabel(select) {
     const option = select.options[select.selectedIndex];
     const text = option ? option.label : '';
-    const label = select.previousElementSibling;
+    const label = stripButton(select).lastElementChild;
     if (label.textContent !== text) label.textContent = text;
   }
 
   /**
-   * Show the ">" of the chat header only once the machine drop-down
+   * Show the ">" of the bottom strip only once the machine drop-down
    * has a name to put before it (the directory drop-down always has
    * at least its "Choose ..." entry).
    */
-  function renderChatHeaderSeparator() {
-    const sep = document.getElementById('chat-header-sep');
+  function renderStripSeparator() {
+    const sep = document.getElementById('bottom-strip-sep');
     if (!sep) return;
     sep.hidden = !chatMachineSelect.options.length;
   }
 
   /**
-   * A pick in the chat header's drop-down: "Choose ..." opens the
-   * in-page folder picker; a listed directory becomes the folder of
+   * A pick in the bottom strip's working directory drop-down:
+   * "Choose ..." opens the in-page folder picker; a listed directory
+   * becomes the folder of
    * the chat on screen (openWorkDir) -- or, for a chat whose tasks run
    * on a registered machine, that machine's working directory.  The
    * drop-down springs back to the current directory meanwhile: it
@@ -22262,7 +24994,7 @@
     const machine = activeMachine();
     renderChatWorkDir();
     if (choose) {
-      openFolderPicker('workdir', machine, chatWorkDirSelect);
+      openFolderPicker('workdir', machine, stripButton(chatWorkDirSelect));
       return;
     }
     if (picked && !samePath(picked, chatWorkDir(machine))) {
@@ -22272,7 +25004,7 @@
 
   /**
    * Remember the daemon's list of selected working directories and
-   * repaint the chat header's drop-down, the CHATS WORKDIR filter and
+   * repaint the bottom strip's drop-down, the CHATS WORKDIR filter and
    * the folder picker's "Recently opened" section.
    *
    * @param {Array} rows configData.recent_work_dirs ({path, ts} rows).
@@ -22332,7 +25064,7 @@
    * The folder picker's "Recently opened" section: in "Add Folder to
    * Explorer" mode it lists the working directories selected so far
    * that the Explorer does not show yet, each added with one click;
-   * the section is hidden in "Open Folder" mode (the chat header's
+   * the section is hidden in "Open Folder" mode (the bottom strip's
    * drop-down already lists them) and when nothing is left to offer.
    */
   function renderPickerRecentFolders() {
@@ -22449,20 +25181,24 @@
   }
   // chatdefaults-coverage:end
 
-  /** Wire the chat header's working directory drop-down. */
+  /** Wire the bottom strip's working directory drop-down. */
   function setupChatWorkDir() {
     if (!chatWorkDirSelect) return;
     chatWorkDirSelect.addEventListener('change', onChatWorkDirChange);
-    // The list is as fresh as the daemon's last configData: ask again
-    // when the user reaches for the drop-down, since another surface
-    // may have selected a directory meanwhile.
-    chatWorkDirSelect.addEventListener('focus', () => {
-      if (!daemonConnected) return;
-      const machine = activeMachine();
-      if (machine) requestMachineWorkDirs(machine);
-      else api.getConfig();
-    });
+    attachStripList(chatWorkDirSelect, 'Working directory', onWorkDirListOpen);
     renderChatWorkDir();
+  }
+
+  /**
+   * The working directory list opens.  It is as fresh as the daemon's
+   * last configData: ask again when the user reaches for it, since
+   * another surface may have selected a directory meanwhile.
+   */
+  function onWorkDirListOpen() {
+    if (!daemonConnected) return;
+    const machine = activeMachine();
+    if (machine) requestMachineWorkDirs(machine);
+    else api.getConfig();
   }
 
   // projects-coverage:start
@@ -22470,7 +25206,7 @@
   // The Settings sheet's and every project panel's (media/projects.js):
   // the widget of their "Default model" (wirePickField), a button that
   // opens the picker's drop-down under itself, here with the folders
-  // of the chat header's drop-down, for a folder that is stored as a
+  // of the bottom strip's drop-down, for a folder that is stored as a
   // setting instead of being adopted at once.
 
   /**
@@ -22606,7 +25342,7 @@
   /**
    * Whether the chat of tab *tabId* is in a project: its tasks then
    * run in the project's default folder (workDirForTab), and the
-   * header's folder drop-down is locked on it (renderChatWorkDir).
+   * strip's folder drop-down is locked on it (renderChatWorkDir).
    *
    * @param {string} tabId A tab's id.
    * @returns {boolean} False for no such tab and for a chat in no project.
@@ -22708,7 +25444,7 @@
   // projects-coverage:start
 
   /**
-   * Repaint the chat header's project drop-down for the chat on
+   * Repaint the bottom strip's project drop-down for the chat on
    * screen: "Default" (no project), then every project, the chat's
    * own one selected.  Hidden while there is no project, and for a chat whose
    * tasks run on a registered machine (a project's settings are this
@@ -22729,20 +25465,14 @@
         // @@singularity:chat-project-takes-chat@@
         .map(p => [p.id, p.name]),
     );
-    const options = Array.from(chatProjectSelect.options);
-    const same =
-      options.length === entries.length &&
-      options.every(
-        (o, i) => o.value === entries[i][0] && o.textContent === entries[i][1],
-      );
-    if (!same) {
+    if (!showsOptions(chatProjectSelect, entries)) {
       chatProjectSelect.textContent = '';
       entries.forEach(([value, label]) =>
         appendOption(chatProjectSelect, value, label),
       );
     }
     chatProjectSelect.value = current;
-    renderChatHeaderLabel(chatProjectSelect);
+    renderStripLabel(chatProjectSelect);
   }
 
   /**
@@ -22772,7 +25502,7 @@
   /**
    * The defaults the chat on screen follows may have changed (its
    * project, or that project's settings): repaint what shows them --
-   * the header's folder, the folder the side views browse and the
+   * the strip's folder, the folder the side views browse and the
    * model the picker shows (refreshSidebarDataViews), and Task Info
    * (the folder and the budget of the next task).
    */
@@ -22784,7 +25514,7 @@
 
   /**
    * Record that chat *chatId* is in project *id* ('' for none) and
-   * repaint what shows it: the header's drop-down and the Chats list.
+   * repaint what shows it: the strip's drop-down and the Chats list.
    *
    * @param {string} chatId The chat.
    * @param {string} id The project's id, '' for none.
@@ -22798,7 +25528,7 @@
 
   /**
    * Move chat *chatId* to project *id* ('' takes it out of its
-   * project), as the header's drop-down, a drop in the Chats list and
+   * project), as the strip's drop-down, a drop in the Chats list and
    * the chat's menu there ask: the daemon is told (setChatProject) and
    * the page shows the chat in the project at once, ahead of the
    * chatProject that confirms the move on every surface.  The command
@@ -22916,7 +25646,7 @@
   }
 
   /**
-   * The projects, or the chats in them, changed: repaint the header's
+   * The projects, or the chats in them, changed: repaint the strip's
    * drop-down, what follows the defaults of the chat's project
    * (showChatDefaults), the Projects page and the Chats list (from
    * the rows it holds; the pages of unfolded projects are asked
@@ -23037,7 +25767,7 @@
    * A new chat in project *id* on screen: the chat the user is on when
    * it is still new, else the one "+" opens (openNewChat).  It is a
    * chat of this machine, whose projects these are, whatever machine
-   * the header's drop-down showed, and starts in the project's default
+   * the strip's drop-down showed, and starts in the project's default
    * working directory.
    *
    * @param {string} id The project's id.
@@ -23057,19 +25787,21 @@
   }
 
   /**
-   * A pick in the chat header's project drop-down.  It comes from a
-   * chat tab: the header is hidden while a content tab is shown.
+   * A pick in the bottom strip's project drop-down.  It comes from a
+   * chat tab: the strip is hidden while a content tab is shown in the
+   * chat's place.
    */
   function onChatProjectChange() {
     setTabProject(getTab(activeTabId), chatProjectSelect.value);
   }
 
-  /** Wire the sidebar's Projects row and the header's project drop-down. */
+  /** Wire the sidebar's Projects row and the strip's project drop-down. */
   function setupProjects() {
     document
       .getElementById('projects-row')
       .addEventListener('click', onProjectsRowClick);
     chatProjectSelect.addEventListener('change', onChatProjectChange);
+    attachStripList(chatProjectSelect, 'Project');
   }
   // projects-coverage:end
 
@@ -23103,16 +25835,16 @@
       explorerTree.addEventListener('click', e => {
         // The buttons on a top-level folder row act on their own.
         if (e.target.closest('.explorer-root-actions')) return;
-        const row = e.target.closest('.explorer-row');
-        if (!row || row.classList.contains('is-editing')) return;
+        const row = explorerEventRow(e);
+        if (!row) return;
         const ctrl = e.ctrlKey || e.metaKey;
         selectExplorerRow(row, {ctrl: ctrl, shift: e.shiftKey});
         // A modified click only changes the selection.
         if (!ctrl && !e.shiftKey) onExplorerActivate(row);
       });
       explorerTree.addEventListener('contextmenu', e => {
-        const row = e.target.closest('.explorer-row');
-        if (row && !row.classList.contains('is-editing')) {
+        const row = explorerEventRow(e);
+        if (row) {
           // Right-clicking outside the selection selects that row
           // alone; inside it, the menu acts on the whole selection.
           if (!row.classList.contains('is-selected')) {
@@ -23126,8 +25858,8 @@
         if (row) rovingFocus(explorerTree, '.explorer-row', row);
       });
       explorerTree.addEventListener('keydown', e => {
-        const row = e.target.closest('.explorer-row');
-        if (!row || row.classList.contains('is-editing')) return;
+        const row = explorerEventRow(e);
+        if (!row) return;
         if (treeArrowNav(e, explorerTree, '.explorer-row', row)) {
           // The arrow keys move the selection with the focus; Shift
           // extends it from the anchor.
@@ -23241,6 +25973,8 @@
     if (!welcome) return;
     welcome.style.display = '';
     if (!O.contains(welcome)) O.appendChild(welcome);
+    // The Task Info line of a chat with no task yet heads the page.
+    syncTaskInfo();
     O.scrollTop = 0;
     // On screen now: a machine's logos are fetched for it.
     paintWelcomeBrand();
@@ -23784,16 +26518,19 @@
       if (kids[i].classList.contains('task-panel')) root.removeChild(kids[i]);
     }
     const t = (text || '').trim();
-    if (!t) return;
-    const first =
-      root.firstChild === welcome ? welcome.nextSibling : root.firstChild;
-    root.insertBefore(createTaskPanel(t), first);
+    if (t) {
+      const first =
+        root.firstChild === welcome ? welcome.nextSibling : root.firstChild;
+      root.insertBefore(createTaskPanel(t), first);
+    }
+    // The Task Info line of the task follows its text.
+    if (root === O) syncTaskInfo();
   }
 
   // taskinfo-coverage:start
   /**
    * A task's start time as the localized `Sep 19, 2026, 05:40 PM`
-   * style text the Task Info panel and the shared page show.
+   * style text the Task Info line and the shared page show.
    *
    * @param {*} startTs The settings' start_ts (epoch milliseconds).
    * @returns {string} The formatted time, '' when unknown or invalid.
@@ -23813,26 +26550,25 @@
   }
 
   /**
-   * A task's info rows as HTML for the task panels of a saved page
-   * (the live panels show none: the Task Info panel carries them):
-   * the rows of the Task Info panel but its Tags row (the tags are a
-   * label the user edits, not a fact of the run) and its User row (a
-   * saved page, which may be published, names nobody), in the panel's
-   * order and with its labels — Tokens, Cost, Steps, Time, Machine, Workdir,
-   * Max budget, Date, Base model, Chat id, Task id, then Parent task
-   * and Agent when the task has them — an unknown value shown as '—'
-   * like the panel shows it.
+   * The rows a task's info shows of a task other than the tab's own
+   * (whose rows the page paints one by one, updateMetaTaskDetails):
+   * the rows of the Task Info line of the tab's own task but its
+   * Tags row (the tags are a label the user edits, not a fact of the
+   * run), in the line's order and with its labels — Tokens, Cost,
+   * Steps, Time, Machine, Workdir, Max budget, User when the rows
+   * name who sent the task, Date, Model, Chat id, Task id, then
+   * Parent task and Agent when the task has them — an unknown value
+   * shown as '—' like the line shows it.
    *
    * @param {object|null} s A task_settings event's settings payload.
-   * @param {object|null} metrics The task's run metrics as the panel
-   *     shows them (shareTaskMetricsText): {tokens, cost, steps, time}
-   *     texts.
-   * @returns {string} The info HTML, '' when nothing at all is known.
+   * @param {object|null} metrics The task's run metrics as texts:
+   *     {tokens, cost, steps, time}.
+   * @param {boolean} named Whether the rows name the user who sent
+   *     the task: not on a saved page, which may be published.
+   * @returns {Array<Array<*>>} The rows, each [label, text], then for
+   *     an id row its whole id (empty when the id is unknown).
    */
-  function taskPanelInfoHTML(s, metrics) {
-    if (!s || typeof s !== 'object') s = null;
-    if (!metrics || typeof metrics !== 'object') metrics = null;
-    if (!s && !metrics) return '';
+  function taskInfoRows(s, metrics, named) {
     const m = metrics || {};
     const budget = finiteBudget(s ? s.max_budget : null);
     const rows = [
@@ -23842,33 +26578,75 @@
       ['Time', metaText(m.time)],
       ['Machine', metaText(taskMachineText(activeTabId))],
       ['Workdir', metaText(s ? s.work_dir : '')],
-      ['Max budget', budget === null ? '\u2014' : '$' + budget.toFixed(2)],
-      ['Date', metaText(s ? taskStartText(s.start_ts) : '')],
-      ['Base model', metaText(s ? s.model : '')],
-      ['Chat id', metaText(s ? s.chat_id : '')],
-      ['Task id', metaTaskIdText(s)],
+      ['Max budget', budget === null ? '\u2014' : fmtCost(budget)],
     ];
+    if (named && s && s.user) rows.push(['User', String(s.user)]);
+    rows.push(
+      ['Date', metaText(s ? taskStartText(s.start_ts) : '')],
+      ['Model', metaModelText(s, activeTabId)],
+      ['Chat id', metaIdText(s ? s.chat_id : ''), s ? s.chat_id : ''],
+      ['Task id', metaTaskIdText(s), s ? s.task_id : ''],
+    );
     if (s && s.parent_task_id) {
-      rows.push(['Parent task', metaText(s.parent_task_id)]);
+      rows.push([
+        'Parent task',
+        metaIdText(s.parent_task_id),
+        s.parent_task_id,
+      ]);
     }
     const agent = metaAgentText(s);
     if (agent !== '\u2014') rows.push(['Agent', agent]);
-    return rows
-      .map(
-        r =>
-          '<span class="task-panel-info-line">' +
-          '<span class="task-panel-info-label">' +
-          esc(r[0]) +
-          ':</span>' +
-          esc(r[1]) +
-          '</span>',
-      )
-      .join('');
+    return rows;
+  }
+
+  /**
+   * A task's info rows as HTML for the task panels of a saved page
+   * (the live panels show none: the task's Task Info line carries
+   * them): the rows of that line (taskInfoRows) but its User row (a
+   * saved page, which may be published, names nobody).
+   *
+   * @param {object|null} s A task_settings event's settings payload.
+   * @param {object|null} metrics The task's run metrics as the line
+   *     shows them (shareTaskMetricsText): {tokens, cost, steps, time}
+   *     texts.
+   * @returns {string} The info HTML, '' when nothing at all is known.
+   */
+  function taskPanelInfoHTML(s, metrics) {
+    if (!s || typeof s !== 'object') s = null;
+    if (!metrics || typeof metrics !== 'object') metrics = null;
+    if (!s && !metrics) return '';
+    return taskInfoRows(s, metrics, false).map(taskPanelInfoLine).join('');
+  }
+
+  /**
+   * One row of a saved page's task info block as HTML.  An id row
+   * shows the start of its id, as the Task Info line does
+   * (metaIdText); the page has no message box to insert the whole id
+   * into, so the row's tooltip names it.
+   *
+   * @param {Array<*>} row [label, text], then for an id row its whole
+   *     id (empty when the id is unknown).
+   * @returns {string} The row's HTML.
+   */
+  function taskPanelInfoLine(row) {
+    const title = row[2]
+      ? ' title="' + esc(String(row[2])).replace(/"/g, '&quot;') + '"'
+      : '';
+    return (
+      '<span class="task-panel-info-line"' +
+      title +
+      '>' +
+      '<span class="task-panel-info-label">' +
+      esc(row[0]) +
+      ':</span>' +
+      esc(row[1]) +
+      '</span>'
+    );
   }
 
   /**
    * A saved page's Tokens / Cost / Steps / Time texts for one task of
-   * the daemon's share_tasks reply: the texts the Task Info panel
+   * the daemon's share_tasks reply: the texts the Task Info line
    * would show for that task. Tokens, cost and steps are the totals
    * of the LAST usage_info / result event of the task's own stream
    * (a running task's live recording ends with its newest one; the
@@ -23932,22 +26710,20 @@
 
   /**
    * The Tokens / Cost / Steps / Time texts of the tab's own task, as
-   * the Task Info panel shows them while the reader is on that task
-   * (the `Label: ` prefix dropped), for the saved page's section of
-   * the task on screen: a running task's newest figures are not in
-   * the database yet. The figures come from the tab's own stash
-   * (currentTaskMetrics), not the status bar's spans, which are lent
-   * to whichever neighbouring task the reader has scrolled onto.
+   * its Task Info line shows them (the `Label: ` prefix dropped,
+   * statusValue), for the saved page's section of the task on
+   * screen: a running task's newest figures are not in the database
+   * yet.  The figures come from the tab's own stash
+   * (currentTaskMetrics).
    *
    * @returns {object} {tokens, cost, steps, time} texts.
    */
   function liveTaskMetricsText() {
-    const strip = text => (text || '').trim().replace(/^[^:]*:\s*/, '');
     const status = document.getElementById('status-text');
     return {
-      tokens: strip(currentTaskMetrics.tokens),
-      cost: strip(currentTaskMetrics.budget),
-      steps: strip(currentTaskMetrics.steps),
+      tokens: statusValue(currentTaskMetrics.tokens),
+      cost: statusValue(currentTaskMetrics.budget),
+      steps: statusValue(currentTaskMetrics.steps),
       time: ((status && status.textContent) || '').trim(),
     };
   }
@@ -23984,6 +26760,34 @@
   // for (`tags`) and whether it was made with the keyboard focus in
   // the row (`refocus`: the repaint for its answer hands it back).
   let metaTagsSaving = null;
+  // The Max budget row is the user's to change (renderMetaBudget).  An
+  // amount typed there is the tab's (tabBudgetPicks) and, while the
+  // tab's task runs, that task's: the daemon that runs it changes its
+  // budget (setTaskBudget, answered with taskBudget).
+  const META_BUDGET_REFUSED =
+    'A budget is an amount of dollars above zero, such as 25 or 2.50.';
+  // What the row says under its value, why an amount was not taken:
+  // in the row while it says something (noteMetaBudget).
+  const metaBudgetNoteEl = mkEl('span', 'meta-budget-note');
+  metaBudgetNoteEl.setAttribute('role', 'alert');
+  // The row's editor.  `key` names what the row was last painted for:
+  // the chat, the machine it is bound to and the task the rows show.
+  // The box, the note under the value and `told` are theirs and go
+  // when any of the three changes.  `editing`: the box is open.
+  // `changed`: the user typed into it since it opened.  `told`: the
+  // budget (`amount`) the newest answer shown in the row named for
+  // its task (`taskId`), null before any: what the row shows of that
+  // task until the task's settings come.
+  const metaBudgetRow = {key: '', editing: false, changed: false, told: null};
+  // The changes of a running task's budget not answered yet, by the
+  // machine and the task each was sent for (budgetSaveKey): the
+  // `amount` asked for, and whether the task's daemon `published` the
+  // task's settings since (takePublishedSettings).  A change is its
+  // task's, not the row's: it awaits its answer whichever chat is on
+  // screen and whatever becomes of the tab that asked, and a task has
+  // one at a time.  It ends with its answer, or when that cannot come
+  // (releaseMetaBudgetSave).
+  const budgetSaves = new Map();
 
   /** *value* as a finite budget number, or null when it is not one. */
   function finiteBudget(value) {
@@ -24018,21 +26822,34 @@
     setMetaValue(valueId, text);
   }
 
-  // The id rows of the Task Info panel (Chat id, Task id, Parent
-  // task).  A known id is a button (armMetaId): a click, Enter or
-  // Space inserts it into the message box at the caret
-  // (insertIntoComposer).  The '—' of an unknown id stays plain text.
+  // The id rows of the Task Info line (Chat id, Task id, Parent
+  // task).  A row shows the first 8 characters of its id (metaIdText),
+  // which tell one chat or task from another at a glance.  A known id
+  // is a button (armMetaId): a click, Enter or Space inserts the whole
+  // id into the message box at the caret (insertIntoComposer), and
+  // its tooltip names it.  The '—' of an unknown id stays plain text.
+
+  /**
+   * A chat's or a task's id as its Task Info row shows it: the first
+   * 8 characters, '—' for an unknown (empty) id.
+   *
+   * @param {*} id The raw settings value of the id.
+   * @returns {string} The row text.
+   */
+  function metaIdText(id) {
+    return metaText(id).slice(0, 8);
+  }
 
   /**
    * Arm an id row's painted value as the button that inserts the id,
-   * or disarm it when the id is unknown.  The row may show more than
-   * the id (the Task id's ` (subagent)`); the bare id is inserted.
+   * or disarm it when the id is unknown.  The row shows the start of
+   * the id and may show more (the Task id's ` (subagent)`); the
+   * whole, bare id is inserted, and the tooltip names it.
    *
-   * @param {string} valueId The row's value element's id.
+   * @param {HTMLElement} el The row's value element.
    * @param {*} id The raw settings value of the id.
    */
-  function armMetaId(valueId, id) {
-    const el = document.getElementById(valueId);
+  function armMetaId(el, id) {
     if (metaText(id) === '\u2014') {
       for (const name of [
         'data-insert-id',
@@ -24045,7 +26862,7 @@
       return;
     }
     el.dataset.insertId = String(id);
-    el.dataset.tooltip = 'Insert into the message box';
+    el.dataset.tooltip = 'Insert ' + id + ' into the message box';
     el.setAttribute(
       'aria-label',
       el.textContent + ': insert into the message box',
@@ -24092,16 +26909,50 @@
   }
 
   /**
-   * Whether the pointer selected text of the id button *el* by a drag
-   * over it.  That is to copy the text, and filling the message box
-   * would take the selection away.
+   * The page's selection as a value to compare with a later one: its
+   * text and the end points of its range, null when nothing is
+   * selected.
+   *
+   * @returns {?{text: string, range: Range}} The selection; `range`
+   *     is a copy, which later selecting does not move.
+   */
+  function selectionState() {
+    const selection = window.getSelection();
+    if (selection.isCollapsed) return null;
+    return {
+      text: selection.toString(),
+      range: selection.getRangeAt(0).cloneRange(),
+    };
+  }
+
+  // The selection as the last press on an id button found it
+  // (selectionState), before the press moved it: null when nothing
+  // was selected, or the press began elsewhere.
+  let metaIdPressSelection = null;
+
+  /**
+   * Whether the pointer gesture that ends on the id button *el*
+   * selected text of it by a drag: part of its text is selected, and
+   * not as the gesture's press found it (metaIdPressSelection).  That
+   * is to copy the text, and filling the message box would take the
+   * selection away.  A selection the press found and the gesture left
+   * alone (an earlier drag's, a double-click's) is not this gesture's:
+   * a press on selected text does not clear it before the click.
    *
    * @param {HTMLElement} el The id button.
-   * @returns {boolean} Whether part of its text is selected.
+   * @returns {boolean} Whether the gesture selected part of its text.
    */
   function metaIdTextSelected(el) {
-    const selection = window.getSelection();
-    return !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(el);
+    const now = selectionState();
+    if (!now || !now.range.intersectsNode(el)) return false;
+    const was = metaIdPressSelection;
+    const range = now.range;
+    return !(
+      was &&
+      was.range.compareBoundaryPoints(range.START_TO_START, range) === 0 &&
+      was.range.compareBoundaryPoints(range.END_TO_END, range) === 0 &&
+      was.text === now.text
+    );
   }
 
   // What the last click on an id button put into the message box, for
@@ -24126,9 +26977,24 @@
   document.addEventListener('mousedown', forgetMetaIdInsertion, true);
 
   /**
+   * A mouse button went down anywhere, before the press moves the
+   * selection: note the selection a press on an id button found
+   * (metaIdPressSelection).
+   *
+   * @param {MouseEvent} e The mousedown.
+   */
+  function noteMetaIdPress(e) {
+    const el = e.target.closest ? e.target.closest('[data-insert-id]') : null;
+    metaIdPressSelection = el ? selectionState() : null;
+  }
+  document.addEventListener('mousedown', noteMetaIdPress, true);
+
+  /**
    * A click on an id row's value (Enter and Space click it too):
    * insert the id it is armed with, if any, at once.  Not the pointer
-   * click that ends a drag over the id's text (metaIdTextSelected).
+   * click that ends a drag over the id's text (metaIdTextSelected);
+   * a click on text selected before its press (by an earlier drag or
+   * a double-click) does insert.
    * Nor the second or third click of a double- or triple-click
    * (`detail` above 1), which selects the text to copy it: that click
    * inserts nothing and takes back what the first click of its
@@ -24442,16 +27308,573 @@
   }
 
   /**
-   * Paint the task-settings items of the task-info panel (#meta-panel:
-   * the desktop dock or the phone drawer): Workdir, Max budget, Date,
-   * Base model, Chat id, Task id and — when the task has one — User
-   * (the login e-mail address of who sent it) and Parent task.  This
-   * is the choke point every task-settings repaint (tab switch,
-   * task_settings event, scroll into a neighbouring task) goes
-   * through, so the items always describe the task the tab label
-   * names.  The settings of a task that ran on a registered machine
-   * are that machine's daemon's (relayed with its transcript), so the
-   * rows need no machine stamp of their own.  A task without settings
+   * The amount of dollars *text* names, written as people write
+   * money: a dollar sign, spaces and thousands separators are passed
+   * over.
+   *
+   * @param {string} text What the Max budget row's box holds.
+   * @returns {?number} The amount; null for a text that names no
+   *   finite number above zero.
+   */
+  function typedBudget(text) {
+    const plain = text.replace(/[\s$]/g, '');
+    if (!/^(\d{1,3}(,\d{3})+|\d+)?(\.\d*)?$/.test(plain)) return null;
+    const amount = Number(plain.replace(/,/g, ''));
+    return isFinite(amount) && amount > 0 ? amount : null;
+  }
+
+  /**
+   * Say *text* under the value of the Max budget row, as an alert; no
+   * text takes the note out of the row.
+   *
+   * @param {string} text Why an amount was not taken, or ''.
+   */
+  function noteMetaBudget(text) {
+    metaBudgetNoteEl.textContent = text;
+    if (text) metaMaxBudgetEl.after(metaBudgetNoteEl);
+    else metaBudgetNoteEl.remove();
+  }
+
+  /**
+   * The settings of the task *tab* holds: the ones on hand for the tab
+   * on screen, the ones kept on a tab that is not (a chat behind a
+   * file).
+   *
+   * @param {object} tab A chat tab.
+   * @returns {object|null} A task_settings payload.
+   */
+  function tabTaskSettings(tab) {
+    return tab.id === activeTabId ? currentTaskSettings : tab.taskSettings;
+  }
+
+  /**
+   * *amount* in plain digits, as the Max budget row's box holds it:
+   * the number itself, never the rounded text of the value, and
+   * without the exponent a very small or very large number is
+   * written with, which the box would not take back (typedBudget).
+   *
+   * @param {number} amount A finite amount above zero.
+   * @returns {string}
+   */
+  function plainBudget(amount) {
+    const text = String(amount);
+    const parts = /^(\d)\.?(\d*)e([+-])(\d+)$/.exec(text);
+    if (!parts) return text;
+    const digits = parts[1] + parts[2];
+    const places = Number(parts[4]);
+    return parts[3] === '-'
+      ? '0.' + '0'.repeat(places - 1) + digits
+      : digits + '0'.repeat(places - parts[2].length);
+  }
+
+  /**
+   * The key of a budget change in budgetSaves.
+   *
+   * @param {string} machine The registered machine the task runs on,
+   *   '' for this one.
+   * @param {string} taskId The task's id.
+   * @returns {string}
+   */
+  function budgetSaveKey(machine, taskId) {
+    return machine + '\n' + taskId;
+  }
+
+  /**
+   * *tab* runs task *taskId* from here on: a frame addressed to the
+   * tab named it, itself or in the settings it carries.  The tab's
+   * thread ends in that task now: a run of several <task> blocks
+   * moves on from one to the next with no `clear`, each one's events
+   * following the last one's.  The thread of the tab on screen is the
+   * transcript's; that of another tab is kept with its transcript (a
+   * hidden transcript with no saved thread shows the tab's own task
+   * alone, restoreTab).  A tab that kept the id of the task before
+   * would pair the new transcript with it at the next switch, and
+   * the share export would splice the live DOM into the wrong
+   * section.  The Max budget row changes the budget of the task the
+   * tab runs: this one from here on, before its settings come.  An
+   * amount kept for the run's first task (tabBudgetAsks) is not the
+   * budget of a task the run goes on to from one that named itself.
+   *
+   * @param {object} tab A chat tab.
+   * @param {string|number} taskId The id of the task it runs now.
+   */
+  function adoptTabTask(tab, taskId) {
+    if (tabRunningTaskId(tab)) tabBudgetAsks.delete(tab.id);
+    if (tab.id === activeTabId) {
+      currentTaskId = taskId;
+      newestLoadedTaskId = taskId;
+      if (oldestLoadedTaskId === null || oldestLoadedTaskId === '')
+        oldestLoadedTaskId = taskId;
+    } else {
+      const frag = tab.outputFragment;
+      const thread = frag.adjacentState || {};
+      frag.adjacentState = {
+        taskId: taskId,
+        oldest: thread.oldest || tab.currentTaskId || taskId,
+        newest: taskId,
+        noPrev: !!thread.noPrev,
+        noNext: !!thread.noNext,
+      };
+    }
+    tab.currentTaskId = taskId;
+    tab.pendingTaskId = null;
+    renderMetaBudget();
+    // A replay names the task it brings back: its progress shows at
+    // once.
+    if (tab.id === metaInfoTabId) showCachedTaskUpdate();
+  }
+
+  /**
+   * Whether the transcript frame *ev*, addressed to *tab* while it is
+   * not on screen, names another task than the one the tab holds: its
+   * run has moved on to that task, as the tab on screen learns it
+   * (handleEvent).  Not from a frame that counts what a task used,
+   * which reaches a tab before it knows its task (PRE_ADOPTION_TYPES),
+   * nor from a `/ask` about a task loaded there
+   * (isAskAboutLoadedTask).
+   *
+   * @param {object} ev The frame.
+   * @param {object} tab The chat tab it is addressed to.
+   * @returns {boolean}
+   */
+  function namesNextTaskOf(ev, tab) {
+    const named = taskIdStr(ev.taskId);
+    return (
+      !!named &&
+      !PRE_ADOPTION_TYPES.has(ev.type) &&
+      !isAskAboutLoadedTask(ev, tab) &&
+      String(tab.currentTaskId) !== named
+    );
+  }
+
+  /**
+   * The live settings frame *ev* reached the tab on screen.  A frame
+   * that names no task itself says which task the tab runs through
+   * the settings it carries: the tab moves on to that task, as a tab
+   * that is not on screen does (handleOutputEvent).  This holds for
+   * settings the tab has already, published again, as for new ones.
+   *
+   * @param {object} ev A `task_settings` frame the tab on screen takes.
+   */
+  function adoptSettingsTask(ev) {
+    const sid = taskIdStr(ev.settings && ev.settings.task_id);
+    const tab = getTab(activeTabId);
+    if (
+      sid &&
+      !taskIdStr(ev.taskId) &&
+      tab &&
+      mayAdoptTaskId(ev) &&
+      taskIdStr(currentTaskId) !== sid
+    )
+      adoptTabTask(tab, sid);
+  }
+
+  /**
+   * The id of the task *tab* runs now: the one the page adopted for
+   * the tab from the task's own frames, whatever settings are on hand.
+   *
+   * @param {object} tab A chat tab.
+   * @returns {string} '' while the tab runs no task, or one that has
+   *   not named itself yet.
+   */
+  function tabRunningTaskId(tab) {
+    if (!tab.isRunning) return '';
+    return taskIdStr(
+      tab.id === activeTabId ? currentTaskId : tab.currentTaskId,
+    );
+  }
+
+  /**
+   * The chat tab the Task Info line describes (chatTargetTabId).
+   *
+   * @returns {object|null} The tab; null where no chat is on screen.
+   */
+  function metaBudgetChat() {
+    const tab = getTab(chatTargetTabId());
+    return tab && !tab.isContentTab ? tab : null;
+  }
+
+  /**
+   * The amount asked for the task the Max budget row changes (the one
+   * *tab* runs now, tabRunningTaskId), while that change awaits its
+   * answer.
+   *
+   * @param {object} tab The chat tab the rows describe.
+   * @returns {number|undefined} Undefined when no change does.
+   */
+  function metaBudgetAsked(tab) {
+    const save = budgetSaves.get(
+      budgetSaveKey(tabBoundMachine(tab.id), tabRunningTaskId(tab)),
+    );
+    return save && save.amount;
+  }
+
+  /**
+   * Whether *s* are the settings of the task on screen, published
+   * again: a daemon does that when the budget of a running task is
+   * changed (setTaskBudget), and the last ones are the task's.
+   *
+   * @param {*} s The `settings` of a task_settings event.
+   * @returns {boolean}
+   */
+  function repeatsTaskSettings(s) {
+    const id = taskIdStr(currentTaskSettings && currentTaskSettings.task_id);
+    return !!s && typeof s === 'object' && !!id && taskIdStr(s.task_id) === id;
+  }
+
+  /**
+   * Paint the Max budget row for the chat the panel describes
+   * (chatTargetTabId).  While a change of the budget of the task that
+   * chat runs awaits its answer, a row the user may change shows the
+   * amount asked for.  Otherwise the row shows the budget of that
+   * task, as the task's own settings say it or, before those come, as
+   * the answer to a change said it (metaBudgetRow.told); without them
+   * the amount the user set for the tab (tabBudgetPicks), which its
+   * next task gets; without that the budget of the task the rows
+   * show, or what the chat's next task would run under
+   * (nextTaskDefaults).
+   *
+   * The value is a button where the user may change it: in a chat
+   * that takes tasks and, while its task runs, in a sub-agent's tab,
+   * which starts none.  It is text in a chat another user shared
+   * (chatShared: a daemon takes the budget of a task, as its tags,
+   * from its owner alone) and where no chat is on screen.  A press
+   * opens a box (onMetaBudgetClick), which a repaint leaves as the
+   * user has it.  There is no box while a change awaits its answer:
+   * the value is busy then.
+   *
+   * The box, the note under the value and what an answer said of the
+   * budget are of the chat, the machine and the task the row was
+   * painted for (metaBudgetRow.key): another chat on screen, another
+   * machine, or another task shown, starts without them.
+   */
+  function renderMetaBudget() {
+    const chat = metaBudgetChat();
+    const s = metaShownSettings;
+    const shownId = taskIdStr(s && s.task_id);
+    const key = chat
+      ? [chat.id, tabBoundMachine(chat.id), shownId].join('\n')
+      : '';
+    if (key !== metaBudgetRow.key) {
+      metaBudgetRow.key = key;
+      metaBudgetRow.editing = false;
+      metaBudgetRow.told = null;
+      noteMetaBudget('');
+    }
+    const taskId = chat ? tabRunningTaskId(chat) : '';
+    const editable =
+      !!chat && !chatShared() && (!!taskId || !chat.isSubagentTab);
+    // The settings of a task are the last word on its budget: what an
+    // answer named before they came is past, whether the box is open
+    // and whether the chat runs the task at this moment or not.
+    const own = chat ? tabTaskSettings(chat) : null;
+    const ownId = taskIdStr(own && own.task_id);
+    if (metaBudgetRow.told && metaBudgetRow.told.taskId === ownId)
+      metaBudgetRow.told = null;
+    // An amount asked for is no budget yet: a row that is text does
+    // not show it for being asked.
+    const asked = editable ? metaBudgetAsked(chat) : undefined;
+    if (!editable || asked !== undefined) metaBudgetRow.editing = false;
+    if (metaBudgetRow.editing) return;
+    const told = metaBudgetRow.told;
+    let budget = asked === undefined ? null : asked;
+    if (budget === null && taskId && ownId === taskId)
+      budget = finiteBudget(own.max_budget);
+    if (budget === null && told && told.taskId === taskId) budget = told.amount;
+    if (budget === null && chat && tabBudgetPicks.has(chat.id))
+      budget = tabBudgetPicks.get(chat.id);
+    if (budget === null) budget = finiteBudget(s ? s.max_budget : null);
+    if (budget === null) budget = nextTaskDefaults(chatTargetTabId()).maxBudget;
+    const text = budget === null ? '\u2014' : fmtCost(budget);
+    if (!editable) {
+      metaMaxBudgetEl.textContent = text;
+      return;
+    }
+    let button = metaMaxBudgetEl.querySelector('.meta-budget-value');
+    if (!button) {
+      button = mkEl('button', 'meta-budget-value');
+      button.type = 'button';
+      button.dataset.tooltip = 'Change the max budget';
+      metaMaxBudgetEl.textContent = '';
+      metaMaxBudgetEl.appendChild(button);
+    }
+    button.textContent = text;
+    // What the box opens with: the amount itself.
+    button.dataset.amount = budget === null ? '' : plainBudget(budget);
+    button.setAttribute('aria-label', 'Change the max budget, ' + text);
+    const busy = String(asked !== undefined);
+    button.setAttribute('aria-busy', busy);
+    button.setAttribute('aria-disabled', busy);
+  }
+
+  /**
+   * A press of the Max budget row's value: the value becomes a box
+   * holding the amount in plain digits, selected, for an amount to be
+   * typed over it.  Not while a change awaits its answer.
+   *
+   * @param {MouseEvent} e The click.
+   */
+  function onMetaBudgetClick(e) {
+    const button = e.target.closest('.meta-budget-value');
+    if (!button || metaBudgetAsked(metaBudgetChat()) !== undefined) return;
+    const box = mkEl('input', 'meta-budget-box');
+    box.type = 'text';
+    box.setAttribute('inputmode', 'decimal');
+    box.setAttribute('aria-label', 'Max budget in dollars');
+    box.defaultValue = button.dataset.amount;
+    box.addEventListener('input', onMetaBudgetInput);
+    box.addEventListener('keydown', onMetaBudgetKey);
+    box.addEventListener('blur', onMetaBudgetBlur);
+    metaBudgetRow.editing = true;
+    metaBudgetRow.changed = false;
+    metaMaxBudgetEl.textContent = '';
+    metaMaxBudgetEl.appendChild(box);
+    box.focus({preventScroll: true});
+    box.select();
+  }
+
+  /**
+   * The user typed into the Max budget row's box (or pasted, cut or
+   * deleted there): what it holds is theirs from now on, also when
+   * they typed the amount it opened with again.
+   */
+  function onMetaBudgetInput() {
+    metaBudgetRow.changed = true;
+  }
+
+  /**
+   * A key in the Max budget row's box: Enter takes what the box holds
+   * (takeMetaBudget) and Escape drops it.  The value is back then,
+   * with the keyboard on it, unless Enter found no amount to take.
+   * The key is the box's: it closes nothing else of the page.
+   *
+   * @param {KeyboardEvent} e The keydown.
+   */
+  function onMetaBudgetKey(e) {
+    // Enter and Escape typed into an input method's own window are
+    // the method's.
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key !== 'Enter' && e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Escape') noteMetaBudget('');
+    else if (!takeMetaBudget(e.target)) return;
+    closeMetaBudgetBox(true);
+  }
+
+  /**
+   * The keyboard left the Max budget row's box: what the box holds is
+   * taken as Enter takes it, and a text that is no amount stays with
+   * the reason under it.  A box that was closed is past that: a
+   * browser tells a box taken out of the page that it lost the
+   * keyboard.  So it tells the box of a line the page moves
+   * (moveTaskInfo), which its user has not left: nothing is taken.
+   *
+   * @param {FocusEvent} e The blur.
+   */
+  function onMetaBudgetBlur(e) {
+    if (metaBudgetRow.editing && !taskInfoMoving && takeMetaBudget(e.target))
+      closeMetaBudgetBox(false);
+  }
+
+  /**
+   * Close the Max budget row's box and paint the value in its place.
+   *
+   * @param {boolean} refocus Whether the keyboard goes to the value:
+   *   Enter and Escape left it in the box.
+   */
+  function closeMetaBudgetBox(refocus) {
+    metaBudgetRow.editing = false;
+    renderMetaBudget();
+    const value = metaMaxBudgetEl.querySelector('.meta-budget-value');
+    if (refocus && value) value.focus({preventScroll: true});
+  }
+
+  /**
+   * Drop the Max budget row's box, where it is open, with what it
+   * holds and what the row says of it, as Escape does: the page is
+   * about to hide the box (foldTaskInfo).  A browser tells a box that
+   * is hidden with the keyboard in it that the keyboard left it, and
+   * the amount typed so far would be taken (onMetaBudgetBlur) for the
+   * run that starts.
+   */
+  function dropMetaBudgetBox() {
+    if (!metaBudgetRow.editing) return;
+    noteMetaBudget('');
+    closeMetaBudgetBox(false);
+  }
+
+  /**
+   * Take what the Max budget row's box holds.  A box the user did not
+   * type into changes nothing, whatever it holds.  An amount becomes
+   * the tab's (tabBudgetPicks): every task the tab starts from now on
+   * gets it.  While the tab runs a task, the amount is also sent to
+   * the daemon that runs it (sendTaskBudget); while its run has not
+   * named its task yet, the amount is kept for that task
+   * (tabBudgetAsks).  An empty box clears the tab's amount: its next
+   * tasks run under the defaults again, and a running task keeps the
+   * budget it has.  A sub-agent's tab starts no task and keeps no
+   * amount.
+   *
+   * @param {HTMLInputElement} box The row's box.
+   * @returns {boolean} Whether the box is done with: false for a text
+   *   that is no amount, which stays in it with the reason under it.
+   */
+  function takeMetaBudget(box) {
+    if (!metaBudgetRow.changed) {
+      noteMetaBudget('');
+      return true;
+    }
+    const text = box.value.trim();
+    const amount = typedBudget(text);
+    if (text && amount === null) {
+      noteMetaBudget(META_BUDGET_REFUSED);
+      return false;
+    }
+    noteMetaBudget('');
+    const tab = getTab(chatTargetTabId());
+    if (!tab.isSubagentTab) {
+      tabBudgetPicks.delete(tab.id);
+      if (text) tabBudgetPicks.set(tab.id, amount);
+      persistTabState();
+    }
+    tabBudgetAsks.delete(tab.id);
+    if (text && tab.isRunning) {
+      const taskId = tabRunningTaskId(tab);
+      if (taskId) sendTaskBudget(tab, taskId, amount);
+      else tabBudgetAsks.set(tab.id, amount);
+    }
+    return true;
+  }
+
+  /**
+   * Ask the daemon that runs task *taskId* of *tab* to change its
+   * budget to *amount* (setTaskBudget).  The value is busy until that
+   * daemon's taskBudget (showTaskBudget); a task has one such change
+   * at a time, so nothing is sent while one awaits its answer.
+   *
+   * @param {object} tab The chat tab that runs the task.
+   * @param {string} taskId The task's id.
+   * @param {number} amount The budget, in dollars.
+   * @returns {boolean} Whether the change was sent.
+   */
+  function sendTaskBudget(tab, taskId, amount) {
+    const machine = tabBoundMachine(tab.id);
+    const save = budgetSaveKey(machine, taskId);
+    if (budgetSaves.has(save)) return false;
+    budgetSaves.set(save, {amount: amount, published: false});
+    api.setTaskBudget(onMachine({taskId: taskId, maxBudget: amount}, machine));
+    return true;
+  }
+
+  /**
+   * Send the amount kept for the first task of tab *tabId*'s run
+   * (tabBudgetAsks) once its daemon takes it.  A daemon takes a change
+   * of a task's budget from the first publication of the task's
+   * settings on: the amount is sent when the tab holds the settings
+   * of the task it runs.  While another change of that task awaits
+   * its answer the amount waits on, and is sent after that answer
+   * (showTaskBudget).
+   *
+   * @param {string} tabId A chat tab.
+   */
+  function flushAskedBudget(tabId) {
+    if (!tabBudgetAsks.has(tabId)) return;
+    const tab = getTab(tabId);
+    const taskId = tabRunningTaskId(tab);
+    const own = tabTaskSettings(tab);
+    if (!taskId || taskIdStr(own && own.task_id) !== taskId) return;
+    if (sendTaskBudget(tab, taskId, tabBudgetAsks.get(tabId)))
+      tabBudgetAsks.delete(tabId);
+  }
+
+  metaMaxBudgetEl.addEventListener('click', onMetaBudgetClick);
+
+  /**
+   * A taskBudget from the daemon asked to change the budget of a
+   * running task (takeMetaBudget): the budget the task runs under now
+   * (`maxBudget`; none for a task that does not run there), and why
+   * nothing changed when nothing did (`error`).  It answers the
+   * change sent to that machine for that task and ends its wait; one
+   * that answers no change (another task or machine, or a change
+   * given up) is dropped.
+   *
+   * The answer is shown only where the row is that task's: the chat
+   * the panel describes runs it on that machine.  A refusal is said
+   * under the value; the amount typed stays the tab's.  The budget
+   * goes into the task's settings on hand, so the row shows it
+   * whichever comes first, the answer or the settings the daemon
+   * publishes again (`task_settings`).  Settings that came first stay
+   * as they are: the answer of a registered machine comes by a way of
+   * its own, and may be older than they are (another window's change,
+   * made after this one).  Of a task that has published no settings
+   * yet the row keeps it (metaBudgetRow.told) until they come.
+   *
+   * @param {object} ev The taskBudget event.
+   */
+  function showTaskBudget(ev) {
+    const taskId = taskIdStr(ev.taskId);
+    const machine = ev.machine || '';
+    const save = budgetSaveKey(machine, taskId);
+    const sent = budgetSaves.get(save);
+    if (!sent) return;
+    budgetSaves.delete(save);
+    // The task takes its next change now: an amount kept for it while
+    // this one was under way.  The row is painted below with that
+    // amount asked for, where the row is the task's.
+    for (const tabId of Array.from(tabBudgetAsks.keys()))
+      flushAskedBudget(tabId);
+    const chat = metaBudgetChat();
+    if (
+      !chat ||
+      tabBoundMachine(chat.id) !== machine ||
+      tabRunningTaskId(chat) !== taskId
+    )
+      return;
+    noteMetaBudget(ev.error ? String(ev.error) : '');
+    const own = tabTaskSettings(chat);
+    const budget = finiteBudget(ev.maxBudget);
+    if (budget !== null && own && taskIdStr(own.task_id) === taskId) {
+      if (sent.published) renderMetaBudget();
+      else
+        takeTaskSettings(chat.id, Object.assign({}, own, {max_budget: budget}));
+      return;
+    }
+    metaBudgetRow.told =
+      budget === null ? null : {taskId: taskId, amount: budget};
+    renderMetaBudget();
+  }
+
+  /**
+   * The daemon connection dropped: the answers to the budget changes
+   * sent on it will not come, so those changes are given up and the
+   * value can be pressed again.  What the daemon did shows in the
+   * task's settings once the connection is back (the replay of its
+   * chat).  Nothing else gives a change up: while the connection
+   * stands the daemon answers every one, with an error for a
+   * registered machine that does not answer it.  An amount kept for
+   * a task that was starting (tabBudgetAsks) is given up as well:
+   * what became of its run meanwhile is not known.
+   */
+  function releaseMetaBudgetSave() {
+    tabBudgetAsks.clear();
+    if (!budgetSaves.size) return;
+    budgetSaves.clear();
+    renderMetaBudget();
+  }
+
+  /**
+   * Paint the task-settings rows of the Task Info line of the tab's
+   * own task (#task-info): Workdir, Max budget, Date, Model, Chat id,
+   * Task id and — when the task has one — User (the login e-mail
+   * address of who sent it) and Parent task.  This is the choke point
+   * every task-settings repaint (tab switch, task_settings event)
+   * goes through, so the rows always describe the tab's own task: a
+   * task spliced into the thread before or after it has a line of
+   * its own (addNeighbourInfo).  The settings of a task that ran on a
+   * registered machine are that machine's daemon's (relayed with its
+   * transcript), so the rows need no machine stamp of their own.  A
+   * task without settings
    * describes the tab's NEXT task instead (nextTaskDefaults): the
    * machine it goes to, that machine's working directory and its
    * configured default budget — this daemon's, or the picked
@@ -24465,7 +27888,7 @@
   function updateMetaTaskDetails(s) {
     metaShownSettings = s && typeof s === 'object' ? s : null;
     s = metaShownSettings;
-    reportVisibleTask(s);
+    reportVisibleTask();
     if (!metaWorkdirEl && !metaMaxBudgetEl) return;
     // The chat the panel describes: the visible tab, or the chat a
     // content tab (a file view) left it on (chatTargetTabId) — a
@@ -24477,13 +27900,8 @@
     // workDirForTab): fall back exactly like workDirForTab does.
     const rawWd = s && s.work_dir ? String(s.work_dir) : '';
     const wd = (rawWd && !isRootDir(rawWd) ? rawWd : '') || next.workDir;
-    let budget = finiteBudget(s ? s.max_budget : null);
-    if (budget === null) budget = next.maxBudget;
     if (metaWorkdirEl) metaWorkdirEl.textContent = wd || '\u2014';
-    if (metaMaxBudgetEl) {
-      metaMaxBudgetEl.textContent =
-        budget === null ? '\u2014' : '$' + budget.toFixed(2);
-    }
+    renderMetaBudget();
     setMetaValue(
       'meta-machine',
       metaText(s ? taskMachineText(chatTabId) : machineText(next.machine)),
@@ -24494,17 +27912,20 @@
       metaText(s ? s.user : ''),
     );
     setMetaValue('meta-date', metaText(s ? taskStartText(s.start_ts) : ''));
-    setMetaValue('meta-model', metaText(s ? s.model : ''));
-    setMetaValue('meta-chat-id', metaText(s ? s.chat_id : ''));
-    armMetaId('meta-chat-id', s ? s.chat_id : '');
+    paintMetaModel();
+    setMetaValue('meta-chat-id', metaIdText(s ? s.chat_id : ''));
+    armMetaId(document.getElementById('meta-chat-id'), s ? s.chat_id : '');
     setMetaValue('meta-task-id', metaTaskIdText(s));
-    armMetaId('meta-task-id', s ? s.task_id : '');
+    armMetaId(document.getElementById('meta-task-id'), s ? s.task_id : '');
     setMetaOptionalRow(
       'meta-parent-item',
       'meta-parent-id',
-      metaText(s ? s.parent_task_id : ''),
+      metaIdText(s ? s.parent_task_id : ''),
     );
-    armMetaId('meta-parent-id', s ? s.parent_task_id : '');
+    armMetaId(
+      document.getElementById('meta-parent-id'),
+      s ? s.parent_task_id : '',
+    );
     setMetaOptionalRow('meta-agent-item', 'meta-agent', metaAgentText(s));
     setMetaTagsTarget(
       s ? taskIdStr(s.task_id) : '',
@@ -24516,22 +27937,76 @@
   updateMetaTaskDetails(null);
 
   /**
-   * The Task id row's text for the settings *s*: the id, suffixed
-   * ` (subagent)` for a sub-agent's task; '—' without an id.
+   * The Task id row's text for the settings *s*: the start of the id
+   * (metaIdText), suffixed ` (subagent)` for a sub-agent's task; '—'
+   * without an id.
    *
    * @param {object|null} s A task_settings payload.
    * @returns {string} The row text.
    */
   function metaTaskIdText(s) {
-    const taskId = metaText(s ? s.task_id : '');
+    const taskId = metaIdText(s ? s.task_id : '');
     return s && s.is_subagent && taskId !== '\u2014'
       ? taskId + ' (subagent)'
       : taskId;
   }
 
   /**
+   * Whether *name* is a model router of the machine `machine` ('' for
+   * this machine): a SEA its model list offers as a model, under the
+   * vendor Router (`ksrouter`, `autorouter`).  false while that
+   * machine's list is unknown.
+   *
+   * @param {*} name The name to look up.
+   * @param {string} machine The registered machine's name, '' for this machine.
+   * @returns {boolean} Whether the list names it as a router.
+   */
+  function isModelRouter(name, machine) {
+    const known = machineModels.get(machine);
+    return (
+      !!known &&
+      known.models.some(m => m.name === name && m.vendor === 'Router')
+    );
+  }
+
+  /**
+   * The Model row's text for the settings *s* of a task of the chat
+   * `tabId`: the model router the task was submitted to, when it was
+   * submitted to one, else the model it ran on; '—' when neither is
+   * known.  Under a router `model` is only the model the router
+   * started the task on, and the router is what was picked for it.
+   * The settings name the router (`router`).  A task recorded before
+   * they did names it as its SEA when it ran no SEA of its own: a
+   * router is told from another SEA by the model list of the task's
+   * machine (isModelRouter), so the row may change when that list
+   * comes (paintMetaModel).
+   *
+   * @param {object|null} s A task_settings payload.
+   * @param {string} tabId The chat tab the task is shown in.
+   * @returns {string} The row text.
+   */
+  function metaModelText(s, tabId) {
+    if (!s) return '\u2014';
+    const router =
+      s.router || (isModelRouter(s.sea, tabBoundMachine(tabId)) ? s.sea : '');
+    return metaText(router || s.model);
+  }
+
+  /**
+   * Paint the Model row of the Task Info line for the task the panel
+   * describes (updateMetaTaskDetails), also when the model list of a
+   * machine comes (noteMachineModels).
+   */
+  function paintMetaModel() {
+    setMetaValue(
+      'meta-model',
+      metaModelText(metaShownSettings, chatTargetTabId() || activeTabId),
+    );
+  }
+
+  /**
    * The name of the machine the tasks of the chat `tabId` shows run
-   * on, for the Machine row of the Task Info panel and of a saved
+   * on, for the Machine row of the Task Info line and of a saved
    * page: the registered machine the daemon bound the tab to, else
    * this daemon's own machine ('' until its configData arrives).
    *
@@ -24564,7 +28039,7 @@
    * and the budget it gets there (nextTaskBudget for this machine: the
    * chat's project's, else the configured default; the machine's
    * machineWorkDirs reply's maxBudget otherwise; null until known).
-   * The chat header's drop-downs and
+   * The bottom strip's drop-downs and
    * the Explorer follow the same machine and directory, so the panel
    * never contradicts them.
    *
@@ -24584,16 +28059,70 @@
 
   /**
    * Adopt *s* as the active tab's own task's settings and show them.
-   * Callers that only LEND the Task Info rows to a neighbouring task
-   * use updateMetaTaskDetails directly instead.
+   * The history list is told of that task, wherever the reader had
+   * scrolled to, until the transcript says otherwise
+   * (updateVisibleTask).
    */
   function setTaskSettings(s) {
     currentTaskSettings = s && typeof s === 'object' ? s : null;
-    metaTimeNeighbour = null;
+    visibleNeighbour = null;
     updateMetaTaskDetails(currentTaskSettings);
     // They name the user the task runs for, whose it is to stop in a
     // chat shared read-only (ownTask).
     renderStopButton();
+    // The Live card tells the task's cost against its budget, which
+    // may have changed while it runs.
+    paintCompactCard();
+  }
+
+  /**
+   * Take *s* as the newest settings of the task tab *tabId* holds:
+   * the ones its daemon published, or those on hand with the budget
+   * a taskBudget names.  The Task Info rows are painted with them
+   * only where they show that task: the rows of a chat behind a file
+   * stay as they are while they show another of its tasks.  Stop and
+   * the Max budget row, which go by the task the tab runs, are
+   * painted either way: an amount kept for that task is sent first
+   * (flushAskedBudget), so the row is painted waiting for its answer.
+   *
+   * @param {string} tabId The tab whose task the settings are of.
+   * @param {object} s A task_settings payload.
+   */
+  function takeTaskSettings(tabId, s) {
+    const onScreen = tabId === activeTabId;
+    if (onScreen) currentTaskSettings = s;
+    else getTab(tabId).taskSettings = s;
+    flushAskedBudget(tabId);
+    if (onScreen) {
+      updateMetaTaskDetails(s);
+      renderStopButton();
+      paintCompactCard();
+      return;
+    }
+    const shown = taskIdStr(metaShownSettings && metaShownSettings.task_id);
+    if (tabId === chatTargetTabId() && shown && shown === taskIdStr(s.task_id))
+      updateMetaTaskDetails(s);
+    renderStopButton();
+  }
+
+  /**
+   * Take the settings *s* that the daemon of tab *tabId* published
+   * for the task the tab holds (takeTaskSettings).  A change of that
+   * task's budget that awaits its answer has them from here on: they,
+   * or the ones the daemon publishes after them, say the task's
+   * budget, and the answer adds nothing to them (showTaskBudget).
+   * Not the settings of a transcript replayed: those were stored
+   * before the replay was read, which may be before the change.
+   *
+   * @param {string} tabId The tab whose task the settings are of.
+   * @param {object} s A task_settings payload.
+   */
+  function takePublishedSettings(tabId, s) {
+    const save = budgetSaves.get(
+      budgetSaveKey(tabBoundMachine(tabId), taskIdStr(s.task_id)),
+    );
+    if (save && !_replaying) save.published = true;
+    takeTaskSettings(tabId, s);
   }
   // taskinfo-coverage:end
 
@@ -24635,8 +28164,11 @@
     if (inputAreaEl && inputDrawerBtn) {
       inputAreaEl.classList.toggle('drawer-collapsed', inputDrawerCollapsed);
       // The user's own fold takes the button bar along (main.css): all
-      // that stays of the composer is the button.  The phone's fold
-      // while a task runs keeps the bar (syncMobileInputDrawer).
+      // that stays of the composer is the button.  The fold a phone or
+      // tablet makes while a task runs (syncMobileInputDrawer) keeps
+      // the bar in a tablet's docked layout; in a phone's card layout
+      // (a window under 900px) either fold leaves the button alone,
+      // floating over the transcript (remote-codex.css).
       inputAreaEl.classList.toggle(
         'drawer-folded',
         inputDrawerCollapsed && inputDrawerUserSet,
@@ -24665,16 +28197,21 @@
   applyDrawerState();
 
   // A phone screen is too small for the transcript and the input textbox
-  // at once. While a task runs the transcript wins and the textbox folds
-  // away (the button bar stays: this fold is not the user's, which takes
-  // the bar along); the moment nothing is running the textbox
-  // comes back so the user can start the next task. A new chat on screen
-  // keeps it too: the user is there to type its first task. Once the user
+  // at once. While the task of the chat on screen runs the transcript
+  // wins and the textbox folds away: in a phone's card layout (a window
+  // under 900px) all that stays is the floating button, as when the
+  // user folds it; in a tablet's docked layout the button bar stays,
+  // which only the user's fold takes along.  The moment the task ends
+  // the textbox comes back so the user can start the next task.  Only a
+  // run this page saw start folds it (`foldOnPhone`, set by its
+  // `status`): a page opened on a run already going, or on another chat
+  // while tasks run elsewhere, shows the whole composer.  Once the user
   // works the handle themselves that choice holds until "+" is pressed.
   function syncMobileInputDrawer() {
     if (!isMobileRemote || inputDrawerUserSet) return;
+    const shown = getTab(activeTabId);
     const wantCollapsed =
-      !isFreshChat(getTab(activeTabId)) && tabs.some(isLaunchRunning);
+      !!shown && isLaunchRunning(shown) && !!shown.foldOnPhone;
     if (inputDrawerCollapsed === wantCollapsed) return;
     inputDrawerCollapsed = wantCollapsed;
     applyDrawerState();
@@ -25009,7 +28546,7 @@
    * task (isForActiveTab) must not hand that hidden tab the neighbour's
    * settings, task id or file links.  *extra* is the `extra` JSON of
    * the neighbour's history row: the span it records is the time the
-   * Task Info panel shows while the reader is parked on the neighbour.
+   * neighbour's Task Info line shows.
    */
   function renderAdjacentTask(direction, task, events, taskId, extra) {
     // The task before goes above the reader, whose place is restored
@@ -25074,6 +28611,7 @@
     showSentFiles(taskPanel, sentFilesFromEvents(events), activeTabId);
     // sentfiles-coverage:end
     container.insertBefore(taskPanel, container.firstChild);
+    addNeighbourInfo(container);
 
     if (direction === 'prev') {
       O.insertBefore(container, O.firstChild);
@@ -25096,8 +28634,11 @@
   }
 
   function clearOutput() {
+    leaveWelcome();
     if (welcome && welcome.parentNode === O) O.removeChild(welcome);
     forgetPendingFileLinks(activeTabId);
+    // The Task Info line is the page's, not the transcript's.
+    parkTaskInfo();
     O.innerHTML = '';
     // The output was rebuilt from scratch (a new task's `clear`, a
     // replay, or a welcome reset): any user scroll lock is stale, and
@@ -25107,6 +28648,8 @@
     updateStickyTask();
     compactOpened = false;
     compactTimelineOpened = false;
+    taskInfoOpened = false;
+    compactArtifactsOpened = false;
   }
 
   function removeSpinner() {
@@ -25399,11 +28942,11 @@
     // The hover timer may fire after a re-render replaced the element
     // under the pointer; a detached node measures 0x0 at the origin and
     // would park the tooltip in the corner with no mouseout to hide it.
-    // No tooltip opens while a menu of the Chats panel is open (a row's,
-    // or Filter and group): the menu names its own buttons, and a
-    // tooltip is drawn under it (the top layer).
+    // No tooltip opens while a row's menu (of the Chats panel, of the
+    // Schedule) or Filter and group is open: the menu names its own
+    // buttons, and a tooltip is drawn under it (the top layer).
     if (!target.isConnected) return;
-    if (historyOpenRowMenu() || historyFilterMenuOpen()) return;
+    if (openRowMenuIn(document) || historyFilterMenuOpen()) return;
     tooltipAnchor = target;
     tooltipAnchorWatch.observe(document.body, {
       childList: true,
@@ -26588,6 +30131,7 @@
     'run_agent',
     'run_parallel',
     'run_commands_parallel',
+    'screenshot',
   ]);
 
   /**
@@ -26646,6 +30190,8 @@
         highlightPending(panelEl);
         loadLazyPanel(panelEl);
       }
+      // A Trajectory line whose events left the page has them sent again.
+      goneOnToggle(panelEl);
       // Compact mode's view follows at once: it keeps in sight a panel
       // the user opened, and folds one they folded with the others
       // (compactKeeps).
@@ -27043,6 +30589,30 @@
     );
   }
 
+  /**
+   * Whether a `summary` call leaves *panel* out of the steps it folds
+   * and moves it below its own panel, where it stays open: a panel
+   * that shows a picture, a question, and what the user typed or
+   * asked meanwhile (panelStaysOpen).  A Thinking panel always
+   * belongs in the digest, even when its Markdown shows a picture:
+   * the summary stands for the steps it recounts, their thoughts
+   * included.  So do the System Prompt and Prompt panels, pictures or
+   * not.  A gone panel answers what the panel it stands for answered
+   * when it left the page (mkGonePanel).
+   *
+   * @param {Element} panel An event panel in the call's reach.
+   * @returns {boolean}
+   */
+  function summaryKeeps(panel) {
+    if (panel.dataset.gone) return panel.dataset.gone === 'keep';
+    return (
+      !panel.classList.contains('llm-panel') &&
+      !panel.classList.contains('prompt') &&
+      !panel.classList.contains('system-prompt') &&
+      (panelShowsMedia(panel) || panelStaysOpen(panel))
+    );
+  }
+
   /** Fold every panel of *container* that panelNeverFolds does not spare. */
   function collapseAllExceptResult(container) {
     const panels = container.querySelectorAll('.collapsible');
@@ -27429,6 +30999,9 @@
     }
     if (!wrap.childElementCount) return;
     container.appendChild(wrap);
+    // A picture more for the Artifacts line of the transcript on
+    // screen.
+    if (O.contains(container)) syncCompactArtifacts();
     // The panel now shows a picture: if an automatic pass folded it
     // before the result arrived (an older panel of a streaming
     // transcript), open it again -- see panelShowsMedia.
@@ -27495,6 +31068,22 @@
   }
 
   /**
+   * Watch the picture *img* no more for coming into view, and await
+   * it no more if it was asked for: it goes before it was fetched (a
+   * transcript that is discarded, a copy the Artifacts line lets
+   * go).  Nothing to do for a picture that was never lazy, or is
+   * fetched.
+   *
+   * @param {HTMLImageElement} img The picture's element.
+   */
+  function unwatchReplayImage(img) {
+    lazyReplayImages.delete(img);
+    if (replayImageObserver) replayImageObserver.unobserve(img);
+    for (const [token, awaited] of Array.from(pendingReplayImages))
+      if (awaited === img) pendingReplayImages.delete(token);
+  }
+
+  /**
    * Drop the lazy pictures of a transcript that is going away (see
    * forgetPendingFileLinks): no longer watched, no longer awaited.
    *
@@ -27506,8 +31095,7 @@
     const dropped = [];
     for (const img of Array.from(lazyReplayImages)) {
       if (img.dataset.replayOwner !== owner) continue;
-      lazyReplayImages.delete(img);
-      if (replayImageObserver) replayImageObserver.unobserve(img);
+      unwatchReplayImage(img);
       dropped.push(img);
     }
     for (const [token, img] of Array.from(pendingReplayImages))
@@ -27666,6 +31254,9 @@
     markLazyPanel(panel, ev.lazy, ev.count, workDir);
     // The messages typed into the task: panels of the body to come.
     panel._lazy.steers = ev.steers || [];
+    // How many of those panels show a picture of a tool result: the
+    // Artifacts line stands for them meanwhile (heldPictures).
+    panel._lazy.pictured = ev.pictured || 0;
     collapsePreview(panel);
     return panel;
   }
@@ -27773,13 +31364,13 @@
       resumeHeldShare(panel, false);
       return;
     }
-    if (!Array.isArray(ev.events)) {
-      setLazyNote(panel, ev.error || 'Failed to load the events.');
-      resumeHeldShare(panel, false);
-      return;
-    }
-    fillLazyPanel(panel, ev.events, owner);
-    resumeHeldShare(panel, true);
+    const loaded = Array.isArray(ev.events);
+    if (loaded) fillLazyPanel(panel, ev.events, owner);
+    else setLazyNote(panel, ev.error || 'Failed to load the events.');
+    resumeHeldShare(panel, loaded);
+    // The Artifacts line may wait for the pictures of the panel: it
+    // shows them now, or says why it cannot.
+    syncCompactArtifacts();
   }
 
   /**
@@ -27811,12 +31402,18 @@
    * replay of *events*, the daemon's whole transcript of the task: the
    * task's one Trajectory panel, or the summary panel of the same
    * place among the transcript's (its `lazy.seg`).
+   *
+   * @returns {boolean} Whether every panel found its twin.  One that
+   *   found none is left empty: *events* end before it (a row the
+   *   daemon had not written that far, buildShareableHtml), or the
+   *   daemon has none of the task.
    */
   function fillUnloadedSharePanels(body, events) {
     const unloaded = Array.from(body.querySelectorAll('.lazy-unloaded'));
-    if (!unloaded.length) return;
+    if (!unloaded.length) return true;
     const whole = replayDetachedTranscript(events || [], activeTabId);
     const summaries = whole.querySelectorAll('.tc-summary');
+    let filled = true;
     for (const panel of unloaded) {
       const twin = panel.classList.contains('trajectory')
         ? whole.querySelector('.trajectory')
@@ -27826,34 +31423,44 @@
         panel
           .querySelector(LAZY_PANEL_BODY)
           .replaceChildren(...twin.querySelector(LAZY_PANEL_BODY).children);
+      else filled = false;
       collapsePreview(panel);
     }
+    return filled;
   }
 
   /**
    * The panels an export of *tasks* (a `share_tasks` reply's) would
    * save empty: those of the transcript on screen still with the
    * daemon, when *tasks* does not hold its task (too large for one
-   * reply, or of a chat the daemon has no history of).
+   * reply, or of a chat the daemon has no history of), or holds it
+   * short of one of them (`behind`, buildShareableHtml).
    * buildShareableHtml then copies the screen as it is; a task that
    * *tasks* holds fills them from its events (fillUnloadedSharePanels).
    */
   function shareUnloadedPanels(tasks) {
     const liveId = currentTaskId ? String(currentTaskId) : '';
-    if (liveId && tasks.some(t => t && String(t.task_id) === liveId)) return [];
+    if (
+      liveId &&
+      tasks.some(t => t && String(t.task_id) === liveId && !t.behind)
+    )
+      return [];
     return Array.from(O.querySelectorAll('.lazy-unloaded')).filter(
       p => !p.closest('.adjacent-task'),
     );
   }
 
   /**
-   * Go on with the export sendShareExport holds, now that the daemon
-   * answered for *panel* (*loaded*: with its events).  The export is
+   * Go on with the export that is held (`heldShare`), now that the
+   * daemon answered for *panel* (*loaded*: with its events), or sent
+   * the transcript on screen again (*panel* is null).  The export is
    * of the screen it was held on: on another tab or chat, or with a
    * panel it waits for thrown away (the chat was shown again), it is
    * dropped, as a late `share_tasks` reply is, and the button works
-   * again.  A panel of that screen that cannot be read fails it: the
-   * saved page would lack what the panel holds.
+   * again.  One held at its start starts again, and goes on once the
+   * screen is whole (startShareExport).  A panel of that screen that
+   * cannot be read fails an export that waits for it: the saved page
+   * would lack what the panel holds.
    */
   function resumeHeldShare(panel, loaded) {
     const held = heldShare;
@@ -27864,6 +31471,8 @@
       !held.waits.every(p => O.contains(p))
     ) {
       setShareInFlight(false);
+    } else if (held.start) {
+      startShareExport();
     } else if (loaded) {
       sendShareExport(held.chatId, held.tasks, held.truncated);
     } else if (shareUnloadedPanels(held.tasks).includes(panel)) {
@@ -27972,7 +31581,8 @@
    * @param {string} owner The tab the file belongs to (its pending
    *   worktree is searched too).
    * @param {string} machine The registered machine the file is on, or ''.
-   * @param {Function} onDone Called once with the data: URI or null.
+   * @param {Function} onDone Called once with the data: URI or null,
+   *   and with the path of the file as the daemon resolved it.
    */
   function requestInlineImage(path, workDir, owner, machine, onDone) {
     // A src that was only a query or fragment (`?v=1`) names no file
@@ -28041,7 +31651,7 @@
     const onDone = pendingInlineImages.get(ev.token);
     if (!onDone) return true;
     pendingInlineImages.delete(ev.token);
-    onDone(inlineImageDataUri(ev));
+    onDone(inlineImageDataUri(ev), String(ev.path || ''));
     return true;
   }
 
@@ -28134,8 +31744,12 @@
    * @param {Object|null} tab The content tab (its contentPath,
    *   ownerTabId, ownerBrowseWorkDir and ownerBrowseMachine locate
    *   the pictures).
-   * @param {Function} onReady Called with the document to show; again
-   *   when a late picture arrives.
+   * @param {Function} onReady Called with the document to show, and
+   *   with the files its pictures are: a Map from the data: URI of
+   *   each rewritten picture to {path, machine}, the file the daemon
+   *   read it from (what a picture dragged out of the preview is
+   *   attached as, previewDragData); again when a late picture
+   *   arrives.
    * @param {number} [waitMs] How long to wait for the pictures (a
    *   preview's PREVIEW_IMAGES_WAIT_MS unless given).
    */
@@ -28151,8 +31765,9 @@
           isFilePathImageSrc(img.getAttribute('src')),
         )
       : [];
+    const pictures = new Map();
     if (!imgs.length) {
-      onReady(html);
+      onReady(html, pictures);
       return;
     }
     const baseDir = pathDirName(tab.contentPath);
@@ -28168,17 +31783,21 @@
     let shown = false;
     const show = () => {
       shown = true;
-      onReady(serializeDocument(doc));
+      onReady(serializeDocument(doc), pictures);
     };
     const timer = setTimeout(show, waitMs);
+    const machine = tab.ownerBrowseMachine || '';
     bySrc.forEach((sharing, src) => {
       requestInlineImage(
         imageFilePath(src, baseDir),
         tab.ownerBrowseWorkDir || '',
         owner,
-        tab.ownerBrowseMachine || '',
-        uri => {
-          if (uri) sharing.forEach(img => img.setAttribute('src', uri));
+        machine,
+        (uri, path) => {
+          if (uri) {
+            if (path) pictures.set(uri, {path, machine});
+            sharing.forEach(img => img.setAttribute('src', uri));
+          }
           left--;
           if (left === 0) clearTimeout(timer);
           // Once the timer showed the preview, only a picture that
@@ -28307,6 +31926,24 @@
     );
   }
 
+  /**
+   * The viewport top of the line that what the page puts or holds at
+   * the chat's top rests on (a task's panel, the sticky task prompt):
+   * the transcript's top edge, under the room the transcript keeps
+   * at its start for the button over its top right corner (its
+   * `scroll-padding-top`: --corner-room in main.css), so the button
+   * covers neither.  A transcript that keeps no room rests them on
+   * its top edge.
+   *
+   * @returns {number} The line's viewport top.
+   */
+  function chatRestTop() {
+    return (
+      O.getBoundingClientRect().top +
+      (parseFloat(window.getComputedStyle(O).scrollPaddingTop) || 0)
+    );
+  }
+
   // stickytask-coverage:start
   // The sticky task prompt, as in the Cursor IDE's chat: while the
   // reader is inside a task's transcript, below the task's own panel,
@@ -28348,11 +31985,11 @@
   }
 
   /**
-   * The region of the transcript that covers the chat's top edge: the
-   * last one that starts above it, by more than the pixel a fractional
-   * scroll offset leaves.
+   * The region of the transcript that covers the chat's top edge (the
+   * line tasks rest on: chatRestTop): the last one that starts above
+   * it, by more than the pixel a fractional scroll offset leaves.
    *
-   * @param {number} top The viewport top of #output.
+   * @param {number} top The viewport top of that line.
    * @returns {{region: Object, end: number}|null} The region and the
    *   viewport top of the region after it (Infinity after the last
    *   one); null while the chat rests on the start of its first.
@@ -28367,6 +32004,26 @@
     return found && {region: found, end: Infinity};
   }
 
+  // The task panel the sticky task prompt stands for while it shows,
+  // null while it does not.
+  let heldTaskPanel = null;
+
+  /**
+   * Note `panel` as the one the sticky task prompt stands for.  It
+   * does not show while it is (`task-held`, main.css): the prompt
+   * hangs under the room the transcript keeps for the chat view's
+   * button, and the panel would show a second time through that room
+   * on its way out.  The panel noted before shows again.
+   *
+   * @param {Element|null} panel The panel, null for none.
+   */
+  function holdTaskPanel(panel) {
+    if (panel === heldTaskPanel) return;
+    if (heldTaskPanel) heldTaskPanel.classList.remove('task-held');
+    if (panel) panel.classList.add('task-held');
+    heldTaskPanel = panel;
+  }
+
   /**
    * Show the sticky task prompt for where the chat rests, or hide it.
    * It stands for the task panel of the region that covers the chat's
@@ -28374,17 +32031,23 @@
    * left the view: as wide as the panel and at its right edge, so
    * that a short text seems to stay where it was.  A panel that rests
    * on the chat's top edge, within the pixel a fractional scroll
-   * offset leaves, shows itself.  The start of the next region pushes
-   * the prompt out through the top.  A chat too short to spare a
-   * third of its height for three lines of the text shows one line
-   * of it (`sticky-task-brief`), and one too short for that none.
+   * offset leaves, shows itself, and so does one under that edge (a
+   * neighbour's container starts above its panel).  The start of the
+   * next region pushes the prompt out through the top.  A chat too
+   * short to spare a third of its height for three lines of the text
+   * shows one line of it (`sticky-task-brief`), and one too short for
+   * that none.
    */
   function updateStickyTask() {
     const view = O.getBoundingClientRect();
-    const at = O.scrollTop > 0 ? regionAtChatTop(view.top) : null;
+    const top = chatRestTop();
+    const at = O.scrollTop > 0 ? regionAtChatTop(top) : null;
     const panel = at && regionTaskPanel(at.region);
     stickyTask.hidden = !panel;
-    if (!panel) return;
+    if (!panel) {
+      holdTaskPanel(null);
+      return;
+    }
     const real = panel.getBoundingClientRect();
     const text = panel.dataset.rawText;
     if (stickyTaskText.textContent !== text) stickyTaskText.textContent = text;
@@ -28394,11 +32057,13 @@
     const brief = stickyTask.offsetHeight * 3 > view.height;
     stickyTask.classList.toggle('sticky-task-brief', brief);
     const height = stickyTask.offsetHeight;
-    const shift = Math.min(0, at.end - view.top - height);
+    const shift = Math.min(0, at.end - top - height);
     stickyTask.hidden =
-      real.bottom > view.top + height - 1 ||
+      real.top >= top - 1 ||
+      real.bottom > top + height - 1 ||
       shift <= -height ||
       height * 3 > view.height;
+    holdTaskPanel(stickyTask.hidden ? null : panel);
     stickyTask.style.transform = 'translateY(' + shift + 'px)';
     // What the push moved above the chat's top edge does not show.
     stickyTask.style.clipPath = 'inset(' + -shift + 'px -24px -24px -24px)';
@@ -28410,7 +32075,7 @@
    */
   function onStickyTaskClick() {
     // A scripted click reaches a hidden button too.
-    const at = regionAtChatTop(O.getBoundingClientRect().top);
+    const at = regionAtChatTop(chatRestTop());
     if (at) scrollTaskRegionToTop(at.region);
   }
 
@@ -28978,12 +32643,12 @@
           hdr.appendChild(hint);
           // summaryhint-coverage:end
         }
-        // Folded, a Bash, run_agent, run_parallel or run_commands_parallel
-        // panel reads "<Tool> <description>" (those tools' `description`
-        // argument is the call's title; a calendar tool's is the event
-        // body, so it keeps the whole-body preview) and a Read, Write or
-        // Edit panel "Read <path>" (collapsePreview finds the text by
-        // the `tc-arg-desc` / `tc-arg-path` classes).
+        // Folded, a Bash, run_agent, run_parallel, run_commands_parallel
+        // or screenshot panel reads "<Tool> <description>" (those tools'
+        // `description` argument is the call's title; a calendar tool's
+        // is the event body, so it keeps the whole-body preview) and a
+        // Read, Write or Edit panel "Read <path>" (collapsePreview finds
+        // the text by the `tc-arg-desc` / `tc-arg-path` classes).
         if (PATH_TITLED_TOOLS.has(ev.name)) c.classList.add('tc-path');
         if (ev.description && DESCRIPTION_TITLED_TOOLS.has(ev.name))
           c.classList.add('tc-desc');
@@ -29111,9 +32776,10 @@
           // too, and the transcript above the digest holds only the
           // task's own text.
           let sib = c.previousElementSibling;
-          // Compact mode's Timeline line and Live card stand after the
-          // last event, one after the other: they are none.
-          if (sib === compactCard) sib = compactTimeline.previousElementSibling;
+          // Compact mode's view stands after the last event: the lines
+          // of the chat, the Task Info line first, then the Live card
+          // (placeCompactCard).  They are no events.
+          if (sib === compactCard) sib = taskInfoLine.previousElementSibling;
           while (sib) {
             if (
               sib.dataset.summaryPreserved ||
@@ -29129,24 +32795,18 @@
               !sib.classList.contains('llm-panel')
             )
               break;
-            // A Thinking panel always belongs in the digest, even when
-            // its Markdown shows a picture: the summary stands for the
-            // steps it recounts, their thoughts included.  So do the
-            // System Prompt and Prompt panels, pictures or not.  Other
-            // media panels, questions and messages remain expanded
-            // siblings after the summary.
-            if (
-              !sib.classList.contains('llm-panel') &&
-              !sib.classList.contains('prompt') &&
-              !sib.classList.contains('system-prompt') &&
-              (panelShowsMedia(sib) || panelStaysOpen(sib))
-            )
-              preserve.push(sib);
+            if (summaryKeeps(sib)) preserve.push(sib);
             else adopt.push(sib);
             sib = sib.previousElementSibling;
           }
-          for (let ai = adopt.length - 1; ai >= 0; ai--)
-            sub.appendChild(adopt[ai]);
+          // What a gone panel stood for is with the daemon (compact
+          // mode): the digest then holds none of its steps, and reads
+          // them all from there when it is opened.
+          const away = adopt.some(p => p.dataset.gone);
+          for (let ai = adopt.length - 1; ai >= 0; ai--) {
+            if (away) adopt[ai].remove();
+            else sub.appendChild(adopt[ai]);
+          }
           c.appendChild(sub);
           for (let pi = preserve.length - 1; pi >= 0; pi--) {
             // A later summary must not move this summary's panels again.
@@ -29156,8 +32816,18 @@
           c.classList.add('collapsed');
           syncCollapseAria(c);
           // A lazily loaded transcript left the steps it folded with
-          // the daemon.
+          // the daemon, which knows them by the call's place among
+          // the task's.
           if (ev.lazy) markLazyPanel(c, ev.lazy, 0, evWorkDir);
+          else if (away) {
+            const taskId = taskIdStr(getTab(evOwnerTab).currentTaskId);
+            markLazyPanel(
+              c,
+              {taskId: taskId, seg: summariesBefore(c)},
+              0,
+              evWorkDir,
+            );
+          }
         }
         tState.lastToolCallEl = c;
         // Active (ticking, header pulsing) until the tool_result
@@ -29454,8 +33124,9 @@
         if (!s) break;
         const sid = taskIdStr(s.task_id);
         if (ownerTabId === undefined) {
-          // Live event already routed to the tab on screen.
-          setTaskSettings(s);
+          // Live event already routed to the tab on screen, which
+          // has moved on to the task it names (handleEvent).
+          takePublishedSettings(activeTabId, s);
         } else if (ownerTabId === activeTabId) {
           // A replay into the visible transcript: only the tab's own
           // task may repaint the panel — a spliced-in neighbour's
@@ -29470,34 +33141,21 @@
           }
         } else {
           const ownerTab = getTab(ownerTabId);
-          if (ownerTab) {
-            ownerTab.taskSettings = s;
-            // A file on screen may stand for this chat: Stop is for
-            // the user the task runs for (ownTask).
-            renderStopButton();
-            // The settings name the task the tab is now running; a
-            // background tab must adopt that id like the visible
-            // tab's dispatcher would, or a later switch pairs the
-            // new transcript with the previous task's id and the
-            // share export splices the live DOM into the wrong
-            // section.
-            if (sid && String(ownerTab.currentTaskId) !== sid) {
-              // Its thread moves on as the visible tab's does (the
-              // adoption in handleEvent).  A hidden transcript with
-              // no saved thread shows the tab's own task alone
-              // (restoreTab).
-              const frag = ownerTab.outputFragment;
-              const thread = frag.adjacentState || {};
-              frag.adjacentState = {
-                taskId: sid,
-                oldest: thread.oldest || ownerTab.currentTaskId || sid,
-                newest: sid,
-                noPrev: !!thread.noPrev,
-                noNext: !!thread.noNext,
-              };
-              ownerTab.currentTaskId = sid;
-              ownerTab.pendingTaskId = null;
-            }
+          // A replay into a tab that is not on screen: as in the
+          // visible one, only the settings of the task it brings are
+          // the tab's.  Its transcript also holds those of the
+          // sub-agents that task started.
+          if (
+            ownerTab &&
+            (!_replaying || (sid && sid === taskIdStr(ownerTab.currentTaskId)))
+          ) {
+            // The settings name the task the tab is now running: it
+            // moves on to that task as the tab on screen does.
+            if (sid && String(ownerTab.currentTaskId) !== sid)
+              adoptTabTask(ownerTab, sid);
+            // A file on screen may stand for this chat: its rows, Stop
+            // and Max budget row follow (takeTaskSettings).
+            takePublishedSettings(ownerTabId, s);
           }
         }
         // The settings say whether the task is complex: one that is
@@ -29887,13 +33545,6 @@
       flushStreamTailSweep();
     }
     // streamtail-coverage:end
-    // visibletask-coverage:start
-    // A live event reads and rewrites the status row, so the row must be
-    // showing the live task's own numbers while it is handled — the
-    // reader may have left it on a neighbouring task. updateVisibleTask()
-    // at the end hands it back.
-    showLiveMetrics();
-    // visibletask-coverage:end
     const ctx = liveStreamCtx();
     // streamtail-coverage:start
     const stepsBefore = ctx.stepCount;
@@ -29960,9 +33611,9 @@
     autoScrollLatestEventPanel(autoScrollPanel, input);
     applyChevronState();
     // visibletask-coverage:start
-    // The event may have changed the transcript's shape as well as the
-    // status row, so both the panel and the row are re-derived from what
-    // is actually on screen.
+    // The event may have changed the transcript's shape, so the task
+    // the reader is looking at is re-derived from what is actually on
+    // screen.
     updateVisibleTask();
     // visibletask-coverage:end
   }
@@ -30376,45 +34027,21 @@
   }
 
   /**
-   * Put the live task's own numbers back into the shared status row.
-   *
-   * The row is lent to whichever neighbouring task the reader scrolls
-   * into, so anything that works with the live task's numbers has to
-   * reclaim it first.
+   * Derive the task the reader is looking at from what is on screen:
+   * the tab's label names it (setShownTask) and the history list
+   * highlights it (reportVisibleTask).  Each task of the thread has
+   * its Task Info line in its own region, so no row follows the
+   * reader: the line of the tab's own task keeps describing that
+   * task.
    */
-  function showLiveMetrics() {
-    if (!O.querySelector('.adjacent-task[data-task]')) return;
-    paintStatusRow(
-      currentTaskMetrics.tokens,
-      currentTaskMetrics.budget,
-      currentTaskMetrics.steps,
-    );
-  }
-
   function updateVisibleTask() {
     // The sticky task prompt follows the transcript as the label does.
     updateStickyTask();
     const region = visibleRegion();
     if (!region) return;
-    const container = regionNeighbour(region);
     setShownTask(region.task || currentTaskName);
-    // taskinfo-coverage:start
-    // The Task Info rows follow the shown task: a neighbour's settings
-    // and time while the reader is parked on it, the tab's own otherwise.
-    metaTimeNeighbour = container;
-    updateMetaTaskDetails(
-      container
-        ? adjacentTaskSettings.get(container) || null
-        : currentTaskSettings,
-    );
-    // taskinfo-coverage:end
-    if (container) {
-      paintStatusRow(
-        container.dataset.metricTokens,
-        container.dataset.metricBudget,
-        container.dataset.metricSteps,
-      );
-    } else showLiveMetrics();
+    visibleNeighbour = regionNeighbour(region);
+    reportVisibleTask();
   }
   // visibletask-coverage:end
 
@@ -30453,16 +34080,17 @@
   }
 
   /**
-   * Scroll the transcript so `region`'s first row tops the viewport.
-   * The reader is held there unless that is the chat's end: the scroll
-   * lock is derived here, not left to the scroll event, which comes a
-   * frame later and not at all when the chat already rested on that
-   * offset (a switch between two finished chats).
+   * Scroll the transcript so the task panel that opens `region` rests
+   * at the chat's top (chatRestTop), where the sticky task prompt
+   * holds its copy; the region's first row where it shows no task
+   * text.  The reader is held there unless that is the chat's end: the
+   * scroll lock is derived here, not left to the scroll event, which
+   * comes a frame later and not at all when the chat already rested on
+   * that offset (a switch between two finished chats).
    */
   function putTaskRegionAtTop(region) {
-    const outputRect = O.getBoundingClientRect();
-    const top = region.first.getBoundingClientRect().top;
-    O.scrollTop += top - outputRect.top;
+    const first = regionTaskPanel(region) || region.first;
+    O.scrollTop += first.getBoundingClientRect().top - chatRestTop();
     updateUserScrollLock();
   }
 
@@ -30510,16 +34138,15 @@
     }
     // The tab's own task may have no rendered region at all (nothing
     // was output yet), so there is nothing to scroll to and nothing to
-    // fetch.  The tab label and the status row may still be lent to a
+    // fetch.  The tab label and the history list may still name a
     // spliced-in neighbour the reader scrolled into; reclaim them so
-    // the clicked task is what the label names.
+    // the clicked task is what they name.
     if (ownIdStr === '' || idStr !== ownIdStr) return false;
     if (O.querySelector('.adjacent-task[data-task]')) {
       pinnedRegion = null;
       setShownTask(currentTaskName);
-      metaTimeNeighbour = null;
-      updateMetaTaskDetails(currentTaskSettings);
-      showLiveMetrics();
+      visibleNeighbour = null;
+      reportVisibleTask();
     }
     return true;
   }
@@ -30531,7 +34158,7 @@
    *
    * A running task's chat lands at its end, where the live output
    * arrives.  A finished task's chat lands with the tab's own task
-   * panel at the top of the viewport: the task's text, its folded
+   * panel at the chat's top (chatRestTop): the task's text, its folded
    * trajectory and as much of its result as fits are what the reader
    * sees first.  The landing is a viewing position, not a pick: the
    * shown task keeps following what fills the screen (a neighbour
@@ -30643,9 +34270,9 @@
    * the surface when the surface is lent to it.
    *
    * A file view in front of a chat has no task of its own and leaves
-   * the timer, the status row and the Task Info panel describing that
+   * the timer, the status row and the Task Info line describing that
    * chat (chatTargetTabId).  The end of its task is recorded on the
-   * hidden tab, so without this the panel would keep the clock running
+   * hidden tab, so without this the line would keep the clock running
    * and then stop it at the moment the page heard of the end.
    */
   function showLentTabTime(tab) {
@@ -30796,7 +34423,7 @@
    * Whether focusing the composer now would take the keyboard away
    * from something the user is using: another text field, an open
    * sheet (settings, promptlets, with the questions asked inside it),
-   * the open sign-in window, a notification with a textbox, or an
+   * the open sign-in window, a question with a textbox, or an
    * open menu whose arrow keys walk the focus: one of the Chats panel
    * (a row's, or Filter and group), or one that closes when the focus
    * leaves it, of a sidebar tree (a file's, a commit's) or of the
@@ -30810,7 +34437,7 @@
     if (treeMenu && treeMenu.isOpen()) return true;
     if (parentContentContextMenu && parentContentContextMenu.isOpen())
       return true;
-    if (document.querySelector('.kiss-notification-input')) return true;
+    if (document.querySelector('.inline-question-input')) return true;
     return false;
   }
 
@@ -30843,6 +34470,27 @@
   // own auto-scroll fires `scroll` events too.)
   ['keydown', 'mousedown', 'click', 'wheel', 'touchstart'].forEach(type =>
     document.addEventListener(type, noteUserInteraction, {
+      capture: true,
+      passive: true,
+    }),
+  );
+
+  /**
+   * Note whether the user is at the Chats list: a key, a press, a turn
+   * of the wheel or a touch in it puts them there, and one anywhere
+   * else takes them away.  The list is theirs to place meanwhile: a
+   * scroll to the row of the task on screen that was still to come is
+   * dropped, and none is asked for (setHistoryActiveTask,
+   * noteHistoryView).
+   *
+   * @param {Event} e The key, press, wheel or touch event.
+   */
+  function noteHistoryInUse(e) {
+    historyInUse = historyList.contains(e.target);
+    if (historyInUse) historyActiveScrollPending = false;
+  }
+  ['keydown', 'mousedown', 'wheel', 'touchstart'].forEach(type =>
+    document.addEventListener(type, noteHistoryInUse, {
       capture: true,
       passive: true,
     }),
@@ -30967,6 +34615,45 @@
   }
 
   /**
+   * The view the daemon is asked for (requestHistory), as one string:
+   * the search text and the tag, machine, WORKDIR and sharing filters.
+   * Rows asked with another are another view of the list.
+   * @returns {string}
+   */
+  function historyViewKey() {
+    return JSON.stringify([
+      historySearch ? historySearch.value : '',
+      historyFilter('hf-tag'),
+      historyFilter('hf-machine'),
+      historyFilter('hf-workdir'),
+      historyFilter('hf-sharing'),
+    ]);
+  }
+
+  /**
+   * Note the view of the rows the list is about to show: the view
+   * they were asked with, *stream*, and how Group by has the list
+   * group them.  Another view than the one on screen starts at the
+   * list's top, and brings the row of the task on screen into view
+   * unless the user is at the list (historyInUse).
+   *
+   * @param {string} stream The view the rows were asked with
+   *     (historyViewKey).
+   * @returns {boolean} Whether that is the view on screen.
+   */
+  function noteHistoryView(stream) {
+    const view = JSON.stringify([stream, historyLegacyView, historyByProject]);
+    const same = view === historyRenderedView;
+    if (!same) {
+      historyList.scrollTop = 0;
+      if (!historyInUse) historyActiveScrollPending = true;
+    }
+    historyRenderedView = view;
+    historyRenderedStream = stream;
+    return same;
+  }
+
+  /**
    * Whether the CHATS view is narrowed by the search box or a filter
    * drop-down.  The page-one cache holds the plain view only.
    * @returns {boolean}
@@ -30979,6 +34666,96 @@
       historyFilter('hf-workdir') ||
       historyFilter('hf-sharing')
     );
+  }
+
+  /**
+   * The sign-in the daemon knows this page by, as a tag: '' on a page
+   * let in without one (the daemon's own machine, the editor's
+   * panel), null when the daemon says that nobody is signed in, else
+   * a digest (32-bit FNV-1a) of the remote password or session token,
+   * so that a kept page one holds no copy of a credential.  The
+   * transport says what its connection was let in with (signedInWith,
+   * media/transport.js); what the browser stores is not asked, as
+   * another tab may have signed somebody else in since.  The tag is
+   * no secret and no lock: it lets a page tell that rows are not its
+   * sign-in's.  Whoever sits at the browser can read its storage,
+   * which is why the kept page one also leaves it when its sign-in is
+   * over (noteHistorySignIn).
+   * @returns {?string}
+   */
+  function historySignInTag() {
+    const credential = transport.signedInWith ? transport.signedInWith() : '';
+    if (!credential) return credential;
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < credential.length; i++) {
+      hash = Math.imul(hash ^ credential.charCodeAt(i), 0x01000193);
+    }
+    return (hash >>> 0).toString(16);
+  }
+
+  /**
+   * The page one the browser keeps for this page's sign-in, or null.
+   * One kept for another sign-in is dropped from the storage: another
+   * user's, one that is over, any while nobody is signed in, or one
+   * that names none while this page has one (an older page kept it,
+   * which did not say whose it was).
+   * @returns {?Object}
+   */
+  function ownHistoryCache() {
+    try {
+      const cached = JSON.parse(
+        window.localStorage.getItem(HISTORY_CACHE_KEY) || 'null',
+      );
+      if (!cached || (cached.owner || '') === historySignIn) return cached;
+      window.localStorage.removeItem(HISTORY_CACHE_KEY);
+    } catch (_e) {
+      /* no storage, or text that is no JSON: nothing to paint */
+    }
+    return null;
+  }
+
+  /**
+   * Let go of whatever holds a rebuild of the Chats list back
+   * (historyPressHeld): a press, an open row menu, a dragged chat,
+   * and a title being retyped, whose box closes as on Escape, its
+   * text not saved.
+   */
+  function releaseHistoryHolds() {
+    historyMouseHeld = false;
+    historyHeldKeys.clear();
+    historyActivePointers.clear();
+    closeHistoryRowMenu();
+    onHistoryDragEnd();
+    const box = historyRenameBox();
+    if (box) {
+      box.dispatchEvent(new window.KeyboardEvent('keydown', {key: 'Escape'}));
+    }
+  }
+
+  /**
+   * Take the transport's word on the connection (`daemonStatus`) as
+   * to who is signed in: the sign-in the daemon let it in with, or
+   * nobody once the daemon refused the page's sign-in or ended its
+   * session (a sign-out, a user taken off the list).  When that is
+   * another sign-in than before, the rows the list holds are the
+   * earlier one's, however they came (the kept page one, a reply, the
+   * page of an unfolded project, a refresh still gathering its rows):
+   * they are taken back before the app is shown again, whatever is
+   * held on them (releaseHistoryHolds); the page on its way is left
+   * alone, and the connection's refresh lists the chats of whoever is
+   * let in (refreshHistory).  A page one kept for another sign-in
+   * leaves the storage.
+   */
+  function noteHistorySignIn() {
+    const signIn = historySignInTag();
+    if (signIn !== historySignIn) {
+      historySignIn = signIn;
+      historyGathering = null;
+      historyProjectPages.clear();
+      releaseHistoryHolds();
+      renderHistory([], 0, historyGeneration, true, false, true);
+    }
+    ownHistoryCache();
   }
 
   /**
@@ -30996,14 +34773,7 @@
     if (historyCachePainted) return;
     historyCachePainted = true;
     if (allHistSessions.length > 0 || historyViewFiltered()) return;
-    let cached = null;
-    try {
-      cached = JSON.parse(
-        window.localStorage.getItem(HISTORY_CACHE_KEY) || 'null',
-      );
-    } catch (_e) {
-      return;
-    }
+    const cached = ownHistoryCache();
     if (!cached || !Array.isArray(cached.sessions) || !cached.sessions.length)
       return;
     adoptMachineLabels(cached.machineLabels || {});
@@ -31025,20 +34795,20 @@
    * Keep the plain view's page one for the next page load
    * (paintCachedHistory), which paints it and asks for as many rows
    * as it held.  An empty page is kept too, so a list the user emptied
-   * is not painted back from an older visit.
+   * is not painted back from an older visit.  The page is kept as the
+   * sign-in's it was listed for (ownHistoryCache).
    * @param {Array<Object>} sessions The rows of the reply.
    * @param {Object} machineLabels The reply's machine labels.
    */
   function rememberHistoryPage(sessions, machineLabels) {
     if (historyViewFiltered()) return;
+    const kept = {
+      sessions: sessions.slice(0, HISTORY_CACHE_ROWS),
+      machineLabels,
+    };
+    if (historySignIn) kept.owner = historySignIn;
     try {
-      window.localStorage.setItem(
-        HISTORY_CACHE_KEY,
-        JSON.stringify({
-          sessions: sessions.slice(0, HISTORY_CACHE_ROWS),
-          machineLabels,
-        }),
-      );
+      window.localStorage.setItem(HISTORY_CACHE_KEY, JSON.stringify(kept));
     } catch (_e) {
       /* private browsing or a full store: the next load paints nothing early */
     }
@@ -31046,8 +34816,8 @@
 
   /**
    * Note machine labels from a `history` reply (or the cached page):
-   * the rows' machine chips are built with them, and the chat header's
-   * drop-down and the Task Info panel's Machine
+   * the rows' machine chips are built with them, and the bottom strip's
+   * drop-down and the Task Info line's Machine
    * row follow a change.
    * @param {Object} labels Machine name to label.
    */
@@ -31146,7 +34916,7 @@
     // behind a closed phone drawer — is only marked dirty and reloads
     // when it next shows.
     refreshSidebarDataViews(true);
-    // And the tags of the task the Task Info panel shows: the task's
+    // And the tags of the task the Task Info line shows: the task's
     // end derives them, and another surface's edit of a registered
     // machine's task reaches this page as task news only.
     requestMetaTags();
@@ -32451,6 +36221,9 @@
         break;
       }
       case 'daemonStatus':
+        // First, while the app is still off screen at boot: the rows
+        // kept in the browser are the present sign-in's or go.
+        noteHistorySignIn();
         // `reconnecting` is set by the remote webapp's shim when the
         // socket dropped after this page was authenticated: the app
         // stays on screen under a banner (see setServerLoading).
@@ -32458,6 +36231,7 @@
         if (!ev.connected) {
           forgetInFlightPathChecks();
           forgetInFlightInlineImages();
+          forgetInFlightDroppedFiles();
           pendingDefaultAppOpens.clear();
           forgetInFlightReplayImages();
           forgetInFlightLazyPanels();
@@ -32469,6 +36243,7 @@
           releaseSidebarFormSaves();
           // @@singularity:users-waits-release@@
           releaseMetaTagsSave();
+          releaseMetaBudgetSave();
           abandonExplorerListings();
           setAutocommitInFlight(false);
           // A pull request whose pr_done was sent during the outage
@@ -32489,8 +36264,8 @@
           tabs.forEach(t => setActionBarBtnsDisabled(t.worktreeBarEl, false));
           tabs.forEach(t => {
             // A "Reload from disk" whose reply was swallowed is dead
-            // too: nothing awaits its token any more.
-            t.contentReloadRequested = false;
+            // too.
+            failContentReload(t);
             failContentSave(t, 'Save failed: the server connection dropped');
             // A terminal holds its keystrokes until the reconnect's
             // terminalOpen has re-attached its shell (reattachTerminalTabs).
@@ -32529,7 +36304,10 @@
           // Nor does a tunnel sign-in awaiting its page and code: its
           // button works again.
           tunnelLoginWaiting = false;
+          // Nor do the chats KISS Office was waiting for.
+          officeAiDown();
           // @@singularity:allowed-users-disconnect@@
+          // @@singularity:user-key-disconnect@@
           renderTunnelSettings();
           if (pendingSidebarRequests.size > 0) {
             // The user asked for something and would otherwise wait
@@ -32671,6 +36449,7 @@
           refreshHistory();
           if (cameUp) requestSidebarPanels(false);
           // @@singularity:users-request@@
+          // @@singularity:drive-home-request@@
           resumeSkillsPanes(ev.unconfirmed);
           resumeSidebarFormSaves(ev.unconfirmed);
           resumeAppActions(ev.unconfirmed);
@@ -32713,6 +36492,8 @@
         // A picture of a result, answer or preview (a tokened request):
         // it goes into its <img>, never into a tab.
         if (handleInlineImageContent(ev)) return;
+        // A file dropped on the composer: it goes into its attachment.
+        if (settleDroppedFile(ev)) return;
         // A finished task's report (asked for by askPendingReport).
         if (handleReportContent(ev)) return;
         // tableak-coverage:start
@@ -32754,6 +36535,7 @@
       case 'taskTimeline':
         showCompactTimeline(ev);
         return;
+      // @@singularity:discovery-graph-event@@
       // Replies of the task-info panel's Explorer / Source Control
       // sections (remote webapp only).  They are matched to the request by token,
       // so no tab check is needed: a reply for a tree or workspace that
@@ -32960,9 +36742,8 @@
           }
         }
         // runstart-coverage:start
-        // A task that just STARTED in a chat tab has the side panel's
-        // sections arranged for the run (showMetaSectionsForRun: Task
-        // Info expanded, the rest collapsed). Not a tab catching up on a run
+        // Whether a task just STARTED in a chat tab (a phone folds its
+        // textbox for one, below).  Not a tab catching up on a run
         // already going — the daemon marks those `attached` (a
         // reload's replay, a history open: server.py
         // _broadcast_viewer_running) — not a repeated running status,
@@ -33006,6 +36787,11 @@
         }
         if (evTab) {
           evTab.statusKnown = true;
+          // A run this page saw start folds a phone's textbox while it
+          // runs; one it found going (`attached`) does not
+          // (syncMobileInputDrawer).
+          if (justStarted) evTab.foldOnPhone = true;
+          else if (!ev.running) evTab.foldOnPhone = false;
           // donelabel-coverage:start
           // The clock of the tab on screen is the surface's, stopped below.
           if (!ev.running && evTab.isRunning && evTab.id !== activeTabId) {
@@ -33022,8 +36808,8 @@
           // modelpick-coverage:end
         }
         // A visible CONTENT tab has no task of its own: the timer, the
-        // spinner and the task-info panel keep describing the chat tab
-        // the panel was lent to (chatTargetTabId). A status flip of
+        // spinner and the task update keep describing the chat tab
+        // it stands for (chatTargetTabId). A status flip of
         // THAT tab therefore applies here as if it were the active one
         // — otherwise a task ending behind a file view would leave the
         // clock ticking and the task update stale until
@@ -33067,6 +36853,11 @@
           // donelabel-coverage:end
         }
         if (ev.tabId === undefined || ev.tabId === activeTabId) {
+          // A run that starts in the chat on screen brings its own
+          // transcript (its `clear` follows): the Task Info line of
+          // the task before folds before the start has the run's
+          // first update asked for (syncMetaInfoRunning).
+          if (ev.running && !ev.attached && !isRunning) foldTaskInfo();
           setRunningState(ev.running);
           if (!ev.running) {
             const stTab = getTab(activeTabId);
@@ -33096,9 +36887,6 @@
         if (ev.running) switchToLatestRunningTab();
         // After the switch: the phone's composer follows the chat on screen.
         syncMobileInputDrawer();
-        // runstart-coverage:start
-        if (justStarted && evTab.id === activeTabId) showMetaSectionsForRun();
-        // runstart-coverage:end
         break;
       }
       case 'models':
@@ -33177,8 +36965,6 @@
           setLocalMachineName(ev.machine);
           renderChatMachine();
         }
-        // The OS user the daemon runs as: the strip under the Chats list.
-        if (typeof ev.user === 'string') setSidebarUser(ev.user);
         daemonOpensBrowser = ev.opensBrowser === true;
         applyLocalConfig(ev.config || {});
         // While the sheet shows another machine's settings, a later
@@ -33261,6 +37047,15 @@
         break;
       case 'officeLink':
         openOfficeTab(ev);
+        break;
+      case 'connectLink':
+        openConnectTab(ev);
+        break;
+      case 'connectSynced':
+        onConnectSynced(ev);
+        break;
+      case 'officeAiReply':
+        onOfficeAiReply(ev);
         break;
       case 'signin':
         // The brand's sign-in hook says the user is not logged in.
@@ -33359,6 +37154,9 @@
       case 'taskTags':
         showTaskTags(ev);
         break;
+      case 'taskBudget':
+        showTaskBudget(ev);
+        break;
       // The Schedule, Connectors, Skills · Extensions · Plugins, Spend and
       // Recommendations replies: only the one for the machine the
       // subpanels show is painted (panelReplyShown); a poll's answer
@@ -33378,7 +37176,7 @@
           ev.generation,
         );
         if (panelReplyShown(ev)) {
-          renderCronJobs(ev, saved);
+          showCronJobs(ev, saved);
           // An app's task channel is a job of this list: an action
           // that went through may have paused, resumed or removed it,
           // and the Connectors subpanel shows which apps have one.
@@ -33387,8 +37185,10 @@
         break;
       }
       // @@singularity:users-event@@
+      // @@singularity:user-key-events@@
+      // @@singularity:drive-home-event@@
       case 'machines':
-        // This daemon's registry is the list of the chat header's
+        // This daemon's registry is the list of the bottom strip's
         // drop-down; a forwarded reply is a registered machine's own
         // registry, which the drop-down does not list.
         if (ev.forwarded) break;
@@ -33399,6 +37199,11 @@
         // The registry is asked for with the subpanels' data, and
         // again at their every poll.
         ensureSidebarPanelsPoll();
+        break;
+      case 'machineLoad':
+        // The load of a machine whose row the Machines pane has
+        // unfolded: this daemon's, or a registered machine's (`machine`).
+        if (machinesPane) machinesPane.load(ev);
         break;
       case 'brandLogos':
         noteBrandLogos(ev);
@@ -33859,6 +37664,11 @@
           // run, neither opens anything the user asked for.
           clearTab.replayRequested = null;
           // landing-coverage:end
+          // Nor is a Trajectory line the reader opened in the replaced
+          // task open in the new one, whose transcript has asked for
+          // none of its events (goneOnToggle, loadGonePanels).
+          clearTab.goneOpen = '';
+          clearTab.goneAsked = false;
           // The run that took the task a history click scrolled to is
           // on (or another surface's run replaced the transcript).
           clearTab.continueTaskId = '';
@@ -33875,8 +37685,13 @@
         adoptBackendChat(clearTab, ev.chat_id);
         // A task update on screen is of the task this transcript
         // replaces, also where a content tab is shown in the chat's
-        // place.
-        if (clearTab && clearTab.id === metaInfoTabId) taskUpdateOnClear();
+        // place.  That task's Task Info line folds first: left open,
+        // it would have the poll that starts anew here ask for the
+        // task whose transcript comes, where the line stands folded.
+        if (clearTab && clearTab.id === metaInfoTabId) {
+          foldTaskInfo();
+          taskUpdateOnClear();
+        }
         const evTabId = ev.tabId;
         if (evTabId === undefined || evTabId === activeTabId) {
           // The replacement task's id comes with its first id-bearing
@@ -33919,6 +37734,9 @@
           clearTab.statusTokensText = '';
           clearTab.statusBudgetText = '';
           clearTab.statusStepsText = '';
+          // A file on screen may stand for this chat: its Max budget
+          // row is of no task until the new run names its own.
+          renderMetaBudget();
         }
         renderTabBar();
         break;
@@ -33935,9 +37753,18 @@
             swTabId === activeTabId ? currentTaskName : swTab.taskText;
           if ((swTask || '').trim()) break;
           if (swTabId === activeTabId) {
+            // The chat shows no task, before this reset and after it:
+            // the Task Info line that heads its welcome page is back
+            // as its reader holds it, open or folded, with the
+            // keyboard where it was.
+            const held = heldInTaskInfo();
+            parkTaskInfo();
+            const opened = taskInfoOpened;
             clearOutput();
             resetOutputState();
+            taskInfoOpened = opened;
             showWelcomeScreen();
+            if (held) held.focus({preventScroll: true});
           } else {
             forgetPendingFileLinks(swTabId);
             swTab.outputFragment = null;
@@ -34071,6 +37898,9 @@
         const freshOpen = !!teTab && replayAnswersRequest(teTab, ev);
         if (freshOpen) teTab.replayRequested = null;
         // landing-coverage:end
+        // Whether this is the task whose Trajectory line the reader
+        // opened for the events that had left the page.
+        const opened = !!teTab && takeGoneReload(teTab, ev);
         if (teTab) {
           teTab.statusKnown = true;
           teTab.replayPending = null;
@@ -34084,6 +37914,9 @@
           teTab.replayedAt = ++_subagentClock;
           settleLostPrompt(teTab, ev);
           notePromptsTaken(teTab, ev.promptsTaken);
+          // The task this transcript brings is not known to be of the
+          // run an amount was kept in.
+          tabBudgetAsks.delete(teTab.id);
         }
         adoptBackendChat(teTab, ev.chat_id);
         if (teTab && ev.task_id !== undefined && ev.task_id !== null) {
@@ -34092,9 +37925,18 @@
           askUnconfirmedSubagents(teTab, taskIdStr(ev.task_id));
           teTab.currentTaskId = ev.task_id;
           teTab.pendingTaskId = null;
+          // The progress block is of the task this replay brings: its
+          // last update on hand shows at once, and no other task's.
+          if (teTab.id === metaInfoTabId) showCachedTaskUpdate();
         }
         if (teTabId !== activeTabId) {
           if (!teTab) break;
+          // A Trajectory line opens under the reader's eyes alone: the
+          // tab comes back with its line folded.
+          teTab.goneOpen = '';
+          // An export that waited for this replay is of a screen the
+          // reader left: it is dropped (resumeHeldShare).
+          if (heldShare && heldShare.tabId === teTabId) setShareInFlight(false);
 
           const taskTitle = (ev.task || '').trim();
           if (taskTitle) {
@@ -34203,8 +38045,18 @@
           // transcript recomputed this tab's verdict, so the dot must
           // repaint even when no title change re-rendered the bar.
           renderTabBar();
+          // A file on screen may stand for this chat: its Max budget
+          // row is of the task and the settings this replay left the
+          // tab with.
+          renderMetaBudget();
           break;
         }
+        // Whether the transcript on screen is replaced by one of its
+        // own task: a reconnect's replay, or the task asked for again,
+        // whole (loadGonePanels).
+        const sameTask =
+          !!taskIdStr(ev.task_id) &&
+          taskIdStr(ev.task_id) === taskIdStr(currentTaskId);
         if (ev.task) {
           currentTaskName = ev.task;
           pendingTaskText = '';
@@ -34213,7 +38065,7 @@
           if (ev.task_id !== undefined) currentTaskId = ev.task_id;
           resetAdjacentState();
           setShownTask(ev.task);
-          if (welcome) welcome.style.display = 'none';
+          hideWelcome();
           updateActiveTabTitle(ev.task);
         } else if (ev.task_id !== undefined && ev.task_id !== null) {
           currentTaskId = ev.task_id;
@@ -34259,7 +38111,14 @@
         // repopulates the info block, so a previous task's settings
         // must not survive a replay that carries none.
         setTaskSettings(null);
-        replayTaskEvents(ev.events || [], freshOpen);
+        replayTaskEvents(ev.events || [], freshOpen, opened, sameTask);
+        // The reader opened the Trajectory line of this task, which
+        // came without what the line stands for (a reconnect's replay,
+        // one another page asked for): it is asked for, whole.
+        if (teTab && teTab.goneOpen) showGonePanels();
+        // An export held for the transcript this one replaced goes on
+        // with the new one, or ends with the panels it waited for.
+        resumeHeldShare(null, true);
         seekSoughtTask();
         // The replay recomputed the tab's verdict (hasRunTask /
         // lastTaskFailed in streamEnd); repaint the status icon.
@@ -34292,7 +38151,7 @@
           // tableak-coverage:end
           if (stt) {
             pendingTaskText = stt;
-            if (welcome) welcome.style.display = 'none';
+            hideWelcome();
             updateActiveTabTitle(stt);
           }
           // Neither the shown task nor its id or settings change here,
@@ -34476,7 +38335,7 @@
         }
         // chatsound-coverage:end
         // The task may have registered a machine (`/machine add`):
-        // the chat header's drop-down lists it (the report is cached
+        // the bottom strip's drop-down lists it (the report is cached
         // unless the registry changed).
         if (daemonConnected) api.getMachines();
         break;
@@ -34665,9 +38524,14 @@
         if (!TRANSCRIPT_EVENT_TYPES.has(t)) break;
         if (ev.tabId !== undefined && ev.tabId !== activeTabId) {
           const bgTab = findTabByEvt(ev);
-          if (bgTab && !isStaleAskAnswer(ev, bgTab))
-            processOutputEventForBgTab(ev, bgTab);
-          if (!isForActiveTab(ev)) break;
+          const ofBgTab = !!bgTab && !isStaleAskAnswer(ev, bgTab);
+          if (ofBgTab) processOutputEventForBgTab(ev, bgTab);
+          const shownToo = isForActiveTab(ev);
+          // The frame names the task that tab runs now: the tab moves
+          // on to it, as the one on screen does below.
+          if (ofBgTab && namesNextTaskOf(ev, bgTab))
+            adoptTabTask(bgTab, ev.taskId);
+          if (!shownToo) break;
         }
         // tableak-coverage:start
         // Streaming transcript events are always task-scoped, so one that
@@ -34700,19 +38564,26 @@
             !isAskAboutLoadedTask(ev, adoptTab) &&
             (String(adoptTab.currentTaskId) !== String(ev.taskId) ||
               currentTaskId === null)
-          ) {
-            adoptTab.currentTaskId = ev.taskId;
-            adoptTab.pendingTaskId = null;
-            currentTaskId = ev.taskId;
-            // The thread ends in the task that streams now: a run of
-            // several <task> blocks moves on from row to row with no
-            // `clear`, each row's events following the last one's.
-            newestLoadedTaskId = ev.taskId;
-            if (oldestLoadedTaskId === null || oldestLoadedTaskId === '')
-              oldestLoadedTaskId = ev.taskId;
-          }
+          )
+            adoptTabTask(adoptTab, ev.taskId);
         }
         if (isUsageOfAnotherTask(ev, getTab(activeTabId))) break;
+        // taskinfo-coverage:start
+        if (t === 'task_settings') {
+          // Settings name the task the tab runs now, new ones and ones
+          // published again alike.
+          adoptSettingsTask(ev);
+          // The settings of the task on screen, published again
+          // because its budget was changed while it runs: the Task
+          // Info rows and the Live card follow them.  Nothing arrived
+          // in the transcript, which stays where its reader has it,
+          // and rows lent to a neighbouring task stay that task's.
+          if (repeatsTaskSettings(ev.settings)) {
+            takePublishedSettings(activeTabId, ev.settings);
+            break;
+          }
+        }
+        // taskinfo-coverage:end
         processOutputEvent(ev);
         if (isActiveTabRunning()) showSpinner();
         break;
@@ -34750,6 +38621,10 @@
       stopping ? 'Stopping — waiting for the agent' : 'Stop agent',
     );
     // @@singularity:stop-onlooker@@
+    // The Max budget row goes by the same chat: the task it runs is
+    // the one whose budget the row shows and changes, unless another
+    // user shared the chat.
+    renderMetaBudget();
   }
 
   /**
@@ -34783,7 +38658,13 @@
    */
   function setTabRunning(tab, running) {
     tab.isRunning = running;
-    if (!running) tab.isStopping = false;
+    if (!running) {
+      tab.isStopping = false;
+      // An amount kept for the first task of the run (tabBudgetAsks)
+      // goes with the run: it is no change of the tab's next task, nor
+      // of the one found running when a lost machine is back.
+      tabBudgetAsks.delete(tab.id);
+    }
     if (tab.id === activeTabId) renderStopButton();
     // A content tab on screen stands for this chat: Stop is its.
     else if (tab.id === chatTargetTabId()) renderContentTabStop();
@@ -34813,7 +38694,7 @@
     }
     syncMetaInfoRunning(running);
     // The Chats list marks the running task of the chat on screen.
-    reportVisibleTask(metaShownSettings);
+    reportVisibleTask();
     sendBtn.style.display = 'flex';
     stopBtn.style.display = running ? 'flex' : 'none';
     renderStopButton();
@@ -35081,8 +38962,8 @@
    * The task panel of one task of the shared page: the same panel the
    * live thread opens every task with (createTaskPanel), plus an info
    * block with the task's settings. The live panel shows no settings
-   * (the Task Info panel carries them); the shared page has no such
-   * panel, so every exported task gets its own block below the text
+   * (the Task Info line carries them); the shared page has no such
+   * line, so every exported task gets its own block below the text
    * (main.css hides an empty one).
    *
    * @param {string} taskText The task's description text.
@@ -35116,7 +38997,9 @@
    * tasks are exported from their own persisted transcripts, so
    * keeping the splices would print them twice — and the tab's own
    * task panel, which shareTaskSection synthesizes with the task's
-   * settings.
+   * settings: the rows of the task's Task Info line, which goes too,
+   * as do the lines that follow it after a task that is over (the
+   * Timeline line, the Artifacts line: syncTaskInfo).
    *
    * What the live fan-out panels know of their calls (`_rpCallTs`,
    * `_rpDoneTs`, `_rpDeclaredTasks`, `_rpExpectedCount`,
@@ -35140,7 +39023,7 @@
     // edit that was not saved.
     const drop = live.querySelectorAll(
       '#welcome, #adjacent-loader, .adjacent-task, :scope > .task-panel, ' +
-        '.prompt-user, .steer-edit-box, .steer-edit-note',
+        ':scope > .chat-line, .prompt-user, .steer-edit-box, .steer-edit-note',
     );
     for (let i = 0; i < drop.length; i++) drop[i].remove();
     // An exported page asks the daemon nothing: no Edit, Force or Delete.
@@ -35236,7 +39119,10 @@
     }
 
     for (let at = 0; at < remaining.length;) {
-      const settings = taskSettingsFromEvents(remaining[at].events);
+      const settings = taskSettingsFromEvents(
+        remaining[at].events,
+        remaining[at].task_id,
+      );
       const p = rpPanelSpanningStart(
         panels,
         rpEventTs(settings ? settings.start_ts : 0),
@@ -35293,7 +39179,7 @@
     const section = shareTaskSection(
       sub.task,
       body,
-      taskSettingsFromEvents(sub.events),
+      taskSettingsFromEvents(sub.events, sid),
       shareTaskMetricsText(sub.events, sub.metrics),
       sentFilesFromEvents(sub.events),
     );
@@ -35339,28 +39225,48 @@
 
   // taskinfo-coverage:start
   /**
-   * The task_settings payload carried by *events*, or null. Feeds the
-   * exported task panels: a persisted task's settings ride in its
-   * event stream (broadcast live, or synthesized by the daemon for
-   * tasks that predate the event).
+   * The task_settings payload of task *taskId* carried by *events*,
+   * or null. Feeds the exported task panels: a persisted task's
+   * settings ride in its event stream (broadcast live, or synthesized
+   * by the daemon for tasks that predate the event).  A daemon
+   * publishes them again when the task's budget is changed while it
+   * runs: the last ones that name the task are the task's.  Those of
+   * a sub-agent in the stream name another task, wherever they stand.
+   * Settings that name no task (an older daemon's) are the task's
+   * when they are the first of the stream.  Without *taskId* the task
+   * is the one the first settings name.
    *
    * @param {Array<object>} events A task's replay events.
+   * @param {string|number} [taskId] The task's id, when it is known.
    * @returns {object|null} The settings payload.
    */
-  function taskSettingsFromEvents(events) {
-    const list = events || [];
-    for (let i = 0; i < list.length; i++) {
-      const e = list[i];
-      if (
-        e &&
-        e.type === 'task_settings' &&
-        e.settings &&
-        typeof e.settings === 'object'
-      ) {
-        return e.settings;
-      }
+  function taskSettingsFromEvents(events, taskId) {
+    let id = taskIdStr(taskId);
+    let settings = null;
+    let first = true;
+    for (const e of events || []) {
+      const s = e && e.type === 'task_settings' ? e.settings : null;
+      if (!s || typeof s !== 'object') continue;
+      const named = taskIdStr(s.task_id);
+      if (first && !id) id = named;
+      if (named ? named === id : first) settings = s;
+      first = false;
     }
-    return null;
+    return settings;
+  }
+
+  /**
+   * The settings on hand as those of the task on screen, for its
+   * section of a saved page: none while they still name the task
+   * before it (the tab runs a task whose settings have not come).
+   *
+   * @param {string} taskId The id of the task on screen, '' without one.
+   * @returns {object|null} A task_settings payload.
+   */
+  function liveTaskSettings(taskId) {
+    const s = currentTaskSettings;
+    const named = taskIdStr(s && s.task_id);
+    return taskId && named && named !== taskId ? null : s;
   }
   // taskinfo-coverage:end
 
@@ -35387,8 +39293,12 @@
    *
    * @param {Array<object>} tasks The chat's persisted tasks, oldest
    *     first, each {task, task_id, events, subagents}.
-   * @returns {string} The share page body's HTML, or '' when neither
-   *     the tasks nor the screen have anything to share.
+   * @returns {?string} The share page body's HTML, or '' when neither
+   *     the tasks nor the screen have anything to share; null, once
+   *     for a task, when the events of the running task on screen end
+   *     before a panel the screen still has with the daemon: the task
+   *     is marked `behind`, and the panels are the daemon's to send
+   *     (shareUnloadedPanels).
    */
   function buildShareableHtml(tasks) {
     // The module-level id, deliberately WITHOUT a tab-state fallback:
@@ -35417,17 +39327,29 @@
         const subs = Array.isArray(t.subagents) ? t.subagents : [];
         const byParent = shareSubagentsByParent(subs);
         let body;
-        let settings = taskSettingsFromEvents(t.events);
-        // The task on screen reports what the Task Info panel shows
+        let settings = taskSettingsFromEvents(t.events, tid);
+        // The task on screen reports what the Task Info line shows
         // for it (the tab's own figures, newer than the database's
         // for a running task); every other task reports its stream's.
         let metrics = shareTaskMetricsText(t.events, t.metrics);
         if (liveId && tid === liveId) {
           body = shareLiveTranscript();
-          fillUnloadedSharePanels(body, t.events);
+          // The events listed for a task that runs can end before a
+          // panel the screen was sent: a replay landed after they were
+          // read, or they are a row an older daemon writes behind its
+          // task (this one lists what the task recorded).  A task that
+          // ended is listed as the daemon has it for good.
+          if (
+            !fillUnloadedSharePanels(body, t.events) &&
+            isRunning &&
+            !t.behind
+          ) {
+            t.behind = true;
+            return null;
+          }
           fillUnloadedReplayImages(body, tid, t.events);
           liveUsed = true;
-          if (!settings) settings = currentTaskSettings;
+          if (!settings) settings = liveTaskSettings(tid);
           metrics = liveTaskMetricsText();
         } else {
           body = replayDetachedTranscript(t.events || [], activeTabId);
@@ -35478,7 +39400,7 @@
             shareTaskSection(
               currentTaskName,
               live,
-              currentTaskSettings,
+              liveTaskSettings(liveId),
               liveTaskMetricsText(),
             ),
           );
@@ -35535,6 +39457,87 @@
   }
 
   /**
+   * Start the export of the chat on screen (the Share button's
+   * click), or start it again: ask the daemon for what the page is
+   * made of besides the screen, the chat's persisted tasks or, on a
+   * sub-agent's tab, its task's own sub-agents.  The answer
+   * (`share_tasks`) brings the export to sendShareExport.
+   *
+   * The screen is copied into the page, so it is whole first: while
+   * it has gone panels (compact mode) the export is held here, the
+   * task is asked for again, whole (loadGonePanels), and its replay
+   * starts the export again (resumeHeldShare).  Nothing leaves the
+   * page until the export ends (compactSweep).  The tasks are thus
+   * read after the screen was: they hold every event it was sent.
+   *
+   * @param {boolean} [clicked] Whether the reader's click starts the
+   *   export: a click asks for the task whatever was asked before it
+   *   (the answer may never have come), as one on the Trajectory line
+   *   does (goneOnToggle).  An export that starts again asks once
+   *   for the transcript on screen (`goneAsked`).
+   */
+  function startShareExport(clicked) {
+    const tab = getTab(activeTabId);
+    if (O.querySelector(GONE_PANELS)) {
+      heldShare = {
+        tabId: activeTabId,
+        chatId: shareChatIdOf(tab),
+        waits: [],
+        start: true,
+      };
+      if (clicked || !tab.goneAsked) loadGonePanels();
+      return;
+    }
+    heldShare = null;
+    if (tab && tab.isSubagentTab) {
+      // A sub-agent tab shows one fan-out worker's transcript,
+      // not the chat: its rows are deliberately absent from the
+      // chat's task list, so it exports its own screen — under
+      // its own file name, never over the parent chat's page.
+      // Its OWN fan-outs' transcripts must still ride along, so
+      // the daemon is asked for this one task's sub-agents first
+      // (the taskId narrows the reply to it); without a task id
+      // there is nothing to look up and the screen exports alone.
+      const subTaskId =
+        tab.currentTaskId === undefined || tab.currentTaskId === null
+          ? ''
+          : String(tab.currentTaskId);
+      if (subTaskId) {
+        shareAsked = {
+          tabId: activeTabId,
+          chatId: shareChatIdOf(tab),
+          token: genTabId(),
+        };
+        api.shareChatTasks(
+          onMachine(
+            {...shareAsked, taskId: subTaskId},
+            tabBoundMachine(activeTabId),
+          ),
+        );
+      } else {
+        sendShareExport(shareChatIdOf(tab), [], false);
+      }
+      return;
+    }
+    // The page must show ALL tasks of the chat, and after a
+    // reload the DOM holds only the one task the session replay
+    // repainted — so the daemon is asked for every persisted
+    // transcript of the chat first; the export is assembled in
+    // the `share_tasks` reply handler.  A chat bound to a machine
+    // ran there: its history is that machine's, so the request is
+    // stamped with the binding (not with a pick for the next task,
+    // which has run nothing yet) and the daemon forwards it.
+    shareAsked = {
+      tabId: activeTabId,
+      chatId: shareChatIdOf(tab),
+      token: genTabId(),
+    };
+    api.shareChatTasks(
+      onMachine({...shareAsked}, tabBoundMachine(activeTabId)),
+    );
+  }
+
+  /**
    * Assemble the shared page's body from *tasks* plus the screen and
    * hand it to the daemon as a `shareChat` command — the shared tail
    * of the two export triggers (the `share_tasks` reply for a chat
@@ -35543,13 +39546,22 @@
    *
    * The export waits while the screen it copies has panels still with
    * the daemon (shareUnloadedPanels): each is asked for, and the
-   * answers bring the export back here (resumeHeldShare).
+   * answers bring the export back here (resumeHeldShare).  A screen
+   * that has gone panels (a replay for compact mode landed since the
+   * export started, or the export had been given up and nothing kept
+   * the events on the page) is no screen to copy: the export starts
+   * again (startShareExport), in flight.
    *
    * @param {string} chatId The chat id naming the page's file.
    * @param {Array<object>} tasks The chat's persisted tasks.
    * @param {boolean} truncated Whether the daemon dropped old tasks.
    */
   function sendShareExport(chatId, tasks, truncated) {
+    if (O.querySelector(GONE_PANELS)) {
+      if (!shareInFlight) setShareInFlight(true);
+      startShareExport();
+      return;
+    }
     const waits = shareUnloadedPanels(tasks);
     if (waits.length) {
       heldShare = {tabId: activeTabId, chatId, tasks, truncated, waits};
@@ -35559,6 +39571,10 @@
     heldShare = null;
     const tab = getTab(activeTabId);
     const htmlStr = buildShareableHtml(tasks);
+    if (htmlStr === null) {
+      sendShareExport(chatId, tasks, truncated);
+      return;
+    }
     if (!htmlStr) {
       notifyShareFailed('the chat is empty');
       flashShareBtn(false);
@@ -35590,11 +39606,15 @@
   // last one (`share_tasks`, then `share_done`) would serialize and write
   // the same page twice.  `shareInFlight` holds a failsafe timer so a
   // reply that never comes cannot wedge the button; every end of an
-  // export reaches flashShareBtn, which clears it.
+  // export reaches flashShareBtn, which clears it.  While it is set
+  // nothing leaves the transcript on screen (compactSweep); what it
+  // kept there leaves when the export ends.
   let shareInFlight = null;
-  // The export sendShareExport holds until the transcript on screen is
-  // loaded, with the panels it waits for (`waits`); dropped whenever
-  // an export starts or ends, the failsafe's end included.
+  // The export that is held until the transcript on screen is loaded:
+  // at its start (`start`), until the replay that brings the task back
+  // whole (startShareExport); or with its tasks, for the panels it
+  // waits for (`waits`, sendShareExport).  Dropped whenever an export
+  // starts or ends, the failsafe's end included.
   let heldShare = null;
   // The write (`shareChat`) of the newest export, as `{token, tabId,
   // chatId}`, until the `share_done` echoing its token is taken.
@@ -35608,6 +39628,7 @@
   // export starts or ends.
   let shareAsked = null;
   function setShareInFlight(pending) {
+    const ended = !!shareInFlight && !pending;
     if (shareInFlight) clearTimeout(shareInFlight);
     heldShare = null;
     shareAsked = null;
@@ -35615,6 +39636,7 @@
     shareInFlight = pending
       ? setTimeout(setShareInFlight, 120000, false)
       : null;
+    if (ended) syncCompactMode();
   }
 
   // One tracked timer: a bare setTimeout let an earlier flash's stale
@@ -35963,7 +39985,7 @@
           container.appendChild(mkFollowupBar(ev.text, onClick));
           return;
         }
-        // The three events of a lazily loaded transcript's own (see
+        // The four events of a lazily loaded transcript's own (see
         // server/lazy_replay.py).
         if (t === 'lazy_steps') {
           // The whole transcript's step count: the events sent do not
@@ -35975,8 +39997,16 @@
           applyLazyGap(ctx, ev, rWorkDir, ownerTabId);
           return;
         }
+        if (t === 'lazy_gone') {
+          appendGonePanels(container, ev);
+          return;
+        }
         if (t === 'trajectory') {
           container.appendChild(lazyTrajectoryPanel(ev, rWorkDir));
+          // The pictures the panel holds are for the Artifacts line
+          // of the transcript on screen, as one a result shows is
+          // (appendResultImages).
+          if (container === O) syncCompactArtifacts();
           return;
         }
         const where = streamBegin(ctx, ev);
@@ -36063,15 +40093,33 @@
    * asked for (`freshOpen`: a history click, a deferred replay, a
    * sub-agent tab) opens a chat or task and lands afresh
    * (landOpenedTranscript), as does a replay into an empty or
-   * bottom-pinned transcript.
+   * bottom-pinned transcript.  With *opened*, the transcript is of
+   * the task whose Trajectory line the reader opened for the events
+   * that had left the page: sent whole, it has the line open
+   * (openReplayedTrajectory).  With
+   * *sameTask*, the transcript is of the task the one on screen is
+   * of: the lines of the chat (Task Info, Timeline, Artifacts) come
+   * back as the reader left them, open or folded.
    */
-  function replayTaskEvents(events, freshOpen) {
+  function replayTaskEvents(events, freshOpen, opened, sameTask) {
     const keepScroll =
       !freshOpen &&
       userScrollLock &&
       Array.from(O.children).some(el => el !== welcome);
     const keptScrollTop = O.scrollTop;
+    // The lines of the chat leave the transcript that goes, each
+    // saying how its reader left it (clearOutput forgets that).
+    dropCompactTimeline();
+    dropCompactArtifacts();
+    parkTaskInfo();
+    const lines = [
+      compactTimelineOpened,
+      compactArtifactsOpened,
+      taskInfoOpened,
+    ];
     clearOutput();
+    if (sameTask)
+      [compactTimelineOpened, compactArtifactsOpened, taskInfoOpened] = lines;
     resetOutputState();
     clearUsageMetrics();
     // The replayed transcript opens with its task's text; a neighbour
@@ -36089,6 +40137,10 @@
     // beside them.
     saveLiveStreamCtx(rCtx);
     if (rCtx.stepCount > 0) updateStepCount(rCtx.stepCount);
+    // The line opens over the task sent whole: one sent without the
+    // events the line stands for is asked for them (showGonePanels).
+    if (opened && !O.querySelector(':scope > [data-gone]'))
+      openReplayedTrajectory();
     // A running task's replay left its panels in the open: compact
     // mode folds them as it folds the live stream's.
     syncCompactMode();
@@ -36428,14 +40480,15 @@
   let autocommitTabId = '';
 
   /**
-   * Show on a button of the task-info strip whether its request is in
-   * flight: disabled and pulsing under the name *busy*, or ready under
-   * *idle*.  The name is the button's tooltip and accessible name.  A
-   * greyed-out button must say why, and a disabled button may get no
+   * Show on a repository line of the "..." menu (Git commit, Create
+   * pull request) whether its request is in flight: disabled and
+   * pulsing under the name *busy*, or ready under *idle*.  The name
+   * is the line's text, tooltip and accessible name.  A greyed-out
+   * line must say why, and a disabled button may get no
    * pointer events, which the page's own tooltip opens on: while
    * disabled it carries the reason as the browser's tooltip too.
    *
-   * @param {Element} btn The strip button.
+   * @param {Element} btn The menu line, with its `.more-item-label`.
    * @param {boolean} pending Whether the request is in flight.
    * @param {string} idle The button's name while ready.
    * @param {string} busy Its name while the request runs.
@@ -36446,6 +40499,7 @@
     btn.classList.toggle('is-busy', pending);
     btn.dataset.tooltip = label;
     btn.setAttribute('aria-label', label);
+    btn.querySelector('.more-item-label').textContent = label;
     if (pending) btn.title = busy;
     else btn.removeAttribute('title');
   }
@@ -36483,7 +40537,7 @@
     if (settingsPanel && settingsPanel.classList.contains('open')) {
       closeSettingsPanel();
     }
-    // The machine and folder the chat header's drop-down shows for the
+    // The machine and folder the bottom strip's drop-down shows for the
     // tab: a tab picked onto a registered machine commits that
     // machine's folder (the daemon forwards the command there), any
     // other this daemon's.
@@ -36525,7 +40579,7 @@
   /**
    * Ask the daemon to push the branch of the chat's folder and open a
    * pull request for it (createPrAction), on the machine and in the
-   * folder the chat header shows for the chat, as Git commit does.
+   * folder the bottom strip shows for the chat, as Git commit does.
    * The daemon reports progress in a toast and ends with `pr_done`.
    */
   function triggerCreatePr() {
@@ -36681,6 +40735,10 @@
       syncClearBtn();
       autosizeComposer();
     }
+    // Nor did a restoreTab show the boot tab's welcome page
+    // (showWelcomeScreen): the Task Info line of a chat with no task
+    // yet is stood at its head here.
+    syncTaskInfo();
     // `ready` makes the daemon answer with configData, the models, the
     // input history, the custom models and the SEA commands
     // (web_server._handle_ready), so none of them is requested here.
@@ -36860,53 +40918,7 @@
             return;
           }
         }
-        const tab = getTab(activeTabId);
-        if (tab && tab.isSubagentTab) {
-          // A sub-agent tab shows one fan-out worker's transcript,
-          // not the chat: its rows are deliberately absent from the
-          // chat's task list, so it exports its own screen — under
-          // its own file name, never over the parent chat's page.
-          // Its OWN fan-outs' transcripts must still ride along, so
-          // the daemon is asked for this one task's sub-agents first
-          // (the taskId narrows the reply to it); without a task id
-          // there is nothing to look up and the screen exports alone.
-          const subTaskId =
-            tab.currentTaskId === undefined || tab.currentTaskId === null
-              ? ''
-              : String(tab.currentTaskId);
-          if (subTaskId) {
-            shareAsked = {
-              tabId: activeTabId,
-              chatId: shareChatIdOf(tab),
-              token: genTabId(),
-            };
-            api.shareChatTasks(
-              onMachine(
-                {...shareAsked, taskId: subTaskId},
-                tabBoundMachine(activeTabId),
-              ),
-            );
-          } else {
-            sendShareExport(shareChatIdOf(tab), [], false);
-          }
-          return;
-        }
-        // The page must show ALL tasks of the chat, and after a
-        // reload the DOM holds only the one task the session replay
-        // repainted — so the daemon is asked for every persisted
-        // transcript of the chat first; the export is assembled in
-        // the `share_tasks` reply handler.  A chat bound to a machine
-        // ran there: its history is that machine's, so the request is
-        // stamped with the binding (not with a pick for the next task,
-        // which has run nothing yet) and the daemon forwards it.
-        shareAsked = {
-          tabId: activeTabId,
-          chatId: shareChatIdOf(tab),
-          token: genTabId(),
-        };
-        api.shareChatTasks(
-          onMachine({...shareAsked}, tabBoundMachine(activeTabId)),
-        );
+        startShareExport(true);
       });
     }
     uploadBtn.addEventListener('click', () => {
@@ -37130,9 +41142,6 @@
     });
     function openHistorySidebar() {
       sidebar.classList.add('open');
-      if (!document.body.classList.contains('remote-desktop')) {
-        sidebarOverlay.classList.add('open');
-      }
       paintCachedHistory();
       requestHistoryFromStart();
       // The drawer may have missed task news while closed.
@@ -37202,9 +41211,9 @@
         }
       });
     }
-    // The rows over the Chats list and the strip under it, then the
-    // tiles of the task-info panel's Apps tab and the strip under that
-    // panel.
+    // The rows over the Chats list, the strip at the bottom of the
+    // side panel, the tiles of that panel's Apps tab, then the
+    // repository lines of the "..." menu.
     bindButton('new-chat-row', onNewChatRowClick);
     bindButton('settings-row', onSettingsRowClick);
     bindButton('theme-btn', toggleRemoteTheme);
@@ -37216,13 +41225,13 @@
     bindButton('terminal-btn', onTerminalClick);
     bindButton('browser-btn', onBrowserClick);
     bindButton('office-btn', onOfficeClick);
+    bindButton('connect-btn', onConnectClick);
     // @@singularity:view-button-bind@@
     bindButton('autocommit-btn', triggerManualGitCommit);
     bindButton('create-pr-btn', triggerCreatePr);
     sidebarClose.addEventListener('click', () => closeSidebar(true));
-    sidebarOverlay.addEventListener('click', closeSidebar);
     // The mobile task-info drawer (remote < 900px): toggled from the
-    // tab bar, dismissed by its close button or the backdrop.
+    // composer's footer, dismissed by its close button.
     if (metaDrawerBtn) {
       metaDrawerBtn.addEventListener('click', () => {
         setMetaDrawerOpen(!(metaPanel && metaPanel.classList.contains('open')));
@@ -37232,17 +41241,14 @@
       // The drawer's close button (the docked desktop panel has none).
       metaCloseBtn.addEventListener('click', () => setMetaDrawerOpen(false));
     }
-    if (metaOverlay) {
-      metaOverlay.addEventListener('click', () => setMetaDrawerOpen(false));
-    }
     /**
      * Escape closes the topmost open popup, and only that one.  This
      * runs in the bubble phase, after every control that answers
-     * Escape itself (a rename box, an inline confirm, a dialog toast,
-     * the sheets' capture-phase onSheetEscape) has prevented the
+     * Escape itself (a rename box, an inline confirm, a question asked
+     * in place, the sheets' capture-phase onSheetEscape) has prevented the
      * default or stopped the event; then the first open one of a
      * popover, a question or a help unfolded in Settings, the "..."
-     * menu, the phone layout's Task Info drawer (the docked desktop
+     * menu, the phone layout's side panel drawer (the docked desktop
      * panel never carries `open`) and the Chats drawer closes.  A
      * panel that fills the window lies over the drawers: the key is
      * left to it then (media/panelExpand.js closes it, after this
@@ -37288,18 +41294,18 @@
       e.preventDefault();
     }
     document.addEventListener('keydown', onPopupEscape);
-    // ---- The phone layout's four screens, swiped left and right ------
+    // ---- The phone layout's four cards, swiped left and right --------
     //
     // Below the desktop breakpoint the remote page's four side-by-side
-    // panes become four screens in the same left-to-right order: the
-    // chats (the history drawer), the chat, the open file (a content
-    // tab shown in place of the chat) and the task info (the right
-    // drawer).  A swipe moves one screen in the finger's direction; the
-    // file screen is skipped while no content tab is open, and a swipe
-    // back from it returns to the chat it was reached from.  The screen
-    // on view is read from the drawers and the active tab, so the
-    // buttons that open the drawers and the tab strip stay in step
-    // with the gesture.
+    // panes become four cards that each fill the screen, in the same
+    // left-to-right order: the chats (the history drawer), the chat,
+    // the open file (a content tab shown in place of the chat) and the
+    // task info (the right drawer).  A swipe turns one card in the
+    // finger's direction; the file is skipped while no content tab is
+    // open, and a swipe back from it returns to the chat it was reached
+    // from.  The card on view (its screen, below) is read from the
+    // drawers and the active tab, so the buttons that open the drawers
+    // and the tab strip stay in step with the gesture.
     const SCREEN_CHATS = 0;
     const SCREEN_CHAT = 1;
     const SCREEN_FILE = 2;
@@ -37384,12 +41390,179 @@
         }
         return;
       }
+      turnCard(direction);
+    }
+
+    // mobilecards-coverage:start
+    // ---- The cards follow the finger, and turn -----------------------
+    //
+    // The two drawers are layers over the chat (main.css,
+    // remote-codex.css): the one a finger brings in, or takes away,
+    // moves along with the finger.  The chat and the file share one
+    // place in the page, so the one that is not on view has nothing to
+    // move: #card-cover stands in for it, a card with its name that
+    // comes in over the one on view and gives way to it once it covers
+    // the screen.
+    //
+    // cardDrag is the card that follows a finger now and how far that
+    // finger is along (px, negative: to the left); cardTurn the turn
+    // between the chat and the file that the cover is coming in for.
+    const cardCover = document.getElementById('card-cover');
+    let cardDrag = null;
+    let cardTurn = null;
+
+    /** The screen a swipe in *direction* ('left' / 'right') turns to
+     *  from the one on view, skipping the file while no content tab is
+     *  open; null when there is none that way. */
+    function nextMobileScreen(direction) {
       const step = direction === 'left' ? 1 : -1;
       let next = mobileScreen() + step;
       if (next === SCREEN_FILE && !mobileFileTab()) next += step;
-      if (next < SCREEN_CHATS || next > SCREEN_INFO) return;
-      showMobileScreen(next);
+      return next < SCREEN_CHATS || next > SCREEN_INFO ? null : next;
     }
+
+    /** The card that moves in a turn from *screen* to *next*, and
+     *  where it rests before that turn, in % of the screen's width
+     *  away from its place on view: a drawer that is on view (0)
+     *  leaves; otherwise a drawer, or the cover for the chat or the
+     *  file, comes in from its side (-100: the left one). */
+    function movingCard(screen, next) {
+      if (screen === SCREEN_CHATS) return {el: sidebar, rest: 0};
+      if (screen === SCREEN_INFO) return {el: metaPanel, rest: 0};
+      if (next === SCREEN_CHATS) return {el: sidebar, rest: -100};
+      if (next === SCREEN_INFO) return {el: metaPanel, rest: 100};
+      return {el: cardCover, rest: next > screen ? 100 : -100};
+    }
+
+    /** Hold *card* (see movingCard), which turns to the screen *next*,
+     *  *dx* px along from where it rests: it is the card that follows
+     *  the finger until dropCard().  The cover is first named after
+     *  the chat or the file it stands in for, and put on its side. */
+    function holdCard(card, next, dx) {
+      if (!cardDrag || cardDrag.el !== card.el) {
+        dropCard();
+        if (card.el === cardCover) {
+          const tab =
+            next === SCREEN_FILE ? mobileFileTab() : getTab(chatTabIdForHost());
+          cardCover.textContent = tab ? tabLabel(tab) : '';
+          cardCover.className = card.rest < 0 ? 'from-left' : '';
+        }
+      }
+      cardDrag = {el: card.el, dx};
+      card.el.classList.add('card-dragged');
+      card.el.style.transform = `translateX(calc(${card.rest}% + ${dx}px))`;
+    }
+
+    /** Let go of the card that follows the finger, if any: it slides
+     *  to where its state puts it. */
+    function dropCard() {
+      if (!cardDrag) return;
+      cardDrag.el.classList.remove('card-dragged');
+      cardDrag.el.style.transform = '';
+      cardDrag = null;
+    }
+
+    /** Whether the page is zoomed in: it pans under a finger then.
+     *  (A preview cannot tell: its own viewport is never zoomed.) */
+    function pageZoomedIn() {
+      const view = window.visualViewport;
+      return Boolean(view && view.scale > 1);
+    }
+
+    /** A finger drags sideways, *dx* px past where its drag began
+     *  (MobileSwipe's onDrag): the card a swipe that way would turn
+     *  moves along with it, no further than the screen is wide.  A
+     *  drag on a page that is zoomed in, or one that began where a
+     *  swipe does not count (an open sheet, a streamed page), moves
+     *  none.  *e* is the move's event (none for a drag in a preview
+     *  iframe). */
+    function onCardDrag(dx, e) {
+      if (splitLayout() || pageZoomedIn()) return;
+      if (e && (inOpenPanel(e.target) || streamedPageAt(e.target))) return;
+      finishCardTurn();
+      const next = dx ? nextMobileScreen(dx < 0 ? 'left' : 'right') : null;
+      if (next === null) {
+        dropCard();
+        return;
+      }
+      const width = window.innerWidth;
+      holdCard(
+        movingCard(mobileScreen(), next),
+        next,
+        Math.max(-width, Math.min(width, dx)),
+      );
+    }
+
+    /** That drag is over (MobileSwipe's onDragEnd).  A swipe has
+     *  turned its card by now.  Otherwise a finger that lifted
+     *  (*lifted*) with the card past the middle of the screen turns
+     *  it as a swipe does, and a card left short of the middle, or
+     *  one whose touch was something else, goes back. */
+    function onCardDragEnd(lifted) {
+      if (!cardDrag) return;
+      const dx = cardDrag.dx;
+      if (lifted && Math.abs(dx) > window.innerWidth / 2) {
+        turnCard(dx < 0 ? 'left' : 'right');
+      } else {
+        dropCard();
+      }
+    }
+
+    /** Turn one card along in *direction* ('left' / 'right'), if
+     *  there is one that way.  A drawer slides from where the finger
+     *  left it; the chat and the file change under the cover. */
+    function turnCard(direction) {
+      finishCardTurn();
+      const screen = mobileScreen();
+      const next = nextMobileScreen(direction);
+      if (next !== null) {
+        // The file that fills the window (media/panelExpand.js) lies
+        // over the drawers and the cover: it gives the window back to
+        // the card that comes.
+        if (window.PanelExpand) window.PanelExpand.close(contentPane);
+        const card = movingCard(screen, next);
+        if (card.el === cardCover) coverTurn(card, next);
+        else showMobileScreen(next);
+      }
+      dropCard();
+    }
+
+    /** Turn between the chat and the file: the cover *card* slides in
+     *  over the one on view, from where the finger left it, or from
+     *  its edge of the screen when no finger brought it, and the
+     *  screen *next* is shown under it once it is in: at once where
+     *  nothing slides (reduced motion). */
+    function coverTurn(card, next) {
+      if (!cardDrag || cardDrag.el !== cardCover) {
+        holdCard(card, next, 0);
+        // The slide starts from there, not from where the cover was
+        // left the last time.
+        void cardCover.offsetWidth;
+      }
+      cardCover.classList.add('turning');
+      dropCard();
+      const seconds = parseFloat(
+        window.getComputedStyle(cardCover).transitionDuration,
+      );
+      cardTurn = {next, timer: 0};
+      if (seconds > 0) {
+        cardTurn.timer = setTimeout(finishCardTurn, seconds * 1000);
+      } else {
+        finishCardTurn();
+      }
+    }
+
+    /** End the turn the cover came in for, if one is under way: its
+     *  screen is shown, and the cover fades over it. */
+    function finishCardTurn() {
+      if (!cardTurn) return;
+      clearTimeout(cardTurn.timer);
+      const next = cardTurn.next;
+      cardTurn = null;
+      if (!splitLayout()) showMobileScreen(next);
+      cardCover.className = 'leaving';
+    }
+    // mobilecards-coverage:end
 
     /** The sideways scroll offsets of the open Monaco editors: an
      *  editor scrolls through transforms, so mobileSwipe.js cannot tell
@@ -37420,13 +41593,25 @@
       return Boolean(frame && win && frame.contentWindow === win);
     }
 
-    /** A swipe reported by the preview iframe (withMobileSwipe). */
+    // mobilecards-coverage:start
+    /** A swipe, a drag or the end of a drag reported by the preview
+     *  iframe (withMobileSwipe). */
     function onPreviewSwipeMessage(e) {
-      const direction = e.data && e.data.kissMobileSwipe;
-      if (direction !== 'left' && direction !== 'right') return;
+      const data = e.data || {};
+      const direction = data.kissMobileSwipe;
+      const swiped = direction === 'left' || direction === 'right';
+      const dragged = Number.isFinite(data.kissMobileDrag);
+      const ended = typeof data.kissMobileDragEnd === 'boolean';
+      if (!swiped && !dragged && !ended) return;
       if (!isShownPreviewWindow(e.source)) return;
-      onMobileSwipe(direction);
+      if (swiped) onMobileSwipe(direction);
+      else if (ended) onCardDragEnd(data.kissMobileDragEnd);
+      // While the cover comes in over the preview its drags move no
+      // card: the first would end that turn and hide the preview, and
+      // what its finger did after that would no longer count.
+      else if (!cardTurn) onCardDrag(data.kissMobileDrag);
     }
+    // mobilecards-coverage:end
 
     if (window.MobileSwipe) {
       // What keeps the touches that begin on it.  The composer has its
@@ -37438,8 +41623,16 @@
       window.MobileSwipe.install(document, onMobileSwipe, {
         ignore: ownTouches.join(', '),
         scrollPositions: editorScrollLefts,
+        onDrag: onCardDrag,
+        onDragEnd: onCardDragEnd,
       });
       window.addEventListener('message', onPreviewSwipeMessage);
+      // A drag in a preview that goes away under the finger never
+      // ends: the next touch on the page lets its card go.
+      document.addEventListener('touchstart', dropCard, {
+        capture: true,
+        passive: true,
+      });
     }
     // ---- The swipe hint ----------------------------------------------
     //
@@ -37476,7 +41669,7 @@
         title: 'Swipe to see the other panels',
         message:
           'Swipe left or right across the middle of the screen to move ' +
-          'between the chat history, the chat, the open files, and the task info.',
+          'between the chat history, the chat, the open files, and the side panel.',
         dontShowAgain: true,
         onDontShowAgain: dismissSwipeHint,
       });
@@ -37493,21 +41686,21 @@
         const wasDesktop = document.body.classList.contains('remote-desktop');
         if (desktopMq.matches) {
           document.body.classList.add('remote-desktop');
+          // The desktop has no cards: one that a finger holds is let go.
+          dropCard();
           // Desktop docks the task-info panel permanently; the mobile
-          // drawer state (and its backdrop) must not linger under it.
+          // drawer state must not linger under it.
           setMetaDrawerOpen(false);
           if (!sidebar.classList.contains('open')) {
             sidebar.classList.add('open');
             paintCachedHistory();
             requestHistoryFromStart();
           }
-          sidebarOverlay.classList.remove('open');
           // The docked panel's Explorer and Source Control load now.
           refreshSidebarDataViews(false);
         } else {
           document.body.classList.remove('remote-desktop');
           sidebar.classList.remove('open');
-          sidebarOverlay.classList.remove('open');
           // The task-info panel is a drawer again: it starts closed
           // (and inert, so its off-screen close button leaves the tab
           // order — setMetaDrawerOpen re-checks the body class).
@@ -37574,6 +41767,7 @@
         // to save on close.
         if (e.target.closest('#tunnel-controls')) return;
         // @@singularity:settings-edit-allowed-users@@
+        // @@singularity:settings-edit-user-key@@
         // The field now holds the user's own value.
         if (e.target && e.target.id) settingsEditedFields.add(e.target.id);
         if (e.target && e.target.id === 'cfg-max-budget') syncMaxBudgetNote();
@@ -37635,12 +41829,13 @@
       requestHistory();
     });
     wireSearchClear(historySearch, historySearchClear);
-    // The Chats row's refresh button reloads the whole app page: the
-    // browser's reload, reachable from inside the standalone app window
-    // (which has no address bar) and the phone's home-screen app.
-    const chatsRefreshBtn = document.getElementById('chats-refresh-btn');
-    if (chatsRefreshBtn) {
-      chatsRefreshBtn.addEventListener('click', () => {
+    // The refresh button of the task-info panel's strip reloads the
+    // whole app page: the browser's reload, reachable from inside the
+    // standalone app window (which has no address bar) and the phone's
+    // home-screen app.
+    const appRefreshBtn = document.getElementById('app-refresh-btn');
+    if (appRefreshBtn) {
+      appRefreshBtn.addEventListener('click', () => {
         window.location.reload();
       });
     }
@@ -37757,11 +41952,14 @@
     // a tool's output, ...) never navigates this page: in the
     // standalone app window it opens in the user's default browser
     // (the daemon runs on this machine and opens it), everywhere else
-    // in a new browser tab.
+    // in a new browser tab.  A link marked data-native-link (a sign-in
+    // card's page) is left to the browser outside the app window: iOS
+    // Safari drops the window.open of a click handler.
     document.addEventListener('click', e => {
       if (e.defaultPrevented || e.button !== 0) return;
       const a = e.target.closest('a[href]');
       if (!a || a.hasAttribute('download')) return;
+      if (a.hasAttribute('data-native-link') && !inAppWindow()) return;
       const url = a.href;
       if (!/^https?:\/\//i.test(url)) return;
       e.preventDefault();
@@ -37784,38 +41982,15 @@
       }
     });
 
-    if (inputContainer) {
-      inputContainer.addEventListener('dragover', e => {
-        // A chat dragged in the Chats list is no file: it is not
-        // dropped here (onHistoryDragOver).
-        if (historyChatDrag) return;
-        e.preventDefault();
-        e.stopPropagation();
-        // @@singularity:drop-read-only-1@@
-        inputContainer.classList.add('drag-over');
-      });
-      inputContainer.addEventListener('dragleave', e => {
-        e.preventDefault();
-        e.stopPropagation();
-        inputContainer.classList.remove('drag-over');
-      });
-      inputContainer.addEventListener('drop', e => {
-        e.preventDefault();
-        e.stopPropagation();
-        inputContainer.classList.remove('drag-over');
-        // Files dropped from the OS attach like pasted ones; on a file
-        // view (the button row stays up there), to the chat it stands
-        // for.
-        const files = e.dataTransfer && e.dataTransfer.files;
-        if (!files) return;
-        const chat = getTab(chatTargetTabId());
-        // @@singularity:drop-read-only-2@@
-        Array.from(files).forEach(file => {
-          if (isAttachableFile(file)) readFileAsAttachment(file, chat);
-        });
-      });
-    }
+    // What is dragged into the chat, and what of the page can be
+    // dragged (media/dragDrop.js; a page without it drags nothing).
+    if (window.KissDrag && inputContainer) wireDragAndDrop();
 
+    // The bridges of a preview hand over their ports.
+    window.addEventListener('message', onPreviewHello);
+
+    window.addEventListener('message', onOfficeAiMessage);
+    window.addEventListener('message', onConnectMessage);
     window.addEventListener('message', event => {
       // Daemon frames are re-dispatched by transport.js as synthetic
       // MessageEvents (no source window).  A message from ANOTHER
@@ -37946,9 +42121,9 @@
   }
 
   /**
-   * True for files the chat accepts: images (whatever the camera called them)
-   * and PDFs.  Used by the paste and drag-and-drop handlers, which see files
-   * whose `type` iOS and macOS sometimes leave empty.
+   * True for the files a paste attaches: images (whatever the camera called
+   * them) and PDFs.  The paste handler sees files whose `type` iOS and macOS
+   * sometimes leave empty.
    */
   function isAttachableFile(file) {
     const mime = attachMimeOf(file);
@@ -38142,19 +42317,39 @@
    * reported through the same error chip as a failed conversion, so the
    * send waiting in attachmentsReady() is released instead of latched.
    *
+   * A file that is on its way (`arriving`: one dragged from the
+   * Explorer is fetched from the daemon, a picture of a page from its
+   * address) is waited for first; where it is on its machine (`path`,
+   * `machine`) stays with the slot, for the daemon to name to the
+   * agent (wireAttachment).  A file that went into the message another
+   * way meanwhile (the path of one too large to attach) has said so
+   * itself: its slot goes without an error chip (`told`).
+   *
    * Args:
-   *   file: The File.
+   *   file: The File; for one on its way, what stands for it.
    *   slot: Its slot in `ownerFiles`.
    *   ownerFiles: The picking tab's attachment list.
    *   ownerErrors: The picking tab's attachment error list.
+   *   arriving: For a file on its way, the promise of
+   *     {file, path, machine}.
    *
    * Returns:
    *   A promise for whether the slot now holds a usable attachment.
    */
-  async function fillAttachmentSlot(file, slot, ownerFiles, ownerErrors) {
+  async function fillAttachmentSlot(
+    file,
+    slot,
+    ownerFiles,
+    ownerErrors,
+    arriving,
+  ) {
     try {
+      const from = arriving ? await arriving : {file};
+      // An empty file has no bytes to send (and a browser's reader
+      // gives an address without data for it, which reads as a failure).
+      if (!from.file.size) throw new Error('the file is empty');
       const ready = await withDeadline(
-        prepareAttachment(file),
+        prepareAttachment(from.file),
         ATTACH_PREPARE_TIMEOUT_MS,
         'it could not be read within ' +
           Math.round(ATTACH_PREPARE_TIMEOUT_MS / 1000) +
@@ -38163,6 +42358,10 @@
       slot.name = ready.name;
       slot.type = ready.type;
       slot.data = ready.data;
+      if (from.path) {
+        slot.path = from.path;
+        slot.machine = from.machine;
+      }
       return true;
     } catch (err) {
       // A slot the user already removed (idx < 0) settled after its chip was
@@ -38176,7 +42375,7 @@
           (attachFailures.get(ownerFiles) || 0) + 1,
         );
         const why = (err && err.message) || 'it could not be attached';
-        ownerErrors.push((file.name || 'attachment') + ': ' + why);
+        if (!err || !err.told) ownerErrors.push(slot.name + ': ' + why);
       }
       return false;
     } finally {
@@ -38197,13 +42396,17 @@
    * switch to it brings back), with no chip until then.
    *
    * Args:
-   *   file: A File from the picker, a paste or a drop.
+   *   file: A File from the picker, a paste or a drop; for a file that
+   *     is on its way, its name and type ({name, type}), which the
+   *     placeholder chip shows.
    *   owner: The chat tab the file is for; the active one by default.
+   *   arriving: For a file on its way, the promise of
+   *     {file, path, machine} (fillAttachmentSlot).
    *
    * Returns:
    *   A promise that settles once the slot is filled or has been dropped.
    */
-  function readFileAsAttachment(file, owner) {
+  function readFileAsAttachment(file, owner, arriving) {
     const parked = owner && owner.id !== activeTabId ? owner : null;
     const files = parked
       ? parked.attachments || (parked.attachments = [])
@@ -38226,10 +42429,1708 @@
       slot.notifyRemoved = () => resolve(true);
     });
     files.push(slot);
-    slot.promise = fillAttachmentSlot(file, slot, files, errors);
+    slot.promise = fillAttachmentSlot(file, slot, files, errors, arriving);
     updateInputDisabled();
     renderFileChips();
     return slot.promise;
+  }
+
+  // ---- Drag and drop into the composer -------------------------------
+  //
+  // What a drag carries is read by media/dragDrop.js (window.KissDrag):
+  // things of this window (a file or a folder of the Explorer, a
+  // picture of a transcript, a file link, the tab of an open file),
+  // files and folders of the user's computer, or the address of a
+  // picture or a link of another page.  Dropped on the chat (its
+  // transcript or its composer),
+  //
+  //   * a file becomes an attachment.  One of a machine the daemon
+  //     reaches is fetched from the daemon (a tokened `openFile` with
+  //     `download`) and keeps its path, which the daemon names to the
+  //     agent: the agent is to work on that file, not on a copy;
+  //   * a folder puts its absolute path into the message at the caret
+  //     (a folder holds no bytes to attach);
+  //   * a picture is attached; one of another site that this page may
+  //     not fetch puts its address into the message instead, as a link
+  //     does.
+  //
+  // A drag that carries text alone is the browser's: it drops the text
+  // into the box where the pointer is.
+  // dragdrop-coverage:start
+  // How long the daemon may take to answer for a dropped file, in ms.
+  const DROPPED_FILE_TIMEOUT_MS = 60000;
+  let droppedFileSeq = 0;
+  // The answers awaited for dropped files: token -> {resolve, timer}.
+  const pendingDroppedFiles = new Map();
+
+  /**
+   * Ask the daemon for the file *item* names, bytes and all (a tokened
+   * `openFile` with `download`, as a file's Download button sends).
+   *
+   * @param {Object} item A 'path' item of a drag (media/dragDrop.js).
+   * @returns {Promise<Object>} The daemon's `fileContent` reply; one
+   *     that carries an `error` of the page's own when none came within
+   *     DROPPED_FILE_TIMEOUT_MS or the connection dropped.
+   */
+  function requestDroppedFile(item) {
+    return new Promise(resolve => {
+      const token = 'drop-' + ++droppedFileSeq;
+      const late = {token, error: 'the daemon did not answer'};
+      pendingDroppedFiles.set(token, {
+        resolve,
+        timer: setTimeout(settleDroppedFile, DROPPED_FILE_TIMEOUT_MS, late),
+      });
+      api.openFile(
+        onMachine(
+          {
+            path: item.path,
+            workDir: item.workDir || '',
+            tabId: item.tabId || chatTargetTabId(),
+            token,
+            download: true,
+          },
+          item.machine || '',
+        ),
+      );
+    });
+  }
+
+  /**
+   * Whether the fileContent reply *ev* answers a request for a dropped
+   * file (requestDroppedFile); if so it is settled here and never
+   * opens a tab.  An answer nobody awaits any more is dropped.
+   */
+  function settleDroppedFile(ev) {
+    if (!/^drop-\d+$/.test(String(ev.token || ''))) return false;
+    const waiting = pendingDroppedFiles.get(ev.token);
+    if (!waiting) return true;
+    pendingDroppedFiles.delete(ev.token);
+    clearTimeout(waiting.timer);
+    waiting.resolve(ev);
+    return true;
+  }
+
+  /**
+   * The connection dropped: the answers awaited for dropped files
+   * never come, so each such file is given up.
+   */
+  function forgetInFlightDroppedFiles() {
+    Array.from(pendingDroppedFiles.keys()).forEach(token =>
+      settleDroppedFile({token, error: 'the connection to the daemon dropped'}),
+    );
+  }
+
+  /** The bytes the base64 text *b64* stands for. */
+  function base64Bytes(b64) {
+    const raw = window.atob(b64);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return bytes;
+  }
+
+  /**
+   * A name for the file at *url*, of type *mime*: the last part of the
+   * address's path, else one made of the type ("image.png"), which a
+   * `data:` address names itself.
+   */
+  function fileNameFromUrl(url, mime) {
+    const held = /^data:([^;,]*)/i.exec(url);
+    let last = '';
+    if (!held && !/^blob:/i.test(url)) {
+      try {
+        last = decodeURIComponent(new URL(url).pathname.split('/').pop());
+      } catch (_e) {
+        last = '';
+      }
+    }
+    if (last) return last;
+    const [kind, sub] = String(mime || (held && held[1]) || '').split('/');
+    const ext = (sub || 'bin')
+      .replace(/\+.*$/, '')
+      .replace('jpeg', 'jpg')
+      .replace('plain', 'txt');
+    return (
+      (['image', 'video', 'audio'].includes(kind) ? kind : 'file') + '.' + ext
+    );
+  }
+
+  /**
+   * The file a `data:` address holds, named *name*; null for any other
+   * address and for one that cannot be decoded.
+   */
+  function fileFromDataUrl(url, name) {
+    const m = /^data:([^;,]*)((?:;[^;,]*)*),(.*)$/is.exec(url);
+    if (!m) return null;
+    let bytes;
+    try {
+      bytes = /;base64$/i.test(m[2])
+        ? base64Bytes(m[3])
+        : new window.TextEncoder().encode(decodeURIComponent(m[3]));
+    } catch (_e) {
+      return null;
+    }
+    return new window.File([bytes], name, {type: m[1] || 'text/plain'});
+  }
+
+  /**
+   * The file at *url*: decoded on the spot from a `data:` address,
+   * else fetched (a `blob:` of this page, an address of the daemon, a
+   * site that lets other pages read it).
+   *
+   * @param {string} url The address.
+   * @param {string} name The file's name; one is made of the address
+   *     when empty (fileNameFromUrl).
+   * @returns {Promise<File>} Rejects for a file that cannot be fetched.
+   */
+  async function fileFromUrl(url, name) {
+    const held = fileFromDataUrl(url, name || fileNameFromUrl(url, ''));
+    if (held) return held;
+    const response = await window.fetch(url);
+    if (!response.ok) throw new Error('it could not be fetched');
+    const blob = await response.blob();
+    return new window.File([blob], name || fileNameFromUrl(url, blob.type), {
+      type: blob.type,
+    });
+  }
+
+  /**
+   * An error whose reason the user was told already (the file went
+   * into the message another way): its slot leaves without an error
+   * chip (fillAttachmentSlot).
+   */
+  function toldError() {
+    const err = new Error('told');
+    err.told = true;
+    return err;
+  }
+
+  /** *path* as a word of a message: quoted when it holds a space. */
+  function pathWord(path) {
+    return /\s/.test(path) ? '"' + path + '"' : path;
+  }
+
+  /**
+   * Put *text* (a path, an address) into the message of chat *chat*:
+   * at the caret of the box when the chat's composer is on screen (as
+   * a suggested follow-up goes in, copyFollowupToInput), else at the
+   * end of the draft the chat parked.
+   */
+  function putIntoMessage(chat, text) {
+    if (chat.id === activeTabId) {
+      copyFollowupToInput(text);
+      return;
+    }
+    const draft = composerTextOf(chat);
+    const lead = !draft || /\s$/.test(draft) ? '' : ' ';
+    setComposerTextOf(chat, draft + lead + text);
+  }
+
+  /**
+   * The file of a machine that *item* names, asked of the daemon.
+   * What cannot be attached goes into the message as its path, which
+   * the agent can read the file by: a link that turns out to name a
+   * folder, a file too large to send, and an empty one, which has no
+   * bytes to send.
+   *
+   * @param {Object} item A 'path' item of a drag.
+   * @returns {Promise<Object>} {file, path, machine}: the file and
+   *     where it is (fillAttachmentSlot); or {word, notice}: the text
+   *     that goes into the message in its place and what to tell the
+   *     user of that ('' for a folder, whose path is all a folder
+   *     gives).  Rejects, with the reason, for a file that cannot be
+   *     read.
+   */
+  async function machineFile(item) {
+    const ev = await requestDroppedFile(item);
+    if (ev.isDirectory) return {word: pathWord(ev.path), notice: ''};
+    if (/^File too large/.test(ev.error || '')) {
+      return {
+        word: pathWord(item.path),
+        notice:
+          item.name +
+          ' is too large to attach. Its path was put in the message instead.',
+      };
+    }
+    if (ev.error) throw new Error(ev.error);
+    // The daemon names a type for every file, `application/octet-stream`
+    // where the name says none: the page's own reading of the name
+    // decides then (attachMimeOf).
+    const type = ev.mime === 'application/octet-stream' ? '' : ev.mime || '';
+    const bytes =
+      typeof ev.base64 === 'string' ? base64Bytes(ev.base64) : ev.content || '';
+    if (!bytes.length) {
+      return {
+        word: pathWord(ev.path || item.path),
+        notice:
+          item.name + ' is empty. Its path was put in the message instead.',
+      };
+    }
+    return {
+      file: new window.File([bytes], ev.name, {type}),
+      path: ev.path,
+      machine: item.machine || '',
+    };
+  }
+
+  /**
+   * The picture, the video or the sound at *url*, dragged from
+   * another page.  One this page may not fetch (most sites let no
+   * other page read their files) goes into the message as its
+   * address instead.
+   *
+   * @param {string} url The address.
+   * @returns {Promise<Object>} {file}, or {word, notice} as
+   *     machineFile answers; rejects for an address of the page's own
+   *     that cannot be read.
+   */
+  function urlFile(url) {
+    return fileFromUrl(url, '').then(
+      file => ({file}),
+      () => {
+        if (!/^https?:/i.test(url)) throw new Error('it could not be read');
+        return {
+          word: url,
+          notice:
+            'The site does not let this page fetch the file. ' +
+            'Its address was put in the message instead.',
+        };
+      },
+    );
+  }
+
+  /**
+   * Whether *url* is an http(s) address of the site this page is of.
+   * The page of another site may name one in what it lets be dragged;
+   * this page, unlike that one, could fetch it as the user, so it is
+   * not fetched for it (sortDrop).
+   */
+  function isOwnAddress(url) {
+    if (!/^https?:/i.test(url)) return false;
+    try {
+      return new URL(url).origin === window.location.origin;
+    } catch (_e) {
+      // No address at all: nothing is fetched from it either.
+      return false;
+    }
+  }
+
+  /**
+   * What a drop brings, sorted by what a composer does with it: the
+   * agent chat's (takeDrop) and the user chat's alike.
+   *
+   * @param {{items: Array<Object>, files: Array<File>,
+   *     folders: Array<Object>, urls: Array<{url: string,
+   *     media: boolean}>}} brought What the drop carries
+   *     (KissDrag.read).
+   * @returns {{words: Array<string>, files: Array<File>,
+   *     arriving: Array<{name: string, got: Promise<Object>}>,
+   *     notice: string}}
+   *     `words`: what goes into the message as text, now: the path of
+   *     every folder, every plain link, and the address of a picture
+   *     that is of this page's own site (isOwnAddress).  `files`: the
+   *     files at hand, of the user's computer.  `arriving`: the files
+   *     to fetch first, each under the name its chip shows meanwhile;
+   *     `got` settles as machineFile's promise does (a picture that
+   *     is a file of a machine, as a preview shows one, with the
+   *     `path` and the `machine` of that file).  `notice`: what to
+   *     tell the user now, '' for nothing.
+   */
+  function sortDrop(brought) {
+    const sorted = {words: [], files: brought.files, arriving: [], notice: ''};
+    for (const item of brought.items) {
+      if (item.kind === 'media') {
+        const got = fileFromUrl(item.url, item.name).then(file => ({
+          file,
+          path: item.path,
+          machine: item.machine,
+        }));
+        sorted.arriving.push({name: item.name, got});
+      } else if (item.dir) {
+        sorted.words.push(pathWord(item.path));
+      } else {
+        sorted.arriving.push({name: item.name, got: machineFile(item)});
+      }
+    }
+    for (const {url, media} of brought.urls) {
+      if ((media || /^(data|blob):/i.test(url)) && !isOwnAddress(url)) {
+        sorted.arriving.push({
+          name: fileNameFromUrl(url, ''),
+          got: urlFile(url),
+        });
+      } else {
+        sorted.words.push(url);
+      }
+    }
+    if (brought.folders.length) {
+      sorted.notice =
+        'A browser does not tell a page where a folder of your computer ' +
+        'is (' +
+        brought.folders.map(folder => folder.name).join(', ') +
+        '). Drag the folder from the Explorer to put its path in the message.';
+    }
+    return sorted;
+  }
+
+  /** Tell the user *message* of what a drop did. */
+  function sayOfDrop(message) {
+    updateNotification({id: 'drop-notice', severity: 'info', message});
+  }
+
+  /**
+   * What was dropped on the composer goes to chat *chat*: every file
+   * as an attachment, every folder and plain link as text at the
+   * caret.
+   *
+   * @param {Object} brought What the drop carries (KissDrag.read).
+   * @param {Object} chat The chat tab the drop is for.
+   */
+  function takeDrop(brought, chat) {
+    const sorted = sortDrop(brought);
+    sorted.arriving.forEach(({name, got}) => {
+      const arriving = got.then(given => {
+        if (given.file) return given;
+        putIntoMessage(chat, given.word);
+        if (given.notice) sayOfDrop(given.notice);
+        throw toldError();
+      });
+      readFileAsAttachment({name}, chat, arriving);
+    });
+    sorted.files.forEach(file => readFileAsAttachment(file, chat));
+    if (sorted.notice) sayOfDrop(sorted.notice);
+    if (sorted.words.length) putIntoMessage(chat, sorted.words.join(' '));
+  }
+
+  // The words the composer shows in place of its text while something
+  // it takes is dragged (wireDragAndDrop makes the element).
+  let dropHint = null;
+  // What the drag that began in this window began on.
+  let dragSource = null;
+  // What shows that it takes the drop, other than the composer (a
+  // folder row of the Explorer, a terminal, a tab), and the wait
+  // after which a folded folder, or a tab that is not on show, opens
+  // under the pointer.
+  let dropPlaceEl = null;
+  let dropOpenTimer = 0;
+  // How long a drag rests on a folded folder or on a tab before it opens.
+  const DROP_OPEN_MS = 700;
+  // What a drop does at a place, as a browser shows it at the pointer:
+  // a tab takes none, it opens for the drop to go on into what it shows.
+  const DROP_EFFECTS = {move: 'move', open: 'none'};
+  // The most files one drop uploads into the Explorer, and the size
+  // of the largest: the daemon's limit for a file it is sent whole.
+  const UPLOAD_MAX_FILES = 200;
+  const UPLOAD_MAX_BYTES = 24 * 1024 * 1024;
+
+  /** What the composer says a drop of the drag under way does. */
+  function dropHintText(kind) {
+    const items = kind === 'items' ? window.KissDrag.dragged() : [];
+    const folders = items.filter(item => item.dir).length;
+    if (!folders) {
+      return kind === 'links' ? 'Drop to add to the message' : 'Drop to attach';
+    }
+    if (folders < items.length) {
+      return 'Drop to attach the files and insert the folder paths';
+    }
+    return 'Drop to insert the folder path' + (folders > 1 ? 's' : '');
+  }
+
+  /**
+   * A drag the page takes is over the window (*kind*: what it
+   * carries, KissDrag.carries), or no longer is (''): the composer
+   * shows that it takes the drop, and says what a drop does, unless
+   * its box is disabled.
+   */
+  function showDropHint(kind) {
+    const takes = !!kind && !inp.disabled;
+    dropHint.textContent = takes ? dropHintText(kind) : '';
+    inputContainer.classList.toggle('drop-ready', takes);
+    if (kind) return;
+    inputContainer.classList.remove('drag-over');
+    showDropPlace(null);
+  }
+
+  // ---- What can be dragged -------------------------------------------
+  //
+  // A mouse drags the things of the page that stand for a file or a
+  // folder: a row of the Explorer (the selected rows with it), a file
+  // of Source Control, a file link of a transcript, the tab of an open
+  // file; and the pictures of a transcript, of the Artifacts line and
+  // of the picture viewer, which a browser drags by itself.  A video
+  // or a sound is dragged by its row or by its tab.
+
+  // The things a press makes draggable (onPressOfThing).
+  const DRAGGABLE_THINGS =
+    '.explorer-row, .scm-row, .kiss-filelink[data-path], .chat-tab.content-tab';
+
+  // Whether the last press was a finger's (its `pointerdown`).
+  let pressByTouch = false;
+
+  /**
+   * A press in the page (its `pointerdown`, then its `mousedown`):
+   * the thing under it can be dragged by this press.  Not by a
+   * finger, which scrolls the list and holds for the menu; nor from a
+   * control of the thing (a button, the box a name is edited in),
+   * which keeps its click and its text selection.  WebKit sends no
+   * `pointerdown` for the press that follows a drag: the `mousedown`
+   * speaks for that press.  The one a browser makes up after a
+   * finger's tap follows the finger's `pointerdown`.
+   */
+  function onPressOfThing(e) {
+    if (e.type === 'pointerdown') pressByTouch = e.pointerType === 'touch';
+    const thing = historyDragClosest(e.target, DRAGGABLE_THINGS);
+    if (!thing) return;
+    const control = historyDragClosest(
+      e.target,
+      'button, input, textarea, [role="button"]',
+    );
+    thing.draggable = !pressByTouch && !(control && thing.contains(control));
+  }
+
+  /** A file or a folder of a machine, as an item of a drag. */
+  function pathItem(path, dir, machine, workDir, tabId) {
+    return {
+      kind: 'path',
+      path,
+      name: pathBaseName(path) || path,
+      dir,
+      machine: machine || '',
+      workDir: workDir || '',
+      tabId: tabId || '',
+    };
+  }
+
+  /** The files and folders of the Explorer rows *rows*, as items. */
+  function explorerItemsOf(rows) {
+    return rows.map(row =>
+      pathItem(
+        row.dataset.explorerPath,
+        row.classList.contains('is-dir'),
+        explorerMachine,
+        explorerRowRoot(row),
+        '',
+      ),
+    );
+  }
+
+  /**
+   * The file the tab *tab* shows, as the item of a drag; none for a
+   * tab that shows no file (a chat, a terminal, a browser page).
+   */
+  function fileTabItems(tab) {
+    const shows =
+      tab &&
+      tab.isContentTab &&
+      !tab.isBrowserTab &&
+      !tab.isTerminalTab &&
+      tab.contentPath;
+    if (!shows) return [];
+    return [
+      pathItem(
+        tab.contentPath,
+        false,
+        tab.ownerBrowseMachine,
+        tab.ownerBrowseWorkDir,
+        '',
+      ),
+    ];
+  }
+
+  /**
+   * The picture *img* as the item of a drag: its bytes are in the
+   * page, at its address.  None for one not fetched yet (a replayed
+   * picture that never came on screen).
+   */
+  function pictureItems(img) {
+    const url = img.currentSrc || img.src;
+    if (!url) return [];
+    // A transcript names the file of a picture in the picture's `alt`.
+    const named = pathBaseName(img.alt);
+    const name = /\.\w+$/.test(named) ? named : fileNameFromUrl(url, '');
+    return [{kind: 'media', url, name}];
+  }
+
+  /**
+   * What a drag of *el* carries: the things of the page *el* stands
+   * for.  None for anything else, whose drag is the browser's own (a
+   * selection, a link, a chat of the Chats list).
+   */
+  function dragItemsOf(el) {
+    if (el.nodeType !== 1) return [];
+    if (el.matches('.explorer-row'))
+      return explorerItemsOf(explorerActionRows(el));
+    // A deleted file has no bytes to bring.
+    if (el.matches('.scm-row')) {
+      return el.dataset.scmStatus === 'D'
+        ? []
+        : [pathItem(el.dataset.scmPath, false, scmMachine, '', '')];
+    }
+    // A link names a file or a folder: the daemon says which
+    // (machineFile).
+    if (el.matches('.kiss-filelink[data-path]')) {
+      return [
+        pathItem(
+          _stripLineSuffix(el.dataset.path),
+          null,
+          el.getAttribute('data-path-machine'),
+          el.getAttribute('data-path-wd') ?? workDirForTab(activeTabId),
+          el.getAttribute('data-path-tab'),
+        ),
+      ];
+    }
+    if (el.matches('.chat-tab')) return fileTabItems(getTab(el.dataset.tabId));
+    if (el.tagName !== 'IMG') return [];
+    // The viewer's picture is the file its tab shows.
+    if (el.classList.contains('content-image'))
+      return fileTabItems(getTab(shownContentTabId()));
+    const ofChat =
+      el.classList.contains('tr-img') ||
+      (O.contains(el) && !el.closest('#welcome'));
+    return ofChat ? pictureItems(el) : [];
+  }
+
+  /**
+   * A drag starts in the page: one of a thing the page knows
+   * (dragItemsOf) carries that thing.
+   */
+  function onDragStartOfThing(e) {
+    dragSource = e.target;
+    const items = dragItemsOf(e.target);
+    if (!items.length) return;
+    window.KissDrag.start(
+      e,
+      items,
+      items.length > 1 ? items.length + ' items' : '',
+    );
+  }
+
+  // ---- Where a drag may be dropped -----------------------------------
+  //
+  // The document's `dragover` and `drop` decide for the whole page, by
+  // what is under the pointer (dropPlaceAt):
+  //
+  //   * the chat, its transcript as much as its composer: the composer
+  //     takes the drop (takeDrop);
+  //   * a folder of the Explorer, for files and folders dragged from
+  //     the Explorer: they move into it, or are copied there while
+  //     Ctrl or Alt is held, as Cut (or Copy) and Paste do; and for
+  //     the files and folders of the user's computer and the pictures
+  //     of the page: they are uploaded into it;
+  //   * a terminal, for files and folders of the machine its shell
+  //     runs on: their paths are typed into the shell;
+  //   * a tab that is not on show takes no drop, but opens under a
+  //     drag that rests on it, so that what is dragged reaches the
+  //     chat, the terminal or the file behind it;
+  //   * anywhere else nothing, and a file let go there does not
+  //     replace the page, which is what a browser does with a file
+  //     that nothing takes.
+  //
+  // A drop zone with listeners of its own (the user chat's view) has
+  // spoken by then: what it took is left alone.
+
+  /**
+   * The Explorer folder row what is dropped on the row *row* goes
+   * into: *row* for a folder, for a file the folder that lists it.
+   */
+  function explorerFolderRow(row) {
+    return row.classList.contains('is-dir') ? row : explorerParentRow(row);
+  }
+
+  /**
+   * The Explorer folder row that takes a drop on *row* of the files
+   * and folders dragged from the Explorer: *row* for a folder, for a
+   * file the folder that lists it.  Null where the drop would do
+   * nothing: a top-level folder is among them (it is no entry of a
+   * folder), the folder is one of them or inside one, or they are all
+   * in it already and are not copied (*copy*).  Nor do the entries of
+   * one machine drop into the tree of another, shown since.
+   */
+  function explorerDropFolder(row, copy) {
+    const folder = explorerFolderRow(row);
+    const dest = folder.dataset.explorerPath;
+    const items = window.KissDrag.dragged();
+    const movable = items.every(item => {
+      return (
+        item.machine === explorerMachine &&
+        item.path !== item.workDir &&
+        !pathWithin(dest, item.path)
+      );
+    });
+    const moves = copy || items.some(item => pathDirName(item.path) !== dest);
+    return movable && moves ? folder : null;
+  }
+
+  /**
+   * Show that *el* (a folder row of the Explorer, a terminal, a tab)
+   * is where the drag is going; null: nowhere.  A folded folder and a
+   * tab that is not on show open once the drag has rested on them for
+   * DROP_OPEN_MS, so that what is behind them can be reached.
+   */
+  function showDropPlace(el) {
+    if (el === dropPlaceEl) return;
+    clearTimeout(dropOpenTimer);
+    if (dropPlaceEl) dropPlaceEl.classList.remove('drop-target');
+    dropPlaceEl = el;
+    if (!el) return;
+    el.classList.add('drop-target');
+    if (el.getAttribute('aria-expanded') === 'false') {
+      dropOpenTimer = setTimeout(toggleExplorerDir, DROP_OPEN_MS, el, true);
+    } else if (el.matches('.chat-tab')) {
+      dropOpenTimer = setTimeout(switchToTab, DROP_OPEN_MS, el.dataset.tabId);
+    }
+  }
+
+  /**
+   * Move the files and folders *items*, dragged from the Explorer,
+   * into the folder of the row *folder*, or copy them there (*copy*).
+   */
+  function dropIntoExplorerFolder(items, folder, copy) {
+    const dest = folder.dataset.explorerPath;
+    items.forEach(item => {
+      sendFsAction({
+        machine: item.machine,
+        tabId: activeTabId,
+        action: copy ? 'copy' : 'move',
+        path: item.path,
+        realPath: explorerRealPath(item.path),
+        dest,
+        realDest: explorerRealDir(dest),
+        root: explorerRowRoot(folder),
+      });
+    });
+  }
+
+  /**
+   * Open the Explorer folder at *path* of the top-level folder *root*,
+   * so that what it received is seen; not when the tree shows another
+   * machine than *machine* by now: the same path there is another
+   * folder.
+   */
+  function openExplorerFolder(machine, root, path) {
+    const node =
+      String(machine || '') === explorerMachine
+        ? explorerDirs.get(explorerKey(root || explorerRoot, path))
+        : null;
+    if (node && !node.row.classList.contains('expanded')) {
+      toggleExplorerDir(node.row, true);
+    }
+  }
+
+  /**
+   * The Explorer folder row that takes the files of the user's
+   * computer, or the pictures of the page, dragged over the tree at
+   * *e*: the folder of the row under the pointer; beside the rows,
+   * the one top-level folder of a tree that has one.  Null outside
+   * the tree.
+   */
+  function explorerUploadFolder(e) {
+    if (!explorerTree || !explorerTree.contains(e.target)) return null;
+    const row = historyDragClosest(e.target, '.explorer-row');
+    if (row) return explorerFolderRow(row);
+    const roots = explorerTree.querySelectorAll(
+      ':scope > .explorer-row.is-root',
+    );
+    return roots.length === 1 ? roots[0] : null;
+  }
+
+  /**
+   * The files a drop brings to a folder of the Explorer, each with
+   * the name it gets there ("a.png"; "photos/a.png" for a file of a
+   * dropped folder): the files of the user's computer, those of its
+   * folders, and the pictures of the page.
+   *
+   * @param {Object} brought What the drop carries (KissDrag.read).
+   * @returns {Promise<{files: Array<{file: File, path: string}>,
+   *     more: boolean, lost: Array<string>}>} At most
+   *     UPLOAD_MAX_FILES files, `more` when there were more; `lost`
+   *     names what could not be read (a folder, a picture).
+   */
+  async function uploadsOf(brought) {
+    const files = brought.files.map(file => ({file, path: file.name}));
+    const lost = [];
+    let more = false;
+    for (const item of brought.items) {
+      try {
+        const file = await fileFromUrl(item.url, item.name);
+        files.push({file, path: item.name});
+      } catch (_e) {
+        lost.push(item.name);
+      }
+    }
+    for (const folder of brought.folders) {
+      try {
+        const room = Math.max(UPLOAD_MAX_FILES - files.length, 0);
+        const inside = await window.KissDrag.filesIn(folder, room);
+        files.push(...inside.files);
+        more = more || inside.more;
+      } catch (_e) {
+        lost.push(folder.name);
+      }
+    }
+    more = more || files.length > UPLOAD_MAX_FILES;
+    return {files: files.slice(0, UPLOAD_MAX_FILES), more, lost};
+  }
+
+  /**
+   * What was dropped on the Explorer folder row *folder* is uploaded
+   * into that folder: the files of the user's computer, those of its
+   * folders with the folders they are in, and the pictures of the
+   * page.  The files go one at a time (uploadNext); the tree lists
+   * them once the last is answered for (uploadDone).
+   */
+  function uploadDrop(brought, folder) {
+    const batch = {
+      dest: folder.dataset.explorerPath,
+      root: explorerRowRoot(folder),
+      machine: explorerMachine,
+      tabId: activeTabId,
+      files: [],
+      next: 0,
+      done: 0,
+      large: [],
+      lost: [],
+      more: false,
+    };
+    uploadsOf(brought).then(found => {
+      Object.assign(batch, found);
+      uploadNext(batch);
+    });
+  }
+
+  /**
+   * Send the next file of the upload *batch*; after the last, say
+   * what became of them all (uploadDone).  A file larger than the
+   * daemon takes is left out, and named then.
+   */
+  function uploadNext(batch) {
+    const up = batch.files[batch.next++];
+    if (!up) {
+      uploadDone(batch);
+      return;
+    }
+    if (up.file.size > UPLOAD_MAX_BYTES) {
+      batch.large.push(up.path);
+      uploadNext(batch);
+      return;
+    }
+    sayOfDrop(
+      'Uploading ' + batch.next + ' of ' + batch.files.length + ': ' + up.path,
+    );
+    sendUpload({
+      action: 'upload',
+      path: batch.dest,
+      name: up.path,
+      file: up.file,
+      root: batch.root,
+      machine: batch.machine,
+      tabId: batch.tabId,
+      batch,
+    });
+  }
+
+  /**
+   * Send the file the upload *request* names (sendFsAction).  Its
+   * bytes are read for the send and not kept: a file that is in the
+   * way is asked about, and read again when the answer is "Replace".
+   * An empty file has none to read (a browser's reader gives an
+   * address without data for it, which reads as a failure).
+   */
+  function sendUpload(request) {
+    const read = request.file.size
+      ? blobToBase64(request.file)
+      : Promise.resolve('');
+    read.then(
+      data => {
+        request.data = data;
+        sendFsAction(request);
+        delete request.data;
+      },
+      () => {
+        sidebarError('', describeSidebarFailure(request));
+        if (!request.settled) uploadSettled(request, {error: 'unreadable'});
+      },
+    );
+  }
+
+  /**
+   * The upload *request* is answered for the first time (*ev*: the
+   * daemon's reply, or the page's own for a file it could not read):
+   * its batch goes on with the next file.  A file that is in the way
+   * is asked about meanwhile and may be sent again; the answer to
+   * that is the tree's alone (handleFsResult).
+   */
+  function uploadSettled(request, ev) {
+    request.settled = true;
+    if (!ev.error) request.batch.done++;
+    uploadNext(request.batch);
+  }
+
+  /** The names *names* as a notice lists them: the first three, and how many more. */
+  function fewOf(names) {
+    const few = names.slice(0, 3).join(', ');
+    return names.length > 3
+      ? few + ' and ' + (names.length - 3) + ' more'
+      : few;
+  }
+
+  /**
+   * Every file of the upload *batch* is answered for: the tree lists
+   * what came, the folder that took it opens, and the user is told
+   * how many are in and which were left out.
+   */
+  function uploadDone(batch) {
+    refreshSidebarDataViews(true);
+    openExplorerFolder(batch.machine, batch.root, batch.dest);
+    const total = batch.files.length;
+    // A drop of folders that hold no file sends nothing: an empty
+    // folder is not made.
+    if (!total && !batch.lost.length) {
+      sayOfDrop('Nothing to upload: the folder holds no files.');
+      return;
+    }
+    const said = [
+      'Uploaded ' +
+        batch.done +
+        (batch.done < total ? ' of ' + total : '') +
+        (total === 1 ? ' file' : ' files') +
+        ' to ' +
+        pathBaseName(batch.dest) +
+        '.',
+    ];
+    if (batch.large.length) {
+      said.push(
+        'Too large (over ' +
+          UPLOAD_MAX_BYTES / (1024 * 1024) +
+          ' MB): ' +
+          fewOf(batch.large) +
+          '.',
+      );
+    }
+    if (batch.lost.length) {
+      said.push('Could not be read: ' + fewOf(batch.lost) + '.');
+    }
+    if (batch.more) {
+      said.push('Only the first ' + UPLOAD_MAX_FILES + ' files were taken.');
+    }
+    sayOfDrop(said.join(' '));
+  }
+
+  /** *path* as a word of a shell command line: quoted unless plain. */
+  function shellWord(path) {
+    return /^[\w@%+=:,./-]+$/.test(path)
+      ? path
+      : "'" + path.replace(/'/g, "'\\''") + "'";
+  }
+
+  /**
+   * The terminal on show, when the pointer of the drag *e* is of is
+   * over it and the drag carries files and folders of the machine its
+   * shell runs on: a drop types their paths into the shell.  Null
+   * otherwise: the path of a file of another machine names some other
+   * file there, and a picture of the page has none.
+   */
+  function terminalAt(e) {
+    const tab = getTab(shownContentTabId());
+    const view = tab && tab.terminalView;
+    if (!view || !view.el.contains(e.target)) return null;
+    const there = window.KissDrag.dragged().every(
+      item =>
+        item.kind === 'path' && item.machine === (tab.ownerBrowseMachine || ''),
+    );
+    return there ? view : null;
+  }
+
+  /**
+   * What takes a drop at the pointer of the drag *e* is of, which
+   * carries *kind* (KissDrag.carries), and what it does with it:
+   * {el, does}; null where a drop does nothing.  `does` is 'chat'
+   * (the composer takes it, over the chat), 'upload' (a folder row
+   * of the Explorer takes files of the user's computer or pictures
+   * of the page), 'move' or 'copy' (it takes entries dragged from
+   * the Explorer; only those: a file link or a tab is not moved by
+   * a drop), 'type' (a terminal takes paths; `view` is its view) and
+   * 'open' (a tab that is not on show, and not the one dragged, takes
+   * no drop: it opens under a drag that rests on it, showDropPlace).
+   * What was dragged out of the transcript is not dropped back on it:
+   * a picture let go where it was picked up is not attached.
+   */
+  function dropPlaceAt(e, kind) {
+    const own = kind === 'items';
+    const tab = historyDragClosest(e.target, '.chat-tab');
+    if (tab) {
+      const shown = tab.getAttribute('aria-selected') === 'true';
+      return shown || (own && tab.contains(dragSource))
+        ? null
+        : {el: tab, does: 'open'};
+    }
+    const chat = {el: inputContainer, does: 'chat'};
+    if (historyDragClosest(e.target, '#input-area')) return chat;
+    if (historyDragClosest(e.target, '#output'))
+      return own && O.contains(dragSource) ? null : chat;
+    if (kind === 'links') return null;
+    const pictures =
+      own && window.KissDrag.dragged().every(item => item.kind === 'media');
+    if (!own || pictures) {
+      const folder = explorerUploadFolder(e);
+      return folder ? {el: folder, does: 'upload'} : null;
+    }
+    const view = terminalAt(e);
+    if (view) return {el: view.el, does: 'type', view};
+    const row = explorerTree.contains(dragSource)
+      ? historyDragClosest(e.target, '.explorer-row')
+      : null;
+    const copy = e.ctrlKey || e.altKey;
+    const folder = row ? explorerDropFolder(row, copy) : null;
+    return folder ? {el: folder, does: copy ? 'copy' : 'move'} : null;
+  }
+
+  /** The composer takes the drop of the drag *e* is of: it lights up. */
+  function allowChatDrop(e) {
+    e.preventDefault();
+    // @@singularity:drop-read-only-1@@
+    e.dataTransfer.dropEffect = 'copy';
+    inputContainer.classList.add('drag-over');
+  }
+
+  /**
+   * Whether the page speaks for the drag *e* is of, which carries
+   * *kind* and has no place to drop at the pointer.  Not for one a
+   * zone of its own took or that carries text alone (*kind* is ''
+   * then), nor for the text of one over a text box, which takes it as
+   * typed (the path of a file, the address of a link).  Files are
+   * refused over a text box too: it has no use for them.
+   */
+  function refusesDrop(e, kind) {
+    return kind === 'files' || (!!kind && !isTextEntry(e.target));
+  }
+
+  /**
+   * Something is dragged over the page (dragenter, dragover): what
+   * takes a drop at the pointer shows so and the drop is allowed;
+   * elsewhere it is refused.
+   */
+  function onPageDragOver(e) {
+    const kind = e.defaultPrevented
+      ? ''
+      : window.KissDrag.carries(e.dataTransfer);
+    const place = kind ? dropPlaceAt(e, kind) : null;
+    const chat = !!place && place.does === 'chat';
+    if (!chat) inputContainer.classList.remove('drag-over');
+    showDropPlace(place && !chat ? place.el : null);
+    if (chat) {
+      allowChatDrop(e);
+    } else if (place) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = DROP_EFFECTS[place.does] || 'copy';
+    } else if (refusesDrop(e, kind)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'none';
+    }
+  }
+
+  /**
+   * Give the chat the composer writes to what a drag brought
+   * (*brought*, KissDrag.read); on a file view (the button row stays
+   * up there), the chat it stands for.
+   */
+  function dropOnChat(brought) {
+    const chat = getTab(chatTargetTabId());
+    // @@singularity:drop-read-only-2@@
+    takeDrop(brought, chat);
+  }
+
+  /**
+   * Type the paths of the files and folders *items* into the shell of
+   * the terminal *view*, as words of a command line, a space after
+   * the last: the command they belong to is the user's to write.
+   */
+  function typeIntoTerminal(view, items) {
+    view.paste(items.map(item => shellWord(item.path)).join(' ') + ' ');
+  }
+
+  /** Something is dropped in the page: what takes it there gets it. */
+  function onPageDrop(e) {
+    const kind = e.defaultPrevented
+      ? ''
+      : window.KissDrag.carries(e.dataTransfer);
+    const place = kind ? dropPlaceAt(e, kind) : null;
+    if (place || refusesDrop(e, kind)) e.preventDefault();
+    if (!place) return;
+    if (place.does === 'chat') {
+      dropOnChat(window.KissDrag.read(e.dataTransfer));
+    } else if (place.does === 'upload') {
+      uploadDrop(window.KissDrag.read(e.dataTransfer), place.el);
+    } else if (place.does === 'type') {
+      typeIntoTerminal(place.view, window.KissDrag.dragged());
+    } else if (place.does !== 'open') {
+      dropIntoExplorerFolder(
+        window.KissDrag.dragged(),
+        place.el,
+        place.does === 'copy',
+      );
+    }
+  }
+
+  /**
+   * Have the page take what is dragged (media/dragDrop.js is loaded):
+   * its things can be dragged, and the chat and the folders of the
+   * Explorer take a drop.
+   */
+  function wireDragAndDrop() {
+    // Over the text box, as the words of a dictation are.
+    dropHint = mkEl('div', 'drop-hint');
+    dropHint.setAttribute('aria-hidden', 'true');
+    inp.parentElement.appendChild(dropHint);
+    document.addEventListener('pointerdown', onPressOfThing);
+    document.addEventListener('mousedown', onPressOfThing);
+    // Before the watch's own listener, which reads what this one made
+    // of the drag.
+    document.addEventListener('dragstart', onDragStartOfThing);
+    window.KissDrag.watch(document, showDropHint);
+    document.addEventListener('dragenter', onPageDragOver);
+    document.addEventListener('dragover', onPageDragOver);
+    document.addEventListener('drop', onPageDrop);
+    // What a drag out of a preview goes on by, once its frame left
+    // the screen; before anything of the page takes the release.
+    document.addEventListener('mousemove', onPreviewDragMouseMove, true);
+    document.addEventListener('mouseup', onPreviewDragMouseUp, true);
+    document.addEventListener('keydown', onPreviewDragKeyDown, true);
+  }
+
+  /**
+   * What the daemon is sent of the attachment *slot* with a message
+   * that goes to *machine*.  `path` names the file the bytes are, on
+   * the machine the message's task runs on: the daemon tells the agent
+   * so, and the agent works on that file.  The path of a file of
+   * another machine would name some other file there.
+   */
+  function wireAttachment(slot, machine) {
+    const entry = {name: slot.name, mimeType: slot.type, data: slot.data};
+    if (slot.path && slot.machine === machine) entry.path = slot.path;
+    return entry;
+  }
+  // dragdrop-coverage:end
+
+  // ---- What is dragged out of a preview --------------------------------
+  //
+  // The page of an opened .html or .md file is shown in a sandboxed
+  // iframe, and a browser lets no drag out of one: Chromium and WebKit
+  // tell the page around it nothing of a drag that began in it,
+  // Firefox gives it a drag without data.  So a picture or a link of a
+  // preview is dragged by the page itself.  previewDragBridge, the
+  // first script of the frame, takes the browser's drag of it off and
+  // says, on a port of its own, what is dragged and where the pointer
+  // goes; this page shows the picture under the pointer and sends, to
+  // whatever is under it, the `dragenter`, `dragover` and `drop` a
+  // browser sends for a drag: the chat, the user chat and the folders
+  // of the Explorer take it as they take any other.
+  //
+  // What a preview shows is what its document chose to show, as the
+  // page of another site is: the drag carries what a drag from such a
+  // page carries (a picture as a file, the address of a link), never a
+  // path the document names.  Only a picture the daemon itself read
+  // for the preview (inlinePreviewImages) is known as the file it is.
+  // A video or a sound of a preview cannot be dragged (no browser
+  // drags one out of a page); its file can, from the Explorer.
+  //
+  // None of this runs in jsdom, which has no drag of its own, no hit
+  // testing and no trusted events: the real browsers of
+  // tests/server/test_drag_drop_browser.py are its test.
+
+  // The port of each preview's drag bridge: iframe -> port.
+  const previewDragPorts = new WeakMap();
+  // The files the pictures of a preview are: iframe -> Map of data:
+  // URI -> {path, machine} (inlinePreviewImages).
+  const previewPictures = new WeakMap();
+  // The drag out of a preview that is under way: {iframe, port, n,
+  // data, ghost, x, y, over, takes, timer, looseAt, silent}; null
+  // without one.
+  let previewDrag = null;
+  // How often the `dragover` of such a drag is sent again while the
+  // pointer rests, as a browser does: a drop zone that hears nothing
+  // more takes the drag for gone.
+  const PREVIEW_DRAG_REPEAT_MS = 250;
+  // How long after the pointer was seen without its button a drag
+  // whose release nobody told of is given up.
+  const PREVIEW_DRAG_LOOSE_MS = 500;
+  // How many times in a row repeatPreviewDrag may find that the bridge
+  // of a frame on show, which it asks each time whether it is there,
+  // has said nothing since the time before, until the drag is given
+  // up: the document it began in is gone from the frame, or written
+  // over, and nobody tells of the pointer.  Counted in its own runs,
+  // not by the clock: a page too busy to hear the bridge is as late
+  // for these.
+  const PREVIEW_DRAG_SILENT = 6;
+
+  /**
+   * The drag bridge of a preview, run in the frame before any script
+   * of the previewed page (previewDragBridgeHtml, withFirstScript).
+   * A picture or a link the mouse starts to drag is not dragged by
+   * the browser: the page around the frame is told, on a port this
+   * bridge makes and hands it, what is dragged (`start`, with the
+   * number of the drag), where the pointer goes (`move`), where the
+   * button is let go (`end`), or that the drag is off (`cancel`:
+   * Escape, a release that was missed).  On the same port that page
+   * asks, while the drag lasts, whether the bridge is still there to
+   * tell (`ask`, answered `alive`: a drag is given up when its
+   * document is gone from the frame, or was written over,
+   * repeatPreviewDrag), and says when it has ended the drag itself
+   * (`over`).  The bridge runs no timer: one of this window is the
+   * page's to stop.
+   *
+   * The previewed page's own scripts run beside this one and must not
+   * be able to make up a drag: the page around the frame would drop a
+   * file of their choosing into the user's message or folders.  So,
+   * as the Ctrl/Cmd+S bridge does (contentSaveKeyBridgeHtml), it
+   * talks on a private MessagePort, which it hands over in a hello
+   * that names *nonce* (onPreviewHello) once its own script, whose
+   * text holds the nonce, is out of the document; it acts on trusted
+   * events alone (`isTrusted` cannot be made up), and reads them
+   * through the getters it took while the realm was pristine.
+   *
+   * Left to the browser, and to the page: a drag the page cancels,
+   * one that begins in what the page itself made draggable or
+   * editable (its own drag and drop), a selection, a finger's drag,
+   * and what has no address of its own to carry (a link within the
+   * document, a picture that did not load).
+   *
+   * @param {Window} win The frame's window.
+   * @param {string} nonce What the page around the frame knows the
+   *     document by.
+   * @param {string} beat The name of the event an `ask` is answered
+   *     through, which no script of the page knows.
+   */
+  function previewDragBridge(win, nonce, beat) {
+    'use strict';
+    const doc = win.document;
+    // The nonce is in this script's text: out of the document it goes,
+    // before a script of the page can read it there.
+    doc.currentScript.remove();
+    const app = win.Reflect.apply;
+    const describe = win.Object.getOwnPropertyDescriptor;
+    const event = win.Event.prototype;
+    const mouse = win.MouseEvent.prototype;
+    const image = win.HTMLImageElement.prototype;
+    const listen = win.EventTarget.prototype.addEventListener;
+    const unlisten = win.EventTarget.prototype.removeEventListener;
+    const targetOf = describe(event, 'target').get;
+    const preventedOf = describe(event, 'defaultPrevented').get;
+    const prevent = event.preventDefault;
+    const hide = event.stopImmediatePropagation;
+    const Sign = win.Event;
+    const send = win.EventTarget.prototype.dispatchEvent;
+    const toldOf = describe(win.MessageEvent.prototype, 'data').get;
+    const timeOf = describe(event, 'timeStamp').get;
+    const xOf = describe(mouse, 'clientX').get;
+    const yOf = describe(mouse, 'clientY').get;
+    const buttonsOf = describe(mouse, 'buttons').get;
+    const pointerOf = describe(win.PointerEvent.prototype, 'pointerType').get;
+    const keyOf = describe(win.KeyboardEvent.prototype, 'key').get;
+    const closest = win.Element.prototype.closest;
+    const editableOf = describe(
+      win.HTMLElement.prototype,
+      'isContentEditable',
+    ).get;
+    const shownOf = describe(image, 'currentSrc').get;
+    const srcOf = describe(image, 'src').get;
+    const hrefOf = describe(win.HTMLAnchorElement.prototype, 'href').get;
+    const selectionOf = win.getSelection;
+    const holds = win.Selection.prototype.containsNode;
+    const post = win.MessagePort.prototype.postMessage;
+    // The site the document's own relative addresses resolve against:
+    // that of the page around the frame, where they lead nowhere.
+    const own = /^https?:\/\/[^/]+/i.exec(doc.baseURI);
+    // The port to the page around the frame, which gets its other end.
+    const channel = new win.MessageChannel();
+    const port = channel.port1;
+    win.parent.postMessage({kissPreviewDragPort: true, nonce}, '*', [
+      channel.port2,
+    ]);
+    // Whether the last press was a mouse's, and began a drag; and when
+    // a press that began one was let go (the click a browser makes of
+    // that release is none), until something else comes after it.
+    let byMouse = false;
+    let dragged = false;
+    let letGoAt = -1;
+    // How many drags began here, and whether the last is under way.
+    let drags = 0;
+    let live = false;
+    // The sign the last `ask` was answered through.
+    let sign = null;
+
+    /** Tell the page around the frame *what* of the drag. */
+    function say(what) {
+      try {
+        app(post, port, [what]);
+      } catch (_e) {
+        // The port is gone with the page that held its other end.
+      }
+    }
+
+    /**
+     * The page around the frame says, of the drag under way, that it
+     * is over (given up there, or let go where this frame does not
+     * see), or asks whether this bridge is still there to tell of it.
+     * The port hears that whatever became of the document; the answer
+     * is left to a listener of this window (onProof): a sign is sent
+     * there.
+     */
+    function onTold(e) {
+      const told = app(toldOf, e, []);
+      if (!live || told.n !== drags) return;
+      if (told.t === 'over') {
+        live = false;
+      } else {
+        sign = new Sign(beat);
+        app(send, win, [sign]);
+      }
+    }
+
+    /**
+     * The sign of onTold has come: the listeners of this window are
+     * still there, this one and those that see the mouse.  A document
+     * the page has written over this one (document.open) has lost
+     * them: it has no answer.
+     */
+    function onProof(e) {
+      if (e !== sign) return;
+      app(hide, e, []);
+      say({t: 'alive'});
+    }
+
+    /** Whether *url* leads to another site than the page around. */
+    function elsewhere(url) {
+      return (
+        /^https?:\/\//i.test(url) && !(own && url.indexOf(own[0] + '/') === 0)
+      );
+    }
+
+    /**
+     * What a drag that begins on *target* drags out of the frame:
+     * {picture, url}, null for what stays the browser's.
+     */
+    function draggedAt(target) {
+      if (
+        app(editableOf, target, []) ||
+        app(closest, target, ['[draggable="true" i]'])
+      ) {
+        return null;
+      }
+      const img = app(closest, target, ['img']);
+      if (img) {
+        const url = app(shownOf, img, []) || app(srcOf, img, []);
+        return /^data:image\//i.test(url) || elsewhere(url)
+          ? {picture: true, url}
+          : null;
+      }
+      const link = app(closest, target, ['a[href]']);
+      // A link inside the selection is dragged as the selection.
+      if (!link || app(holds, app(selectionOf, win, []), [link, true])) {
+        return null;
+      }
+      const url = app(hrefOf, link, []);
+      return elsewhere(url) ? {picture: false, url} : null;
+    }
+
+    /**
+     * A press: by a mouse or not; it has begun no drag yet, and the
+     * release before it is past its click.
+     */
+    function onPointerDown(e) {
+      if (!e.isTrusted) return;
+      byMouse = app(pointerOf, e, []) === 'mouse';
+      dragged = false;
+      letGoAt = -1;
+    }
+
+    /**
+     * A drag starts.  The listener that decides on it (onDragStart)
+     * is to be the last to hear of it, after every listener of the
+     * page, which may cancel the drag.  This one, the first to hear
+     * of it, puts onDragRising last among the document's.
+     */
+    function onDragStarting() {
+      app(unlisten, doc, ['dragstart', onDragRising]);
+      app(listen, doc, ['dragstart', onDragRising]);
+    }
+
+    /**
+     * The drag has risen to the document, its last stop before the
+     * window: onDragStart is put last among the window's listeners,
+     * after those the page added before the drag and those it added
+     * on the drag's way up (a handler of the picture may add one).
+     * One the page adds later still, from a listener of the document
+     * that it added during this very drag, is not waited for: no
+     * turn comes after it to be put behind it.
+     */
+    function onDragRising() {
+      app(unlisten, win, ['dragstart', onDragStart]);
+      app(listen, win, ['dragstart', onDragStart]);
+    }
+
+    /** The browser starts a drag, which the page did not cancel. */
+    function onDragStart(e) {
+      if (!byMouse || !e.isTrusted) return;
+      try {
+        if (app(preventedOf, e, [])) return;
+        const what = draggedAt(app(targetOf, e, []));
+        if (!what) return;
+        app(prevent, e, []);
+        live = true;
+        dragged = true;
+        what.t = 'start';
+        what.n = ++drags;
+        what.x = app(xOf, e, []);
+        what.y = app(yOf, e, []);
+        say(what);
+      } catch (_e) {
+        // Not a thing with an address (the text of a selection).
+      }
+    }
+
+    /** The pointer moves, the button held; without it, it was let go unseen. */
+    function onMouseMove(e) {
+      if (!live || !e.isTrusted) return;
+      if (app(buttonsOf, e, []) % 2) {
+        say({t: 'move', x: app(xOf, e, []), y: app(yOf, e, [])});
+      } else {
+        live = false;
+        say({t: 'cancel'});
+      }
+    }
+
+    /**
+     * The button is let go: of a press that began a drag, at a time
+     * to know its click by (onClick); what a drag under way drags is
+     * dropped there.
+     */
+    function onMouseUp(e) {
+      if (!e.isTrusted) return;
+      if (dragged) letGoAt = app(timeOf, e, []);
+      if (!live) return;
+      live = false;
+      say({t: 'end', x: app(xOf, e, []), y: app(yOf, e, [])});
+    }
+
+    /**
+     * The click a browser makes of the release of a press that began
+     * a drag is none, however the drag ended.  It is the next thing
+     * to come after that release, and bears its time.  A press or a
+     * key in between (onPointerDown, onKeyDown, onKeyUp) means the
+     * release made no click: the click that follows is theirs,
+     * whatever time it bears (a clock may tick but ten times a
+     * second, and a key may go down in the tick of the release).
+     */
+    function onClick(e) {
+      if (!e.isTrusted) return;
+      const ofRelease = app(timeOf, e, []) === letGoAt;
+      letGoAt = -1;
+      if (!ofRelease) return;
+      app(prevent, e, []);
+      app(hide, e, []);
+    }
+
+    /**
+     * A key goes down: the release before it is past its click, and
+     * Escape calls the drag off.
+     */
+    function onKeyDown(e) {
+      if (!e.isTrusted) return;
+      letGoAt = -1;
+      if (!live || app(keyOf, e, []) !== 'Escape') return;
+      live = false;
+      say({t: 'cancel'});
+    }
+
+    /** A key is let go: the click that follows is its own (onClick). */
+    function onKeyUp(e) {
+      if (e.isTrusted) letGoAt = -1;
+    }
+
+    /** The pointer of a drag selects nothing on its way. */
+    function onSelectStart(e) {
+      if (live) app(prevent, e, []);
+    }
+
+    port.onmessage = onTold;
+    win.addEventListener(beat, onProof, true);
+    win.addEventListener('pointerdown', onPointerDown, true);
+    // The first to hear of a drag sees to it that the one that decides
+    // on it (onDragStart) comes after the page's own listeners.
+    win.addEventListener('dragstart', onDragStarting, true);
+    win.addEventListener('mousemove', onMouseMove, true);
+    win.addEventListener('mouseup', onMouseUp, true);
+    win.addEventListener('click', onClick, true);
+    win.addEventListener('keydown', onKeyDown, true);
+    win.addEventListener('keyup', onKeyUp, true);
+    win.addEventListener('selectstart', onSelectStart, true);
+  }
+
+  /**
+   * The drag bridge as the first script of a preview's document, to
+   * say hello by *nonce*, and to answer through an event of a name
+   * made up here.
+   */
+  function previewDragBridgeHtml(nonce) {
+    const args = '(window,"' + nonce + '","' + randomHex() + '");';
+    const call = '(' + previewDragBridge + ')' + args;
+    return '<script>' + call + '</' + 'script>';
+  }
+
+  /**
+   * The drag bridge of the document in *iframe* hands over its *port*
+   * (onPreviewHello).  The document before it in the frame is gone:
+   * its port is done with, and so is a drag out of it.
+   */
+  function takePreviewDragPort(iframe, port) {
+    if (previewDrag && previewDrag.iframe === iframe) endPreviewDrag();
+    const before = previewDragPorts.get(iframe);
+    if (before) before.close();
+    previewDragPorts.set(iframe, port);
+    previewOfPort.set(port, iframe);
+    port.onmessage = onPreviewDragSaid;
+  }
+
+  /**
+   * The drag bridge of a preview says something of a drag (*e*: the
+   * message on its port).  It tells where the pointer is in its
+   * frame; a frame that left the screen (its tab was left, the
+   * preview was drawn again) tells nothing of where it is in this
+   * page, and the pointer comes to this page itself from then on
+   * (onPreviewDragMouseMove).
+   */
+  function onPreviewDragSaid(e) {
+    const port = e.target;
+    const iframe = previewOfPort.get(port);
+    // A port that is done with (takePreviewDragPort) may still hand
+    // over what was on its way when it was closed (Firefox does): the
+    // document that said it is gone from the frame.
+    if (previewDragPorts.get(iframe) !== port) return;
+    const said = e.data;
+    const drag = previewDrag && previewDrag.port === port ? previewDrag : null;
+    // The bridge is there to tell (repeatPreviewDrag).
+    if (drag) drag.silent = 0;
+    const box = iframe.getClientRects()[0];
+    if (!box || said.t === 'alive') return;
+    const x = box.left + iframe.clientLeft + said.x;
+    const y = box.top + iframe.clientTop + said.y;
+    if (said.t === 'start') startPreviewDrag(port, said, x, y);
+    else if (!drag) return;
+    else if (said.t === 'move') movePreviewDrag(x, y);
+    else if (said.t === 'end') dropPreviewDrag(x, y);
+    else endPreviewDrag();
+  }
+
+  /**
+   * What the drag out of the preview in *iframe* carries (*said*: the
+   * bridge's `start`), as the data of a drag that a drop zone reads.
+   * A picture the daemon read for the preview is the file it is, a
+   * thing of this page (KissDrag.start).  Any other is what a picture
+   * dragged from the page of another site is: a file when its address
+   * holds its bytes, else its address and its markup; a link is its
+   * address.  Null for what is neither.
+   */
+  function previewDragData(iframe, said) {
+    const data = new window.DataTransfer();
+    // A browser keeps the `dropEffect` of a DataTransfer that no drag
+    // of its own made at 'none'.  As a property of the object itself
+    // it holds what a drop zone answers (sendPreviewDrag).
+    Object.defineProperty(data, 'dropEffect', {value: 'none', writable: true});
+    const url = String(said.url);
+    const file = said.picture ? previewPictures.get(iframe).get(url) : null;
+    if (file) {
+      const name = pathBaseName(file.path);
+      window.KissDrag.start(
+        {dataTransfer: data},
+        [{kind: 'media', url, name, path: file.path, machine: file.machine}],
+        '',
+      );
+    } else if (/^https?:\/\//i.test(url)) {
+      // The bridge leaves an address of this site to the browser; the
+      // previewed page may have made it say one all the same.
+      if (isOwnAddress(url)) return null;
+      data.setData('text/uri-list', url);
+      if (said.picture) {
+        const src = url.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+        data.setData('text/html', '<img src="' + src + '">');
+      } else {
+        data.setData('text/plain', url);
+      }
+    } else {
+      const held =
+        said.picture && /^data:image\//i.test(url)
+          ? fileFromDataUrl(url, fileNameFromUrl(url, ''))
+          : null;
+      if (!held) return null;
+      data.items.add(held);
+    }
+    return data;
+  }
+
+  /**
+   * A picture or a link of a preview starts to be dragged (*said*:
+   * the `start` of its bridge, on *port*), the pointer at (*x*, *y*)
+   * of this page: the picture, or the link's address, follows the
+   * pointer from here on.
+   */
+  function startPreviewDrag(port, said, x, y) {
+    // One left over by a frame that went away untold.
+    endPreviewDrag();
+    const iframe = previewOfPort.get(port);
+    const data = previewDragData(iframe, said);
+    if (!data) return;
+    dragSource = iframe;
+    const ghost = mkEl('div', 'kiss-drag-label following');
+    if (said.picture) {
+      const picture = mkEl('img');
+      picture.referrerPolicy = 'no-referrer';
+      picture.src = said.url;
+      ghost.appendChild(picture);
+    } else {
+      ghost.textContent = said.url;
+    }
+    document.body.appendChild(ghost);
+    previewDrag = {
+      iframe,
+      port,
+      n: said.n,
+      data,
+      ghost,
+      x,
+      y,
+      over: null,
+      takes: false,
+      looseAt: 0,
+      silent: 0,
+      timer: setInterval(repeatPreviewDrag, PREVIEW_DRAG_REPEAT_MS),
+    };
+    movePreviewDrag(x, y);
+  }
+
+  /**
+   * Send *el* the event *type* of the drag out of a preview, at the
+   * pointer, as a browser sends it for a drag (*related*: what the
+   * pointer came from, or went to).
+   *
+   * @returns {boolean} Whether a drop zone took it: the event was
+   *     cancelled and an effect named.
+   */
+  function sendPreviewDrag(type, el, related) {
+    const {data, x, y} = previewDrag;
+    data.dropEffect = 'copy';
+    const ev = new window.DragEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: x,
+      clientY: y,
+      relatedTarget: related || null,
+      dataTransfer: data,
+    });
+    el.dispatchEvent(ev);
+    return ev.defaultPrevented && data.dropEffect !== 'none';
+  }
+
+  /**
+   * The pointer of the drag out of a preview is at (*x*, *y*) of this
+   * page: what is dragged follows it, and what is under it is told,
+   * as a browser tells it of a drag (entered, left, over).
+   */
+  function movePreviewDrag(x, y) {
+    const drag = previewDrag;
+    drag.x = x;
+    drag.y = y;
+    drag.ghost.style.transform = 'translate(' + x + 'px, ' + y + 'px)';
+    // Null beyond the window.  The ghost is never it (pointer-events).
+    const el = document.elementFromPoint(x, y);
+    const left = drag.over;
+    if (el !== left) {
+      drag.over = el;
+      if (el) sendPreviewDrag('dragenter', el, left);
+      if (left) sendPreviewDrag('dragleave', left, el);
+    }
+    drag.takes = !!el && sendPreviewDrag('dragover', el, null);
+  }
+
+  /**
+   * The button of the drag out of a preview is let go at (*x*, *y*)
+   * of this page: what took the drag there gets the drop.
+   */
+  function dropPreviewDrag(x, y) {
+    movePreviewDrag(x, y);
+    const {over, takes} = previewDrag;
+    if (takes) sendPreviewDrag('drop', over, null);
+    else if (over) sendPreviewDrag('dragleave', over, null);
+    endPreviewDrag();
+  }
+
+  /**
+   * The drag out of a preview is over, if one is under way: what
+   * followed the pointer goes, its bridge is told (it may not know:
+   * the drag was given up here, or let go over this page), and the
+   * page is told as a browser tells it of the end of a drag (the
+   * drop zones give up their hints, KissDrag forgets what was
+   * dragged).
+   */
+  function endPreviewDrag() {
+    const drag = previewDrag;
+    if (!drag) return;
+    previewDrag = null;
+    clearInterval(drag.timer);
+    drag.ghost.remove();
+    drag.port.postMessage({t: 'over', n: drag.n});
+    document.dispatchEvent(
+      new window.DragEvent('dragend', {dataTransfer: drag.data}),
+    );
+  }
+
+  /**
+   * The drag out of a preview goes on while the pointer rests: what
+   * is under it hears of it again.  One whose button was let go
+   * without the frame or this page being told (the window was left)
+   * is given up.  So is one of a frame on show whose bridge, asked
+   * here each time whether it is there, has said nothing for
+   * PREVIEW_DRAG_SILENT runs of this: while the frame is on show the
+   * pointer's moves and its release go to the frame, and the
+   * document that told of them is gone from it, or written over (a
+   * frame that is hidden, or out of the page, leaves the pointer to
+   * this page: onPreviewDragMouseMove).
+   */
+  function repeatPreviewDrag() {
+    const drag = previewDrag;
+    const loose =
+      drag.looseAt && Date.now() - drag.looseAt > PREVIEW_DRAG_LOOSE_MS;
+    const shown = drag.iframe.getClientRects().length > 0;
+    if (shown) drag.silent++;
+    if (loose || drag.silent > PREVIEW_DRAG_SILENT) {
+      endPreviewDrag();
+    } else {
+      drag.port.postMessage({t: 'ask', n: drag.n});
+      movePreviewDrag(drag.x, drag.y);
+    }
+  }
+
+  /**
+   * The mouse moves over this page.  While a frame holds a press, a
+   * browser sends its moves to that frame; they come here during a
+   * drag out of a preview once the frame left the screen (a tab
+   * opened under the drag): the drag goes on from here.  A move
+   * without the button means it was let go: the bridge's `end` is on
+   * its way, or the release was missed (repeatPreviewDrag).
+   */
+  function onPreviewDragMouseMove(e) {
+    if (!previewDrag) return;
+    if (e.buttons % 2) movePreviewDrag(e.clientX, e.clientY);
+    else previewDrag.looseAt = previewDrag.looseAt || Date.now();
+  }
+
+  /** The button is let go over this page (onPreviewDragMouseMove). */
+  function onPreviewDragMouseUp(e) {
+    if (previewDrag) dropPreviewDrag(e.clientX, e.clientY);
+  }
+
+  /** Escape calls a drag out of a preview off. */
+  function onPreviewDragKeyDown(e) {
+    if (e.key === 'Escape') endPreviewDrag();
   }
 
   function hasPendingAttachments() {
@@ -38351,7 +44252,7 @@
 
   /**
    * Keep *prompt*, which *tab* (the chat on screen) is sending, for the
-   * daemon's answer when the folder picked for the chat in the header
+   * daemon's answer when the folder picked for the chat in the strip
    * is still being checked (workDirChecks): a task sent now would start
    * in the folder being left.  The prompt stays in the box and goes
    * out once the daemon's answer made the folder the chat's, or its
@@ -38571,17 +44472,6 @@
       if (heldForWorkDirCheck(tab, prompt, wait)) return;
     }
 
-    const wireAttachments = attachments
-      .filter(a => a.data)
-      .map(a => {
-        return {name: a.name, mimeType: a.type, data: a.data};
-      });
-    // A message that cannot fit in one frame is refused: the text and
-    // the files stay (the next send that fits clears the reason).
-    if (!fitsOneFrame([prompt, wireAttachments], PROMPT_TOO_LARGE)) return;
-    if (histCache[0] !== prompt) {
-      histCache.unshift(prompt);
-    }
     // `/ask <question>` in a chat whose task has ended asks about the
     // task a new task here would continue (the one a history click
     // loaded, else the chat's last), as it asks about the running task
@@ -38589,6 +44479,21 @@
     // starting one.
     const idleAsk =
       !isRunning && !!tab.backendChatId && /^\/ask\s+\S/.test(prompt);
+    // The machine the message's task runs on: the chat's own for a
+    // message to its task, the picked one for a new task.
+    const sendsTo =
+      isRunning || idleAsk
+        ? tabBoundMachine(activeTabId)
+        : tabMachine(activeTabId);
+    const wireAttachments = attachments
+      .filter(a => a.data)
+      .map(a => wireAttachment(a, sendsTo));
+    // A message that cannot fit in one frame is refused: the text and
+    // the files stay (the next send that fits clears the reason).
+    if (!fitsOneFrame([prompt, wireAttachments], PROMPT_TOO_LARGE)) return;
+    if (histCache[0] !== prompt) {
+      histCache.unshift(prompt);
+    }
     const unacked = unackedPrompt(
       tab,
       prompt,
@@ -38636,6 +44541,12 @@
         unacked.selectionEpoch = tab.selectionEpoch;
         tab.continueTaskId = '';
       }
+      // taskinfo-coverage:start
+      // Such a task runs under the budget the user set for the tab, as
+      // one sent while none runs does (below).
+      if (hasTaskBlock(prompt) && tabBudgetPicks.has(tab.id))
+        followUp.maxBudget = tabBudgetPicks.get(tab.id);
+      // taskinfo-coverage:end
       tab.unackedPrompts.push(unacked);
       api.appendUserMessage(followUp);
       resetComposerAfterSend();
@@ -38653,7 +44564,7 @@
       // project's default, else the default of its machine.
       model: chatModel(activeTabId),
       tabId: activeTabId,
-      // The machine the tab's tasks run on (the chat header's
+      // The machine the tab's tasks run on (the bottom strip's
       // drop-down); '' is this machine.  Sent: the daemon's binding
       // is the pick from here on.
       machine: tabMachine(activeTabId),
@@ -38680,7 +44591,7 @@
     // it in the chat's tree instead of the chat's last task.
     if (tab.continueTaskId) msg.continueTaskId = tab.continueTaskId;
     // The project a chat the daemon has not created yet starts in (the
-    // header's pick, or the project row the chat was opened from).  A
+    // strip's pick, or the project row the chat was opened from).  A
     // project is this daemon's: a task for a registered machine names
     // none.
     if (!tab.backendChatId && tabProjectPicks.has(tab.id) && !msg.machine) {
@@ -38691,8 +44602,14 @@
     // (showVoiceChat) and the daemon has bound it to no chat yet: the
     // stamp names the chat of the run.
     if (tab === voiceChatTab()) msg.voiceChat = true;
+    // taskinfo-coverage:start
+    // The budget the user set for the tab in the Task Info line
+    // (takeMetaBudget) is the task's, over its project's, the Settings
+    // sheet's and its machine's.
+    if (tabBudgetPicks.has(tab.id)) msg.maxBudget = tabBudgetPicks.get(tab.id);
+    // taskinfo-coverage:end
     // chatdefaults-coverage:start
-    // The folder the header shows is the one the task runs in.  On
+    // The folder the strip shows is the one the task runs in.  On
     // this machine that is workDirForTab (a chat in a project: its
     // project's default folder; any other chat: its own pick, else
     // the default of Settings), named as `workDir`.  On a registered
@@ -39312,6 +45229,8 @@
     attachments.forEach((att, idx) => {
       const chip = document.createElement('div');
       chip.className = 'file-chip' + (att.pending ? ' pending' : '');
+      // Where a file dragged from a machine is: the agent is told so.
+      if (att.path) chip.title = att.path;
       const isImage = !att.pending && (att.type || '').startsWith('image/');
       chip.innerHTML =
         (isImage
@@ -39727,6 +45646,10 @@
       selected:
         String(ev.selected || '') || (previous ? previous.selected : ''),
     });
+    // The list names the machine's routers: the Model row of a task
+    // whose settings name its router only as its SEA follows it
+    // (metaModelText).
+    paintMetaModel();
     if (machine === settingsMachine) renderDefaultModelSetting();
     // This daemon's default model is also what the panel of every
     // project that has none of its own shows.
@@ -39749,7 +45672,7 @@
   }
 
   /**
-   * Point the model picker at the machine the chat header's drop-down
+   * Point the model picker at the machine the bottom strip's drop-down
    * shows, the one the side panels show (sidebarMachine), and show the
    * model of the chat on screen (chatModel), which the chat's machine,
    * its project or the tab on screen may just have changed.  A move to
@@ -39984,17 +45907,59 @@
     return POPOVERS ? root.querySelector(':popover-open') : null;
   }
 
+  /**
+   * The row menu open inside `root` (the Chats panel, the Schedule
+   * list, the document for a menu of either), if any.
+   */
+  function openRowMenuIn(root) {
+    return POPOVERS
+      ? root.querySelector('.sidebar-item-actions:popover-open')
+      : null;
+  }
+
+  /** Close the row menu open inside `root`, if any. */
+  function closeRowMenuIn(root) {
+    const menu = openRowMenuIn(root);
+    if (menu) menu.hidePopover();
+  }
+
+  /** Close the row menu `menu`, if it is open. */
+  function closeRowMenu(menu) {
+    if (POPOVERS && menu.matches(':popover-open')) menu.hidePopover();
+  }
+
   /** The row menu open in the Chats panel, if any. */
   function historyOpenRowMenu() {
-    return POPOVERS
-      ? historyList.querySelector('.sidebar-item-actions:popover-open')
-      : null;
+    return openRowMenuIn(historyList);
   }
 
   /** Close the Chats panel's open row menu, if any. */
   function closeHistoryRowMenu() {
-    const menu = historyOpenRowMenu();
-    if (menu) menu.hidePopover();
+    closeRowMenuIn(historyList);
+  }
+
+  /**
+   * Whether the row menu open in a subpanel's list holds a rebuild of
+   * the list back: the rebuild would take the menu from under the
+   * pointer.  A menu whose delete was confirmed (its Delete is spent)
+   * waits for the reply to that removal, which rebuilds the list
+   * without its row or, when the daemon refused, says why on the
+   * panel's status line.
+   *
+   * @param {HTMLElement} list The list (the Schedule's).
+   * @param {string} removed The row key whose removal the rebuilding
+   *     reply answers, '' for any other reply.
+   * @returns {boolean}
+   */
+  function panelRowMenuParks(list, removed) {
+    const menu = openRowMenuIn(list);
+    if (!menu) return false;
+    const spent = menu.querySelector(
+      '.sidebar-item-confirm > .sidebar-confirm-yes:disabled',
+    );
+    return (
+      !spent || menu.closest('.sidebar-panel-row').dataset.rowKey !== removed
+    );
   }
 
   /**
@@ -40019,6 +45984,20 @@
   // changes size, would leave it behind.
   historyList.addEventListener('scroll', closeHistoryRowMenu, {passive: true});
   window.addEventListener('resize', onHistoryMenuResize);
+
+  /**
+   * The room a drop-down keeps to the window's lower edge, in px:
+   * main.css's --dropdown-gap, 16px or the bottom safe-area inset (the
+   * home indicator of a phone) where that is more.  A browser that
+   * cannot register the property as a length leaves its formula
+   * unresolved: the room is the 16px then.
+   *
+   * @returns {number}
+   */
+  function dropdownGap() {
+    const root = window.getComputedStyle(document.documentElement);
+    return parseFloat(root.getPropertyValue('--dropdown-gap')) || 16;
+  }
 
   /**
    * The size a menu's card likes to have.  The card is closed, or open
@@ -40046,7 +46025,8 @@
    * fits there, else on the side of the opener that has more room, cut
    * to that room (a cut card scrolls).  So the card never lies over
    * its opener, and it is inside the window on either side, also when
-   * the window no longer shows the opener.
+   * the window no longer shows the opener; it ends dropdownGap over
+   * the window's lower edge at the lowest.
    *
    * @param {HTMLElement} card The menu.
    * @param {number} height The height the card likes to have (cardSize).
@@ -40055,9 +46035,10 @@
   function hangCard(card, height, at) {
     const gap = 4;
     const edge = 8;
+    const floor = window.innerHeight - dropdownGap();
     const under = Math.max(edge, at.bottom + gap);
-    const over = Math.min(at.top - gap, window.innerHeight - edge);
-    const roomUnder = window.innerHeight - edge - under;
+    const over = Math.min(at.top - gap, floor);
+    const roomUnder = floor - under;
     const roomOver = over - edge;
     const below = height <= roomUnder || roomUnder >= roomOver;
     const shown = Math.min(height, below ? roomUnder : roomOver);
@@ -40102,7 +46083,8 @@
       return;
     }
     const btn = e.target.closest('button');
-    if (btn && !btn.closest(SIDEBAR_MENU_STAYS_OPEN)) closeHistoryRowMenu();
+    if (btn && !btn.closest(SIDEBAR_MENU_STAYS_OPEN))
+      closeRowMenu(e.currentTarget);
   }
 
   /**
@@ -40113,10 +46095,13 @@
    */
   function onSidebarRowMenuKey(e) {
     if (e.key === 'Enter' || e.key === ' ') return;
+    const menu = e.currentTarget;
     const items = Array.from(
-      e.currentTarget.querySelectorAll('button:not(:disabled)'),
+      menu.querySelectorAll('button:not(:disabled)'),
     ).filter(btn => btn.getClientRects().length > 0);
-    window.ContentContextMenu.menuKeyNav(e, items, null, closeHistoryRowMenu);
+    window.ContentContextMenu.menuKeyNav(e, items, null, () =>
+      closeRowMenu(menu),
+    );
   }
 
   /**
@@ -40234,7 +46219,7 @@
   // @@singularity:sharing-3@@
 
   /**
-   * Whether the chat the composer and the Task Info panel serve is
+   * Whether the chat the composer and the Task Info line serve is
    * one another user shared: what only its owner does is not offered
    * there.
    *
@@ -40977,16 +46962,83 @@
   }
 
   /**
-   * Show the OS user the daemon runs as at the left of the strip under
-   * the Chats list.
-   *
-   * @param {string} user The user's name.
+   * *ms* milliseconds as days, hours and minutes ("2d 3h 5m", "3h 5m",
+   * "5m"), the minutes rounded up: what is left never reads 0m.
    */
-  function setSidebarUser(user) {
-    const el = document.getElementById('sidebar-user');
-    if (!el) return;
-    el.textContent = user;
-    el.title = user;
+  function daysHoursMinutesText(ms) {
+    const total = Math.ceil(ms / ETA_MINUTE_MS);
+    const days = Math.floor(total / 1440);
+    const hours = Math.floor((total % 1440) / 60);
+    const minutes = total % 60;
+    if (days) return days + 'd ' + hours + 'h ' + minutes + 'm';
+    if (hours) return hours + 'h ' + minutes + 'm';
+    return minutes + 'm';
+  }
+
+  /**
+   * Time left by the Task Progress estimate, or age since this task
+   * ended.  A running row counts down to the estimate its daemon sent
+   * with it (`etaAt`; 0 says its last update had none).  A daemon of
+   * an earlier release sends none for as long as the task runs, so a
+   * row without one promises no estimate: it counts down to the one
+   * Task Progress last painted of its task (taskUpdateCache), which
+   * such a daemon does answer, and says no more than that the task
+   * runs until there is one.
+   */
+  function historyRowTime(data) {
+    if (data.outcome) {
+      const end = validEpochMs(data.endTs);
+      if (!isFinite(end)) return data.outcome;
+      return data.outcome + ' ' + taskLaunchedAgoText(end);
+    }
+    let etaAt = data.etaAt;
+    if (etaAt === undefined) {
+      const kept = taskUpdateCache.get(data.taskId);
+      if (!kept || !kept.eta) return 'running';
+      etaAt = kept.eta.at;
+    }
+    const left = validEpochMs(etaAt) - Date.now();
+    if (!isFinite(left)) return 'time left unknown';
+    return left > 0 ? daysHoursMinutesText(left) + ' left' : 'past estimate';
+  }
+
+  /** Refresh the subtitle without rebuilding the row or disturbing an open menu. */
+  function paintHistoryRowSubLine(line) {
+    const remote = line.dataset.machineName;
+    const name = remote
+      ? machineLabel(remote)
+      : localMachineName || 'this machine';
+    const text = historyRowTime(line.dataset) + ' · ' + name;
+    if (line.textContent !== text) line.textContent = text;
+  }
+
+  /**
+   * Refresh the subtitles of the Chats list: the estimate kept of a
+   * task (rememberTaskUpdate) changed, which a row counts down to
+   * where its daemon sent none with it.
+   */
+  function paintHistoryRowSubLines() {
+    historyList
+      .querySelectorAll('.sidebar-item-sub')
+      .forEach(paintHistoryRowSubLine);
+  }
+
+  /** The task and its chat header share this second line, including its machine. */
+  function makeHistoryRowSubLine(session) {
+    const line = document.createElement('span');
+    line.className = 'sidebar-item-sub';
+    const machine = sessionMachine(session);
+    if (machine) line.dataset.machineName = machine;
+    if (!session.is_running) {
+      line.dataset.outcome = session.failed ? 'failed' : 'done';
+      line.dataset.endTs = session.endTs || 0;
+    } else {
+      line.dataset.taskId = taskIdStr(session.task_id);
+      if (session.etaAt !== undefined) line.dataset.etaAt = session.etaAt;
+    }
+    paintHistoryRowSubLine(line);
+    scheduleLaunchedAgoRefresh();
+    return line;
   }
 
   /**
@@ -40998,19 +47050,23 @@
    */
   function setLocalMachineName(name) {
     localMachineName = name;
+    // @@singularity:machine-title@@
     for (const chip of historyList.querySelectorAll(
       '.sidebar-item-machine-local',
     )) {
       chip.textContent = name || 'this machine';
     }
+    historyList
+      .querySelectorAll('.sidebar-item-sub:not([data-machine-name])')
+      .forEach(paintHistoryRowSubLine);
   }
 
   /**
-   * Rebuild the WORKDIR filter: All, then the chat header's working
+   * Rebuild the WORKDIR filter: All, then the bottom strip's working
    * directories in order (the current one, then the ones adopted
    * before, newest first).  Fed by the daemon's `history` reply
    * (workDirs) and, between replies, by the client's own copy of the
-   * header's list (chatWorkDirList: a pick in the header or a fresh
+   * strip's list (chatWorkDirList: a pick in the strip or a fresh
    * configData).  The current selection survives a rebuild; a
    * selection naming a directory no longer listed falls back to All
    * and refetches, since no row could match it any more.
@@ -41026,14 +47082,8 @@
     rebuildFilterSelect(hfWorkDir, options, true);
   }
 
-  // Keep every on-screen "... ago" launch-age label current: history
-  // re-renders only happen on daemon broadcasts, so without this sweep
-  // a quiet panel would keep saying "just now" forever. The sweep is a
-  // 30 s timeout CHAIN, not a permanent interval: it is armed when a
-  // label is built and re-arms itself only while at least one label is
-  // still in the document, so a window that never renders history (or
-  // whose history was cleared) holds no live timer keeping the host
-  // process alive.
+  // One timer keeps the ages and countdowns current between history
+  // replies. It stops when the last label leaves the document.
   let launchedAgoRefreshTimer = null;
 
   function scheduleLaunchedAgoRefresh() {
@@ -41050,7 +47100,9 @@
       const text = taskLaunchedAgoText(ms);
       if (el.textContent !== text) el.textContent = text;
     });
-    if (labels.length > 0) scheduleLaunchedAgoRefresh();
+    const lines = document.querySelectorAll('.sidebar-item-sub');
+    lines.forEach(paintHistoryRowSubLine);
+    if (labels.length > 0 || lines.length > 0) scheduleLaunchedAgoRefresh();
   }
 
   /**
@@ -41191,19 +47243,23 @@
   }
 
   /**
-   * Tell the history list which chat and task the page shows now, of
-   * which machine -- the one the chat tab the Task Info rows describe
-   * is bound to (chatTargetTabId) -- and whether that tab runs a task.
+   * Tell the history list which chat and task the reader is looking
+   * at now, of which machine -- the one the chat tab the Task Info
+   * rows describe is bound to (chatTargetTabId) -- and whether that
+   * tab runs a task.  The task is named by its settings: those of the
+   * spliced-in neighbour the reader scrolled to (visibleNeighbour),
+   * else the ones the Task Info rows of the tab's own task are
+   * painted from; without them the active tab's own chat binding and
+   * task id stand in.
    *
-   * @param {object|null} s The task settings the Task Info rows are
-   *   painted from (the tab's own task, or the spliced-in neighbour
-   *   the reader scrolled to); without them the active tab's own chat
-   *   binding and task id stand in.
    * @returns {boolean} Whether the shown chat, task, machine or project
    *   changed, or the tab began or ceased to run a task (the highlight
    *   was repainted).
    */
-  function reportVisibleTask(s) {
+  function reportVisibleTask() {
+    const s = visibleNeighbour
+      ? adjacentTaskSettings.get(visibleNeighbour) || null
+      : metaShownSettings;
     const tab = getTab(activeTabId);
     const chatId = String((s && s.chat_id) || (tab && tab.backendChatId) || '');
     const rawTask =
@@ -41277,10 +47333,12 @@
     historyActiveMachine = machine;
     historyActiveProject = project;
     historyActiveRunning = running;
-    // The end of a task asks for no scroll of its own: the rebuild of
-    // the list that its end brings scrolls to the row, as every
-    // rebuild does (renderHistory).
-    if (!sameTask || running) historyActiveScrollPending = true;
+    // The end of a task asks for no scroll: its row is where it was.
+    // Nor does any change while the user is at the list (historyInUse):
+    // rows they scroll through, or one they press, stay where they are.
+    if ((!sameTask || running) && !historyInUse) {
+      historyActiveScrollPending = true;
+    }
     applyHistoryActiveTask();
     return true;
   }
@@ -41304,7 +47362,7 @@
    */
   function syncHistoryActiveTask() {
     // An unchanged task still needs the paint: the rows are fresh.
-    if (!reportVisibleTask(metaShownSettings)) applyHistoryActiveTask();
+    if (!reportVisibleTask()) applyHistoryActiveTask();
   }
 
   /**
@@ -41353,10 +47411,10 @@
    * on its chat's panel and on its project's -- with the running mark
    * while the chat's tab runs a task (the row's when its own task is
    * the one that runs) -- and, when a scroll is pending (the task
-   * changed or began to run, or the list was rebuilt — a rebuild
-   * lands at the top), bring the row into view: the row itself, or
-   * its chat's header while that panel is folded.  Called after every
-   * history render and on every change of the task.
+   * changed or began to run, or the list came to show another view,
+   * while the user was not at the list), bring the row into view: the
+   * row itself, or its chat's header while that panel is folded.
+   * Called after every history render and on every change of the task.
    */
   function applyHistoryActiveTask() {
     revealHistoryActiveProject();
@@ -41646,6 +47704,11 @@
       const mark = historyStatusMark(session);
       mark.classList.add('history-chat-status');
       btn.insertBefore(mark, btn.querySelector(':scope > .history-chat-title'));
+      // The subtitle follows the same task as the icon, even for a chat
+      // with an older local copy that the header opens on this machine.
+      const subtitle = btn.querySelector(':scope > .sidebar-item-sub');
+      if (subtitle) subtitle.remove();
+      btn.appendChild(makeHistoryRowSubLine(session));
     }
     syncHistoryGroupMachine(group);
     syncHistoryGroupFlags(group);
@@ -43824,6 +49887,7 @@
     let focusHeaderChatId = '';
     let focusHeaderCtrl = '';
     let focusProject = null;
+    let keptScrollTop = null;
     if (offset === 0) {
       // A refresh that returns exactly what is already on screen keeps
       // the existing DOM.  `tasks_updated` broadcasts arrive whenever
@@ -43838,6 +49902,12 @@
       // build time).  Everything else rebuilds as before.
       const tzNow = historyTzIdentity();
       const labelsNow = JSON.stringify(Array.from(machineLabels));
+      // The rows are of the view asked for last: a change of the search
+      // or of a filter asks at once, and the answer to an earlier
+      // request was dropped above.  Not so the rows the list held and
+      // is built from again while a page is on its way: those are of
+      // the view on screen.
+      const stream = awaited ? historyRenderedStream : historyViewKey();
       if (
         historyStreamSessions.length === sessions.length &&
         sessions.length > 0 &&
@@ -43874,6 +49944,9 @@
         // clearing of that search) lands here, and its matches must
         // still expand — or fold back — accordingly.
         reapplyAllHistoryGroupCollapse(false);
+        // The same rows found by another search, or grouped another way,
+        // are another view all the same.
+        noteHistoryView(stream);
         syncHistoryActiveTask();
         return;
       }
@@ -43952,10 +50025,12 @@
       historyStreamSessions = [];
       historyChatGroups.clear();
       scheduleHistoryMidnightRelabel(false);
-      // Emptying the list drops its scroll offset: the rebuilt list
-      // lands at the top, so the highlighted row is brought back into
-      // view once the rows exist.
-      historyActiveScrollPending = true;
+      // Emptying the list drops its scroll offset.  The view the list
+      // had (a refresh of its rows, the same rows built again) is put
+      // back where it was once the rows exist: the user may be reading
+      // it, far from the task on screen.  Another view (a search, a
+      // filter, another grouping) starts at its top (noteHistoryView).
+      if (noteHistoryView(stream)) keptScrollTop = historyList.scrollTop;
       historyList.innerHTML = '';
       buildHistoryProjectPanels();
       // A project's panel is listed even while there is no task at all.
@@ -44024,6 +50099,7 @@
       textSpan.textContent = itemText;
       div.appendChild(textSpan);
       // @@singularity:history-row-marks@@
+      div.appendChild(makeHistoryRowSubLine(s));
 
       const actions = document.createElement('div');
       actions.className = 'sidebar-item-actions';
@@ -44097,8 +50173,14 @@
     if (loader) historyList.appendChild(loader);
     historyOffset += sessions.length;
     historyHasMore = more;
+    // A scroll to the row of the task on screen that waited for the row
+    // runs below when these rows hold it (applyHistoryFilterVisibility):
+    // the list then stays at that row, not where it was.
+    const scrollWaited = historyActiveScrollPending;
     refreshHistorySeaOptions();
     relabelHistoryDaySeparators();
+    if (keptScrollTop !== null && historyActiveScrollPending === scrollWaited)
+      historyList.scrollTop = keptScrollTop;
     syncHistoryActiveTask();
     if (focusKey) {
       // The rebuild detached the focused row; give the keyboard the
@@ -44360,7 +50442,10 @@
       sub.style.top =
         Math.max(
           edge,
-          Math.min(at.top - gap, window.innerHeight - edge - size.height),
+          Math.min(
+            at.top - gap,
+            window.innerHeight - dropdownGap() - size.height,
+          ),
         ) + 'px';
     }
     sub.style.left = Math.max(edge, left) + 'px';
@@ -44536,7 +50621,9 @@
    * what is on screen is rebuilt in the other view with no refetch of
    * the list's stream: the loaded pages are the same rows either way
    * (the fast path is bypassed because the rendered view no longer
-   * matches).  Only the rows of the unfolded projects are asked for.
+   * matches), and the other grouping of them starts at the list's top
+   * (noteHistoryView).  Only the rows of the unfolded projects are
+   * asked for.
    */
   function onHistoryGroupByChange() {
     historyLegacyView = document.getElementById('hf-group-none').checked;
@@ -44747,7 +50834,7 @@
       const popH = pop.offsetHeight || 260;
       const popW = pop.offsetWidth || 220;
       let top = rect.bottom + 4;
-      if (top + popH > window.innerHeight - 4)
+      if (top + popH > window.innerHeight - dropdownGap())
         top = Math.max(4, rect.top - popH - 4);
       let left = rect.left;
       if (left + popW > window.innerWidth - 4)
@@ -45049,7 +51136,7 @@
   }
 
   // The registered machine whose settings the open settings sheet
-  // shows and saves ('' = this daemon): the chat header's machine when
+  // shows and saves ('' = this daemon): the bottom strip's machine when
   // the sheet opened.  Every settings command (getConfig, saveConfig
   // and the custom-model ones) carries it, and the server forwards the
   // command to that machine's daemon and stamps the reply with it.
@@ -45131,14 +51218,12 @@
     // to what was picked in it (media/panelExpand.js).
     if (window.PanelExpand) window.PanelExpand.close(sidebar);
     if (force !== true && document.body.classList.contains('remote-desktop')) {
-      sidebarOverlay.classList.remove('open');
       return;
     }
     // A menu of the Chats panel hangs from the drawer: it goes with it.
     closeHistoryRowMenu();
     closeHistoryFilterMenu();
     sidebar.classList.remove('open');
-    sidebarOverlay.classList.remove('open');
   }
 
   /**
@@ -45243,17 +51328,21 @@
 
   /**
    * Whether a popup opened after the sheet owns the Escape key: the
-   * date picker, an in-place promptlet editor, the model dropdown, a
-   * confirm/prompt dialog, a popover, the composer's autocomplete (the
-   * sheet covers nothing, so the composer beside it takes typing),
-   * something unfolded in place inside `panel` (an inline Delete /
-   * Cancel confirm, the server-reset question, the help of a settings
-   * box, the folder dialog) or the folder dialog or the sign-in window
-   * open beside the sheet with the keyboard in it.
+   * date picker, an in-place promptlet editor, the model dropdown, the
+   * list of a drop-down of the bottom strip (media/searchSelect.js),
+   * the Connectors search row with the keyboard in it and a text in
+   * its box (the key empties the box: onAppsSearchKey), a
+   * popover, the composer's autocomplete (the sheet covers nothing, so
+   * the composer beside it takes typing), something unfolded in place
+   * inside `panel` (an inline Delete / Cancel confirm, a question
+   * asked there, the help of a settings box, the folder dialog) or the
+   * folder dialog, the sign-in window or a question open beside the
+   * sheet with the keyboard in it.
    */
   function sheetHasInnerPopup(panel) {
     if (openPopoverIn(document)) return true;
     if (folderPickerFocused() || signinHasFocus()) return true;
+    if (questionHasFocus()) return true;
     if (autocomplete.style.display === 'block') return true;
     // The promptlet editor counts only while on screen: a search query
     // that filters its row out leaves the draft latched (editingTrickIndex
@@ -45262,7 +51351,12 @@
     if (openInlineConfirm(panel)) return true;
     if (document.getElementById('kiss-datepicker-pop')) return true;
     if (modelDropdown && modelDropdown.classList.contains('open')) return true;
-    if (document.querySelector('[data-dialog-cancel]')) return true;
+    if (document.querySelector('.search-select:not([hidden])')) return true;
+    if (
+      appsQuery.value &&
+      appsQuery.parentElement.contains(document.activeElement)
+    )
+      return true;
     return false;
   }
 
@@ -45384,12 +51478,12 @@
 
   /** The question, the help or the folder dialog unfolded in place in
    *  the Settings sheet (.config-question, .config-help,
-   *  #folder-picker), or null. */
+   *  #folder-picker, an .inline-question), or null. */
   function openConfigInline() {
     return (
       Array.from(
         document.querySelectorAll(
-          '.config-question, .config-help, #settings-panel #folder-picker',
+          '.config-question, .config-help, #settings-panel #folder-picker, #settings-panel .inline-question',
         ),
       ).find(inlineConfirmIsOpen) || null
     );
@@ -45445,7 +51539,7 @@
 
   // machinescope-coverage:start
   /**
-   * The chat header's machine may have changed while the settings
+   * The bottom strip's machine may have changed while the settings
    * sheet is open (a tab switch, the daemon's binding, another
    * surface's global pick): the sheet follows it.  The edits made so
    * far are saved to the machine they were made for (an unsaved
@@ -45463,7 +51557,7 @@
   // machinescope-coverage:end
 
   /**
-   * Point the open settings sheet at the machine the chat header shows
+   * Point the open settings sheet at the machine the bottom strip shows
    * and ask that machine's daemon for its settings, custom models and
    * sign-in states.
    */
@@ -47241,6 +53335,8 @@
     });
   }
 
+  // @@singularity:user-key@@
+
   // ---- Custom Models subpanel (<brand home>/MY_MODELS.json) ----
 
   // The daemon's last myModelsData list: one row per custom model.
@@ -47401,18 +53497,38 @@
    * @param {function(): void} then What the edit was in the way of.
    */
   function confirmCustomModelDiscard(then) {
-    confirmAction({
+    askInline({
       id: 'settings-discard-model-edit',
       message:
         'The custom model "' + customModelEditName + '" has unsaved changes.',
-      confirmLabel: 'Discard changes',
+      actions: [
+        {
+          label: 'Discard changes',
+          danger: true,
+          onClick: function () {
+            cancelCustomModelEdit();
+            then();
+          },
+        },
+      ],
       cancelLabel: 'Keep editing',
-      danger: true,
-      onConfirm: () => {
-        cancelCustomModelEdit();
-        then();
-      },
+      mount: mountAtCustomModelEdit,
     });
+  }
+
+  /**
+   * Put a question about the open custom-model edit under the edit's
+   * Save / Cancel row, with the Custom Models subpanel unfolded so
+   * that the question is seen.
+   * @param {HTMLElement} el The question.
+   */
+  function mountAtCustomModelEdit(el) {
+    setConfigSubpanelExpanded(
+      'custom-models-toggle',
+      'custom-models-body',
+      true,
+    );
+    document.querySelector('.custom-model-actions').after(el);
   }
 
   /**
@@ -47469,7 +53585,7 @@
     if (customModelEditName === null) return;
     customModelEditName = null;
     customModelEditLoaded = null;
-    removeNotification('settings-discard-model-edit');
+    withdrawQuestion('settings-discard-model-edit');
     if (customModelBoxSnapshot) {
       const snap = customModelBoxSnapshot;
       const dirty = customModelPreEditDirty || new Set();
@@ -47820,7 +53936,7 @@
     // So is the chat that runs the tasks spoken after the wake word.
     voiceChatId =
       typeof cfg.voice_chat_id === 'string' ? cfg.voice_chat_id : '';
-    // The docked task-info panel's Workdir / Max budget items fall
+    // The Task Info line's Workdir / Max budget items fall
     // back to these config values while the visible task has no
     // task_settings of its own, so a config change repaints them.
     configMaxBudget = finiteBudget(cfg.max_budget);
@@ -48500,9 +54616,7 @@
     // Stands in for the first tap or keystroke: after this the window is no
     // longer launching, so no backend event may switch tabs on its own.
     endLaunch: closeLaunchSwitch,
-    hideWelcome: function () {
-      if (welcome) welcome.style.display = 'none';
-    },
+    hideWelcome: hideWelcome,
     // How much file-link work is still being retained. Both numbers must
     // come back down; see forgetPendingFileLinks().
     pendingFileLinkCounts: function () {

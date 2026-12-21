@@ -101,9 +101,10 @@ class TestChatFavorite:
         th._save_task_extra({"endTs": 2_000}, task_id=first_id)
         row = th._chat_summaries([chat_id])[chat_id]
         assert (row["is_pinned"], row["is_favorite"], row["last_launched"]) == (True, False, 1_000)
-        # So does it when the chat's last task is deleted.
+        # Deleting the chat's last task deletes the chat, its pin with it.
         assert th._delete_task(first_id) == 1
-        assert th._chat_summaries([chat_id])[chat_id]["is_pinned"] is True
+        assert chat_id not in th._chat_summaries([chat_id])
+        assert th._set_chat_pinned(chat_id, True) is True
         assert th._set_chat_pinned(chat_id, False) is True
         assert th._chat_summaries([chat_id])[chat_id]["is_pinned"] is False
         assert th._set_chat_pinned("", True) is False

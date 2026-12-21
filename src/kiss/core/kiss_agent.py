@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from kiss.core import step_interrupt, stop_signal
+from kiss.core import step_interrupt, stop_signal, user_context
 from kiss.core.base import Base
 from kiss.core.config import DEFAULT_CONFIG, current_run_overlay
 from kiss.core.context_compaction import (
@@ -56,6 +56,7 @@ from kiss.core.models.model import (
     Model,
     collect_transcription_fees,
     hand_off_conversation,
+    openrouter_provider,
     parse_binary_attachments,
     plain_io,
     render_tool_call,
@@ -79,6 +80,7 @@ from kiss.core.models.model_info import (
     get_max_context_length,
     is_known_model,
     model,
+    run_effort,
 )
 from kiss.core.models.stream_abort import is_stall_error, stop_error
 from kiss.core.printer import truncate_result
@@ -2222,7 +2224,7 @@ class KISSAgent(Base):
                 self.step_count,
                 self.budget_used,
                 self.total_tokens_used,
-                finish_result[:200] if len(finish_result) > 200 else finish_result,
+                user_context.log_text(finish_result),
             )
             return finish_result
         return None
@@ -2871,19 +2873,27 @@ class KISSAgent(Base):
             # the pings again here (idempotent) before reading them.
             keep_alive.stop()
             # The step footer reports the step's generation call, so its
-            # usage is restored once the pings have been billed.
+            # usage is restored once the pings have been billed (or a Stop
+            # has ended their billing), and so is the context size it left:
+            # a ping's token count is not the conversation's (it lacks the
+            # reply whose tool call is running), and the compaction and
+            # hand-off rules read it.
             generation_usage = self.last_call_usage
-            for ping in keep_alive.responses:
-                # A keep-alive ping is a billed model call too; its
-                # duration is not measured (0).
-                self.last_call_usage = None
-                self._update_tokens_and_budget_from_response(ping)
-                self._print_llm_call(time.time())
-            self.last_call_usage = generation_usage
+            context_tokens = self.context_tokens_used
+            try:
+                for ping in keep_alive.responses:
+                    # A keep-alive ping is a billed model call too; its
+                    # duration is not measured (0).
+                    self.last_call_usage = None
+                    self._update_tokens_and_budget_from_response(ping)
+                    self._print_llm_call(time.time(), ping=True)
+            finally:
+                self.last_call_usage = generation_usage
+                self.context_tokens_used = context_tokens
             if keep_alive.last_ping_at is not None:
                 self._prompt_cache_touched_at = keep_alive.last_ping_at
                 logger.info(
-                    "Prompt cache kept warm with %d ping(s) during %s: agent=%s step=%d",
+                    "Prompt cache kept warm with %d billed ping(s) during %s: agent=%s step=%d",
                     len(keep_alive.responses),
                     function_call["name"],
                     self.name,
@@ -2953,6 +2963,7 @@ class KISSAgent(Base):
             self._handoff_context_tokens(),
             target,
             get_cache_discount(self.model),
+            DEFAULT_CONFIG.cache_capped_payback_floor,
         ):
             logger.debug(
                 "Skipped compaction dropping ~%d of %d context tokens: agent=%s step=%d",
@@ -3208,7 +3219,7 @@ class KISSAgent(Base):
             self.name,
             self.step_count,
             verdict.success,
-            verdict.text[:200],
+            user_context.log_text(verdict.text),
         )
         return self._result_in_finish_contract(verdict.text, verdict.text, verdict.success)
 
@@ -3644,9 +3655,20 @@ class KISSAgent(Base):
         """
         totals = self._usage_totals
         owed = self._unbilled_transcription_fees(totals)[0]
-        if totals.budget_used + owed >= self.max_budget:
+        if totals.budget_used + owed >= self._budget_cap():
             raise BudgetExceededError(f"Agent {self.name} budget exceeded.")
         return owed, self.budget_status_hook, self.budget_check_hook
+
+    def _budget_cap(self) -> float:
+        """Return the budget (USD) this run may spend, as a limit check finds it.
+
+        The ``max_budget`` the run was given.  An agent that runs one
+        session of a task whose budget can change meanwhile derives it
+        from that task's budget at every check instead
+        (``RelentlessAgent``'s session agents), so it must only read:
+        the keep-alive's thread asks too (:meth:`_budget_allows_ping`).
+        """
+        return self.max_budget
 
     def _check_task_budget(
         self,
@@ -3833,7 +3855,11 @@ class KISSAgent(Base):
         an unchanged ``Read`` (:func:`is_routine_turn`); empty (the
         default) changes nothing.  :attr:`_retry_effort` names the effort
         of the retry of a request the output-token cap cut short
-        (:meth:`_retry_at_low_effort`) and is consumed here.  The
+        (:meth:`_retry_at_low_effort`) and is consumed here.  Every
+        other turn runs at the ``run_effort`` of the model configuration
+        when it names one (a SEA's, as ``/eta`` sets ``low``; see
+        :func:`~kiss.core.models.model_info.run_effort`, the rule the
+        sub-agent dispatch check shares).  The
         override is applied only to a model whose catalog entry carries
         a ``thinking`` level (one that accepts an effort parameter),
         through the ``reasoning_effort`` key every adapter reads when it
@@ -3843,16 +3869,19 @@ class KISSAgent(Base):
         """
         self._routine_call = self._routine_next_turn
         self._routine_next_turn = False
-        level = self._retry_effort or (
-            DEFAULT_CONFIG.routine_turn_effort if self._routine_call else ""
+        # The entry the model was built with: a Bedrock id is no catalog key.
+        info = getattr(self.model, "info", None) or MODEL_INFO.get(self.model.model_name)
+        config = self.model.model_config if info is not None and info.thinking else None
+        level = "" if config is None else (
+            self._retry_effort
+            or (DEFAULT_CONFIG.routine_turn_effort if self._routine_call else "")
+            or run_effort(info, config)
         )
         self._retry_effort = ""
-        info = MODEL_INFO.get(self.model.model_name)
-        if not (level and info is not None and info.thinking):
+        if config is None or not level:
             self._routine_effort = ""
             yield
             return
-        config = self.model.model_config
         previous = config.get("reasoning_effort", _MISSING)
         config["reasoning_effort"] = level
         self._routine_effort = level
@@ -4080,9 +4109,12 @@ class KISSAgent(Base):
         more, so the tokens of a call can be priced again from the
         record.  Where a provider reports a total without the split, the
         adapter counts the unsplit tokens as long ones, the dearer kind,
-        and the record says what was priced.  Nothing of the agent is
-        written, so the keep-alive's thread prices its pings with it too
-        (:meth:`_budget_allows_ping`).
+        and the record says what was priced.  ``provider``, present when
+        the response names one, is the upstream provider OpenRouter
+        served the call from
+        (:func:`~kiss.core.models.model.openrouter_provider`).  Nothing of
+        the agent is written, so the keep-alive's thread prices its pings
+        with it too (:meth:`_budget_allows_ping`).
         """
         counts = self.model.extract_input_output_token_counts_from_response(response)
         # Adapters return 4 to 9 counts; the missing trailing ones are 0.
@@ -4147,6 +4179,9 @@ class KISSAgent(Base):
         }
         if cache_write_1h:
             usage["cache_write_long"] = cache_write_1h
+        provider = openrouter_provider(response)
+        if provider:
+            usage["provider"] = provider
         return usage, call_tokens
 
     def _budget_allows_ping(self, pings: list[Any]) -> bool:
@@ -4173,7 +4208,7 @@ class KISSAgent(Base):
             totals = self._usage_totals
             unbilled = self._unbilled_transcription_fees(totals)[0]
             unbilled += sum(self._usage_of_response(ping)[0]["cost"] for ping in pings)
-            budgets = [(totals.budget_used, self.max_budget)]
+            budgets = [(totals.budget_used, self._budget_cap())]
             if self.budget_status_hook is not None:
                 budgets.append(self.budget_status_hook())
             elif pings and self.budget_check_hook is not None:
@@ -4188,7 +4223,7 @@ class KISSAgent(Base):
             return False
         return True
 
-    def _print_llm_call(self, started: float) -> None:
+    def _print_llm_call(self, started: float, ping: bool = False) -> None:
         """Emit an ``llm_call`` event for the model call that just returned.
 
         One event per call, carrying the model, the call's own tokens and
@@ -4206,6 +4241,10 @@ class KISSAgent(Base):
 
         Args:
             started: ``time.time()`` taken right before the call.
+            ping: Whether the call was a keep-alive ping, which the event
+                then says: a ping sends a step's request again and
+                generates nothing, so a reader of the events tells it from
+                the step's own call.
         """
         usage = self.last_call_usage
         if self.printer is None or usage is None:
@@ -4219,6 +4258,7 @@ class KISSAgent(Base):
                 duration_ms=int((time.time() - started) * 1000),
                 routine=self._routine_call,
                 effort=self._routine_effort,
+                ping=ping,
                 **usage,
             )
         except Exception:

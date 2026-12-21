@@ -23,8 +23,13 @@ function run() {
   assert.strictEqual(tricksPanel.getAttribute('role'), 'region');
   assert.strictEqual(tricksPanel.getAttribute('aria-label'), 'Inject promptlet');
   assert.strictEqual(tricksPanel.parentNode.id, 'composer-panels');
+  // Only the content pane lies between the two in the document: it has
+  // no box of its own, and its tabs' views stand beside the chat or in
+  // its place.
+  const between = tricksPanel.parentNode.nextElementSibling;
+  assert.strictEqual(between.id, 'content-pane');
   assert.strictEqual(
-    tricksPanel.parentNode.nextElementSibling.id,
+    between.nextElementSibling.id,
     'input-area',
     'the promptlets open right above the composer',
   );

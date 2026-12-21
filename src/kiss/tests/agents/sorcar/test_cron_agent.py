@@ -34,6 +34,7 @@ import time
 import tracemalloc
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -61,7 +62,8 @@ from kiss.tests.agents.sorcar.test_audit0903_stop_timeout_lost_result import (
     _FakeDaemon,
     _StopKillDaemon,
 )
-from kiss.tests.conftest import posix_only
+from kiss.tests.agents.sorcar.test_dispatch_stop_cascade import _RecordingDaemon
+from kiss.tests.conftest import nproc_limit_lowered_to_one, posix_only, thread_start_can_be_starved
 from kiss.tests.persistence_helpers import use_home
 from kiss.tests.server.pause import Pause, Pauses
 
@@ -139,6 +141,13 @@ def _set_job_fields(job_id: str, **fields: object) -> None:
         if job["id"] == job_id:
             job.update(fields)
     cron_agent.save_jobs(jobs)
+
+
+def _run_due(job_id: str, **fields: object) -> dict[str, Any]:
+    """Make one job due (with *fields* rewritten), run a tick and return the job as stored."""
+    _set_job_fields(job_id, next_run_at=1.0, **fields)
+    assert tick(2.0) == 1
+    return next(job for job in load_jobs() if job["id"] == job_id)
 
 
 def _run_cli(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
@@ -1178,17 +1187,114 @@ def test_run_now_ignores_schedule_state() -> None:
     assert load_jobs()[0]["last_summary"] == "manual run"
 
 
+def test_a_run_records_when_it_ended_and_the_task_the_daemon_ran(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run's outcome carries when it was recorded and the daemon task of a prompt job.
+
+    The Schedule panel links a job's last run to the chat of that task
+    (``sidebar_panels.cron_jobs_report``).  A real dispatch against a
+    local-WSS daemon stand-in that ends the task it is given.  A run
+    that names no task (here the daemon is gone) takes the last run's
+    away, and "run now" is no scheduled run: ``last_run_at`` stays.
+    """
+    daemon = _RecordingDaemon("finish")
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+    job = _create(cron_job(
+        "create", name="digest", prompt="say hi", schedule="every 1d", deliver="none",
+    ))
+    before = time.time()
+    try:
+        reply = yaml.safe_load(cron_job("run_now", job_id=job["id"]))
+    finally:
+        daemon.close()
+    assert reply["ran"]["last_status"] == "ok"
+    first = load_jobs()[0]
+    assert first["last_task_id"] == "task-cascade-1"
+    assert before <= first["last_finished_at"] <= time.time()
+    assert first["last_run_at"] is None
+
+    reply = yaml.safe_load(cron_job("run_now", job_id=job["id"]))
+    assert reply["ran"]["last_status"] == "error"
+    second = load_jobs()[0]
+    assert second["last_task_id"] == ""
+    assert second["last_finished_at"] >= first["last_finished_at"]
+
+
+def _starve_the_start_of(
+    job_id: str, held: Pause, limit: contextlib.ExitStack, frame_locals: dict[str, Any],
+) -> bool:
+    """``Pause`` matcher at ``_launch``: once *held* holds a run, *job_id*'s thread cannot start.
+
+    No thread starts from then on, until *limit* is closed.  Bound with ``partial``.
+    """
+    if frame_locals["job"]["id"] == job_id:
+        held.paused.wait(30)
+        limit.enter_context(nproc_limit_lowered_to_one())
+    return False
+
+
+def test_a_tick_that_saves_a_failed_start_keeps_a_running_jobs_last_outcome_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While a job runs, the store shows its last run's status, time and task together.
+
+    A tick whose due job cannot start saves its jobs once more, the
+    record it launched a sibling's run with among them
+    (``_launch_or_record``).  A run that noted its task on that record
+    had the save store the last run's status and time with no task, or
+    with the new run's.  Here the first of two due jobs is held as it
+    delivers its result (an error that names no task: its daemon is
+    gone) while the process can start no thread for the second.
+    """
+    if not thread_start_can_be_starved():
+        pytest.skip("RLIMIT_NPROC cannot starve Thread.start on this host")
+    daemon = _RecordingDaemon("finish")
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+    running = _create(cron_job(
+        "create", name="digest", prompt="say hi", schedule="every 1d", deliver="none",
+    ))
+    try:
+        cron_job("run_now", job_id=running["id"])
+    finally:
+        daemon.close()
+    unstarted = _create(cron_job("create", name="b", command="echo b", schedule="every 1d"))
+    _set_job_fields(running["id"], next_run_at=1.0)
+    _set_job_fields(unstarted["id"], next_run_at=1.0)
+    last = load_jobs()[0]
+    assert (last["last_status"], last["last_task_id"]) == ("ok", "task-cascade-1")
+    held = Pause(cron_agent._deliver.__code__, _any_run)
+    with contextlib.ExitStack() as limit, Pauses(held, Pause(
+        cron_agent._launch.__code__, partial(_starve_the_start_of, unstarted["id"], held, limit),
+    )):
+        assert tick(2.0, wait=False) == 1
+        limit.close()
+        assert held.paused.is_set(), "the run never got as far as its delivery"
+        meanwhile, failed = load_jobs()
+    assert failed["last_summary"].startswith("could not start: RuntimeError:"), failed
+    outcome = ("last_status", "last_finished_at", "last_task_id")
+    assert [meanwhile[key] for key in outcome] == [last[key] for key in outcome]
+    ended = _wait_for_run(running["id"])
+    assert (ended["last_status"], ended["last_task_id"]) == ("error", "")
+
+
 def test_tick_disables_malformed_job_and_runs_the_rest() -> None:
     bad = _create(cron_job("create", name="bad", command="echo no", schedule="every 1m"))
     good = _create(cron_job("create", name="good", command="echo yes", schedule="every 1m"))
     _set_job_fields(bad["id"], next_run_at="not-a-number")
     _set_job_fields(good["id"], next_run_at=1.0)
+    started = time.time()
     assert tick(2.0) == 1
     by_id = {job["id"]: job for job in load_jobs()}
     assert by_id[bad["id"]]["enabled"] is False
     assert by_id[bad["id"]]["last_status"] == "error"
     assert "malformed" in by_id[bad["id"]]["last_summary"]
     assert by_id[good["id"]]["last_summary"] == "yes"
+    # Both outcomes are stamped with the clock's time, not the tick's,
+    # and neither names a task of the daemon: a command job has none.
+    for job in by_id.values():
+        assert started <= job["last_finished_at"] <= time.time()
+        assert job["last_task_id"] == ""
     # The listing still shows every job, a time it cannot render as
     # stored: the malformed one, and a next run past the calendar's end.
     far = _create(cron_job("create", name="far", command="echo far", schedule="every 3000000d"))
@@ -2683,6 +2789,8 @@ def test_every_connector_word_resolves_to_a_sea_with_a_status_hook() -> None:
     """Each SEA named by CONNECTOR_WORDS exposes connection_status(); none is connected here."""
     import importlib
 
+    from kiss.agents.third_party_agents._google_oauth import GoogleSession
+
     for word, (sea, label) in cron_agent.CONNECTOR_WORDS.items():
         module = importlib.import_module(f"kiss.agents.third_party_agents.{sea}.{sea}_sea")
         assert module.connection_status() == "", (word, sea)
@@ -2690,6 +2798,14 @@ def test_every_connector_word_resolves_to_a_sea_with_a_status_hook() -> None:
         assert problem is not None and problem.startswith(f"{label} is not connected"), word
         # The sidebar section that reconnects it, by the title it has there.
         assert f"Open the Connectors panel (or /{sea} authenticate)" in problem, word
+        # A job that mentions reconnecting is held once its run failed on the
+        # connector, whether the failure names its label, its command or, as
+        # the error of a signed-out Google tool does, its service id.
+        with pytest.raises(RuntimeError, match="is not connected") as signed_out:
+            GoogleSession(module._SERVICE).get("https://www.googleapis.com")
+        for failure in (label, f"/{sea} authenticate failed", str(signed_out.value)):
+            held = cron_agent.connector_problem(f"reconnect {word}", failure=failure)
+            assert held == problem, (word, failure)
     assert cron_agent.CONNECTOR_WORDS["googlechat"][0] == "googlechat"
 
 
@@ -2699,6 +2815,63 @@ def test_connector_preflight_skips_authentication_and_in_chat_jobs() -> None:
     assert cron_agent.connector_problem("/gmail authenticate") is None
     assert cron_agent.connector_problem("Reconnect Google Drive for me") is None
     assert cron_agent.connector_problem("Summarise my Gmail inbox", in_chat=True) is None
+    # A prompt that reconnects keeps its exemption after a failure that does not
+    # name the connector, and loses it once its own run failed on the connector.
+    reconnect = "Reconnect Google Drive for me"
+    assert cron_agent.connector_problem(reconnect, failure="Error code: 402") is None
+    held = cron_agent.connector_problem(reconnect, failure="The Google Drive sign-in failed")
+    assert held is not None and held.startswith("Google Drive is not connected")
+    assert cron_agent.connector_problem(
+        "Summarise my Gmail inbox", in_chat=True, failure="Gmail is not authenticated",
+    ) is None
+
+
+def test_a_prompt_that_mentions_authenticating_is_held_once_its_run_failed_on_the_connector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job whose own run reported the signed-out connector starts no further run.
+
+    The hourly Gmail triage of the 2026-12-19 audit ("if Gmail is not
+    authenticated, stop instead of trying to authenticate") was exempt
+    from the pre-flight for the word alone and started an agent every
+    hour for weeks.  No daemon runs here: a dispatched run ends with
+    "Cannot connect to the sorcar daemon", a held one with the
+    connector's message.
+    """
+    monkeypatch.delenv("KISS_SORCAR_LOCAL", raising=False)
+    job = _create(cron_job(
+        "create", name="triage", schedule="every 1h",
+        prompt="Triage Gmail; if it is not authenticated, stop instead of trying to authenticate",
+    ))
+    dispatched = "Cannot connect to the sorcar daemon"
+    # The first run is dispatched (the prompt may be the one that reconnects),
+    # and so is the next after a failure that does not name the connector.
+    assert dispatched in _run_due(job["id"])["last_summary"]
+    assert dispatched in _run_due(job["id"])["last_summary"]
+    # ... or that has the connector's name inside another word.
+    other = _run_due(job["id"], last_summary="DebugMail API timed out")
+    assert dispatched in other["last_summary"]
+    # The run's own report named Gmail: the job is held, for free, and says so once.
+    report = "<h3>Gmail triage didn't run: Gmail is not authenticated</h3>"
+    held = _run_due(job["id"], last_summary=report)
+    assert held["last_summary"].startswith("Gmail is not connected: this scheduled job")
+    assert "/gmail authenticate" in held["last_summary"] and held["enabled"] is True
+    again = _run_due(job["id"])
+    assert again["last_delivery"] == ["repeat of the previous failure (1): not delivered again"]
+    log = (tmp_path / "cron" / "output" / f"{job['id']}.md").read_text(encoding="utf-8")
+    assert log.count("Gmail is not connected") == 1
+    # Signed in again (the record a sign-in leaves): the job runs by itself.
+    record = tmp_path / "third_party_agents" / "gmail" / "oauth.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps(
+        {"refresh_token": "r", "access_token": "a", "expires_at": time.time() + 3600}
+    ), encoding="utf-8")
+    assert dispatched in _run_due(job["id"])["last_summary"]
+    # A connector whose error names its service id, not its label, is held too.
+    drive = "Back up to Google Drive; if it is signed out, do not try to reconnect it"
+    error = "google_drive is not connected; call authenticate_google_drive() first"
+    held = _run_due(job["id"], prompt=drive, last_summary=error)
+    assert held["last_summary"].startswith("Google Drive is not connected: this scheduled job")
 
 
 def test_cron_prompt_sea_adds_the_scheduled_run_rules_to_the_prompt_it_is_given() -> None:

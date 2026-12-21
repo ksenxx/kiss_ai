@@ -37,6 +37,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -179,6 +180,8 @@ def _site(port: int = 0) -> tuple[_Site, str]:
     _Hits.app_window_open = False
     _Hits.close = False
     _Hits.saved = None
+    _Hits.positions = None
+    _Hits.elsewhere = None
     httpd = _Site(port)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, f"http://127.0.0.1:{httpd.server_port}/"
@@ -628,6 +631,13 @@ def test_opens_the_daemon_url_detached(tmp_path: Path) -> None:
     # Only macOS needs the picker off: there the browser outlives its window.
     picker = {"show_picker_on_startup": False} if _MACOS else {}
     assert json.loads(local_state.read_text()) == {"profile": profiles | picker, "browser": {}}
+    # And only there may the daemon's pages move their window to any display: the popup's
+    # way back to a window the browser lost.  The site is the one the window shows.
+    preferences = local_state.parent / standalone_app.brand_slug() / "Preferences"
+    if _MACOS:
+        assert _window_management(preferences) == {f"{url},*": {"setting": 1}}
+    else:
+        assert not preferences.exists()
 
 
 def test_a_local_state_that_cannot_take_the_picker_setting_is_left_alone(tmp_path: Path) -> None:
@@ -683,6 +693,99 @@ def test_the_picker_setting_is_not_written_under_a_running_browser(tmp_path: Pat
         assert standalone_app.profile_browser_pid(tmp_path) is None, target
     assert standalone_app.disable_profile_picker(tmp_path)
     assert json.loads(local_state.read_text()) == {"profile": {"show_picker_on_startup": False}}
+
+
+def _window_management(preferences: Path) -> Any:
+    """The sites the profile's file *preferences* lets manage their windows, as it names them."""
+    exceptions = json.loads(preferences.read_text())["profile"]["content_settings"]["exceptions"]
+    return exceptions["window_placement"]
+
+
+def test_the_app_profile_lets_the_daemons_pages_manage_their_window(tmp_path: Path) -> None:
+    """The daemon's site gets Chromium's window-management permission in the app's profile.
+
+    A profile that never ran gets a ``Preferences`` with the grant
+    alone; one the browser wrote keeps everything else, and an entry
+    of the site that is no grant becomes one.  The site is named as
+    Chromium names an origin: scheme, host and port (the scheme's own
+    when the URL names none, an IPv6 host in brackets).
+    """
+    preferences = tmp_path / "app" / "Preferences"
+    assert standalone_app.allow_window_management(tmp_path, "app", "http://127.0.0.1:8787/x?y")
+    written = preferences.read_text()
+    assert json.loads(written) == {
+        "profile": {"content_settings": {"exceptions": {
+            "window_placement": {"http://127.0.0.1:8787,*": {"setting": 1}},
+        }}},
+    }
+    assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)  # granted
+    assert preferences.read_text() == written
+    theirs = {"https://example.com:443,*": {"last_modified": "1", "setting": 1}}
+    refused = {"https://localhost:443,*": {"last_modified": "2", "setting": 2}}
+    exceptions: dict[str, Any] = {"geolocation": {}, "window_placement": theirs | refused}
+    others = {
+        "browser": {"window_placement": {}},
+        "profile": {"name": "app", "content_settings": {"exceptions": exceptions}},
+    }
+    preferences.write_text(json.dumps(others))
+    for url in ("https://LOCALHOST/", "http://[::1]:8787/"):
+        assert standalone_app.allow_window_management(tmp_path, "app", url), url
+    exceptions["window_placement"] = theirs | {
+        "https://localhost:443,*": {"setting": 1},
+        "http://[::1]:8787,*": {"setting": 1},
+    }
+    assert json.loads(preferences.read_text()) == others, "the grants, and nothing else, changed"
+
+
+@posix_only("Chromium's SingletonLock is a symbolic link")
+def test_a_profile_that_cannot_take_the_window_grant_is_left_alone(tmp_path: Path) -> None:
+    """No web site to name, a file that is not the browser's, a browser on the profile: no write.
+
+    Nor is the file written that a browser has made since this launch
+    looked for it (that browser's, started by a launch that did not
+    wait for the lock), nor one that cannot be.
+    """
+    preferences = tmp_path / "app" / "Preferences"
+    no_sites = (
+        "", "file:///x", "ftp://localhost:123/", "http://", "http://127.0.0.1:port/",
+        "http://127.0.0.1:0/", "http://[::1/", "http://bad host:88/", "http://bücher.example/",
+    )
+    for url in no_sites:
+        assert not standalone_app.allow_window_management(tmp_path, "app", url), url
+    assert not preferences.parent.exists()
+    preferences.mkdir(parents=True)  # no regular file
+    assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)
+    preferences.rmdir()
+    nowhere = '{"profile": {"content_settings": {"exceptions": {"window_placement": 5}}}}'
+    for content in ("{not JSON", "[]", '{"profile": []}', nowhere):
+        preferences.write_text(content)
+        assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)
+        assert preferences.read_text() == content
+    preferences.write_text("{}")
+    lock = tmp_path / "SingletonLock"
+    lock.symlink_to(f"host-{os.getpid()}")
+    assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)
+    lock.unlink()
+    preferences.parent.chmod(0o500)
+    try:
+        assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)
+    finally:
+        preferences.parent.chmod(0o700)
+    assert preferences.read_text() == "{}"
+    preferences.unlink()
+
+    def browser_starts(frame: FrameType, event: str, arg: object) -> None:
+        if event == "call" and frame.f_code is standalone_app.atomic_write_text.__code__:
+            sys.setprofile(None)
+            preferences.write_text('{"profile": {"name": "its own"}}')
+
+    sys.setprofile(browser_starts)
+    try:
+        assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)
+    finally:
+        sys.setprofile(None)
+    assert preferences.read_text() == '{"profile": {"name": "its own"}}'
+    assert os.listdir(preferences.parent) == ["Preferences"], "the file written out is removed"
 
 
 def test_without_a_daemon_url_fails_with_a_message(tmp_path: Path) -> None:
@@ -954,6 +1057,9 @@ def test_browser_handing_off_to_a_running_instance_is_a_success(tmp_path: Path) 
 _MOVED_BOUNDS = (123, 77, 640, 480)
 """Where ``_Hits``'s page moves the macOS popup window to: left, top, width, height."""
 
+_TRUE_PLACE = (163, 107)
+"""Where a test has ``_Hits`` say the window server has a popup that reads another place."""
+
 
 class _Hits(http.server.BaseHTTPRequestHandler):
     """A one-page site that records every request path.
@@ -970,13 +1076,24 @@ class _Hits(http.server.BaseHTTPRequestHandler):
     the site answers kiss-app's question whether the popup is open
     (``/api/app-window``) with ``app_window_open``, which the test sets:
     the daemon learns it from the popup's WebSocket connection, which
-    this page does not make.
+    this page does not make.  The popup's question where the window
+    server has its window (``/api/app-window-position``) is answered
+    as the daemon answers it, and kept with its answer, once the test
+    has set ``positions`` to a list: the app's browser is looked up
+    under ``KISS_HOME``, which must be the test's by then.  Until
+    then the site cannot tell.  A popup that reads another place than
+    ``elsewhere``, once a test has set that, is told that the window
+    server has its window there: what the window server says of a
+    window the browser lost, which takes a second display to bring
+    about.
     """
 
     paths: list[str] = []
     app_window_open = False
     close = False
     saved: tuple[int, int, int, int] | None = None
+    positions: list[tuple[str, dict[str, object]]] | None = None
+    elsewhere: tuple[int, int] | None = None
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         self.paths.append(self.path)
@@ -988,6 +1105,18 @@ class _Hits(http.server.BaseHTTPRequestHandler):
             ctype = "text/javascript" if media.endswith(".js") else ctype
         elif path == standalone_app.APP_WINDOW_API:
             body = json.dumps({"open": self.app_window_open}).encode()
+            ctype = "application/json"
+        elif path == standalone_app.APP_WINDOW_POSITION_API:
+            answer: dict[str, object] = {"position": None, "fit": False}
+            if _Hits.positions is not None:
+                asked = standalone_app.app_window_bounds(query)
+                place = _Hits.elsewhere
+                if place and asked and not _fits([asked[:2]], [place], _BOUNDS_SLACK):
+                    answer = {"position": place, "fit": False}
+                else:
+                    answer = standalone_app.app_window_position_answer(query)
+                _Hits.positions.append((query, answer))
+            body = json.dumps(answer).encode()
             ctype = "application/json"
         elif path == "/close":
             saved = json.loads(urllib.parse.parse_qs(query).get("saved", ["null"])[0])
@@ -1102,7 +1231,10 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
     symlinks dies at once with "GPU process isn't usable", so the page
     loading proves the copies and the re-signed executable work.
 
-    The window is the popup ``media/appWindow.html`` opens.  A reopen
+    The window is the popup ``media/appWindow.html`` opens.  It asks
+    where the window server has its window and, told twice that this
+    is not where its page reads it (as of a window the browser lost),
+    moves there.  A reopen
     (``open -a``, a second kiss-app) brings it to the front, also
     while the popup is between connections (the daemon restarted): a
     second kiss-app waits for it to connect again rather than opening
@@ -1132,6 +1264,9 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
     monkeypatch.setenv("HOME", env["HOME"])
     monkeypatch.setenv("KISS_HOME", env["KISS_HOME"])
     monkeypatch.setattr(standalone_app, "_app_browser", None)
+    monkeypatch.setattr(standalone_app, "_separate_spaces", None)
+    _Hits.positions = []
+    _Hits.elsewhere = _TRUE_PLACE
     profile = Path(env["KISS_HOME"]) / "webapp-profile"
     bundle = tmp_path / "home" / "Applications" / f"{BRAND['product_name']}.app"
     exe_copy = bundle / "Contents" / "MacOS" / browser.name
@@ -1162,8 +1297,21 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         assert standalone_app.macos_bundle_pid(bundle) == pid
         # The browser the daemon takes a popup that connects now to run in.
         assert standalone_app.app_browser_pid() == pid
-        placed = _macos_windows(pid, [_MOVED_BOUNDS], _BOUNDS_SLACK)
-        assert _fits(placed, [_MOVED_BOUNDS], _BOUNDS_SLACK), (placed, _Hits.paths)
+        # The popup may move its window to any display (kiss-app allowed
+        # its site that before this browser started), so it asks the
+        # daemon where the window server has the window.  Of the window
+        # at the place its page moved it to, the site says what the
+        # window server says of a window the browser lost: that it is
+        # elsewhere.  Told so twice of the same bounds, the popup moves
+        # there, and is then told (by the window server itself) that
+        # its window is where its page reads it.
+        there = (*_TRUE_PLACE, *_MOVED_BOUNDS[2:])
+        placed = _macos_windows(pid, [there], _BOUNDS_SLACK)
+        assert _fits(placed, [there], _BOUNDS_SLACK), (placed, _Hits.positions, _Hits.paths)
+        assert _wait_for(_popup_told_its_place), (_Hits.positions, _Hits.paths)
+        asked = [query for query, _ in _Hits.positions or []]
+        lost = asked[: asked.index("bounds=" + ",".join(map(str, placed[0])))]
+        assert len(lost) >= 2 and lost[-1] == lost[-2], _Hits.positions
         # A click on the running app's icon (what `open -a` sends: a
         # reopen event) brings that window to the front and opens no
         # other, which it would for an app window (Chromium opens a new
@@ -1433,6 +1581,21 @@ def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
     finally:
         reserved.close()
         subprocess.run(["pkill", "-f", f"user-data-dir={profile}"], check=False)
+
+
+def _popup_told_its_place() -> bool:
+    """Whether the site told the popup at ``_TRUE_PLACE`` that its window is where it reads it."""
+    there = (*_TRUE_PLACE, *_MOVED_BOUNDS[2:])
+    fit = standalone_app.macos_separate_spaces()
+    for query, answer in list(_Hits.positions or []):
+        bounds = standalone_app.app_window_bounds(query)
+        if (
+            bounds is not None
+            and _fits([bounds], [there], _BOUNDS_SLACK)
+            and answer == {"position": bounds[:2], "fit": fit}
+        ):
+            return True
+    return False
 
 
 def _popup_found(pid: int) -> bool:

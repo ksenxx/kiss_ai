@@ -48,6 +48,8 @@ class ConfigReplyShapeTest(TwoClientHarness):
             },
         )
         self.assertEqual(set(saved) - {"ts"}, set(got) - {"ts"})
+        # Neither names the daemon's user: no part of the page shows one.
+        self.assertNotIn("user", got)
         self.assertIn("apiKeys", saved)
         self.assertEqual(saved["machine"], got["machine"])
         self.assertEqual(saved["config"]["work_dir"], got["config"]["work_dir"])

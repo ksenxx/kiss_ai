@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from kiss.core import config as config_module
-from kiss.core import key_store, user_context
+from kiss.core import key_store, model_access, user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import (
     DEFAULT_MAX_BUDGET,
@@ -219,7 +219,7 @@ DEFAULTS: dict[str, Any] = {
     "refusal_fallback_model": os.environ.get(
         "KISS_REFUSAL_FALLBACK_MODEL", DEFAULT_REFUSAL_FALLBACK_MODEL
     ),
-    # The chat header's machine drop-down pick: the registered machine a
+    # The bottom strip's machine drop-down pick: the registered machine a
     # new chat's tasks run on ("" = this machine), one global setting
     # for every surface (``setMachine`` / ``machineChanged``).
     "last_machine": "",
@@ -227,6 +227,12 @@ DEFAULTS: dict[str, Any] = {
     # drawn on first use (:func:`voice_chat_id`): one for every surface
     # of this daemon, so the spoken tasks share one conversation.
     "voice_chat_id": "",
+    # The languages the user speaks to the voice input ("en,hi,bn"; "" =
+    # any language).  Mirrored into ``DEFAULT_CONFIG.voice_languages`` by
+    # :func:`apply_config_to_env`; each utterance is then told to be one of
+    # them (kiss.server.language_id).  The same KISS_VOICE_LANGUAGES
+    # variable as ``Config`` seeds the default.
+    "voice_languages": os.environ.get("KISS_VOICE_LANGUAGES", ""),
 }
 
 RETIRED_KEYS: frozenset[str] = frozenset(
@@ -2586,8 +2592,9 @@ def apply_config_to_env(cfg: dict[str, Any]) -> None:
 
     Sets ``max_budget``, ``claude_code_use_subscription``,
     ``codex_use_subscription``, ``compaction`` (as
-    ``tool_output_compaction``), ``summaries`` and
-    ``refusal_fallback_model`` on the default config.
+    ``tool_output_compaction``), ``summaries``,
+    ``refusal_fallback_model`` and ``voice_languages`` on the default
+    config.
 
     A junk value (boolean, non-numeric, or non-finite) falls back to
     ``DEFAULTS['max_budget']``: the value can come from the
@@ -2627,6 +2634,12 @@ def apply_config_to_env(cfg: dict[str, Any]) -> None:
     config_module.DEFAULT_CONFIG.refusal_fallback_model = sanitize_config(
         {"refusal_fallback_model": fallback}
     )["refusal_fallback_model"]
+    # The languages of the voice input: read at each utterance
+    # (``language_id.voice_languages``).
+    languages = cfg.get("voice_languages", DEFAULTS["voice_languages"])
+    config_module.DEFAULT_CONFIG.voice_languages = sanitize_config(
+        {"voice_languages": languages}
+    )["voice_languages"]
 
 
 def _parse_custom_headers(raw_headers: str) -> dict[str, str]:
@@ -2648,6 +2661,11 @@ def _parse_custom_headers(raw_headers: str) -> dict[str, str]:
     return headers
 
 
+def _custom_endpoint_name(endpoint: str) -> str:
+    """Return the name the settings' custom endpoint *endpoint* is listed and shared under."""
+    return f"custom/{endpoint.rstrip('/').split('/')[-1]}"
+
+
 def get_custom_model_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
     """Build a model-list entry for a custom endpoint if configured.
 
@@ -2655,6 +2673,8 @@ def get_custom_model_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
     a guest (:mod:`kiss.core.user_context`) names the endpoint without
     them: a guest's run on the endpoint gets them inside the daemon
     (:func:`build_model_config`), and they never travel to a guest's page.
+    A guest the endpoint is not shared with
+    (:func:`kiss.core.model_access.custom_model_usable`) is not offered it.
 
     Args:
         cfg: The configuration dict.
@@ -2663,11 +2683,11 @@ def get_custom_model_entry(cfg: dict[str, Any]) -> dict[str, Any] | None:
         A model dict suitable for the ``models`` broadcast list, or None.
     """
     endpoint = cfg.get("custom_endpoint", "")
-    if not endpoint:
+    if not endpoint or not model_access.custom_model_usable(_custom_endpoint_name(endpoint)):
         return None
     owner = user_context.current() is None
     entry: dict[str, Any] = {
-        "name": f"custom/{endpoint.rstrip('/').split('/')[-1]}",
+        "name": _custom_endpoint_name(endpoint),
         "inp": 0,
         "out": 0,
         "uses": 0,
@@ -2691,10 +2711,12 @@ def build_model_config(cfg: dict[str, Any]) -> dict[str, Any] | None:
 
     Returns:
         A model_config dict with ``base_url`` and optionally
-        ``extra_headers``, or ``None`` if no custom endpoint is set.
+        ``extra_headers``, or ``None`` if no custom endpoint is set, or
+        the caller is a guest it is not shared with
+        (:func:`kiss.core.model_access.custom_model_usable`).
     """
     endpoint = cfg.get("custom_endpoint", "")
-    if not endpoint:
+    if not endpoint or not model_access.custom_model_usable(_custom_endpoint_name(endpoint)):
         return None
     result: dict[str, Any] = {"base_url": endpoint}
     api_key = cfg.get("custom_api_key", "")

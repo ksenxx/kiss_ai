@@ -1078,6 +1078,9 @@ class _LockedConnection(sqlite3.Connection):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.lock = threading.RLock()
+        #: Whether a call waits for a busy database.  Who sets ``busy_timeout`` to 0 for a
+        #: while clears this for as long: :meth:`_with_whole_wait` then leaves the 0 alone.
+        self.waits = True
 
     def cursor(self, factory: Any = None) -> Any:
         """Return a :class:`_LockedCursor` (or a *factory* cursor)."""
@@ -1112,7 +1115,15 @@ class _LockedConnection(sqlite3.Connection):
         return call_without_injection(self._with_whole_wait, call, *args)
 
     def _with_whole_wait(self, call: Callable[..., Any], *args: Any) -> Any:
-        """Return ``call(*args)``, the connection's ``busy_timeout`` the whole wait meanwhile."""
+        """Return ``call(*args)``, the connection's ``busy_timeout`` the whole wait meanwhile.
+
+        A connection that was told not to wait (:attr:`waits` is
+        false, its ``busy_timeout`` 0) is not made to: the call
+        answers a busy database at once, as a statement of it does
+        (:meth:`_LockedCursor._wait_out_busy`).
+        """
+        if not self.waits:
+            return call(*args)
         self.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
         try:
             return call(*args)
@@ -1996,8 +2007,9 @@ def _init_tables(conn: sqlite3.Connection) -> None:
         );
         -- The same for a deleted chat: its tasks are in deleted_tasks, and
         -- this says that its chat_summaries row (the title the user gave
-        -- it, among other things) went too -- deleting a task on its own
-        -- keeps the chat's row, so the task tombstones alone cannot tell.
+        -- it, among other things) went too -- deleting a task keeps the
+        -- chat's row unless it was the chat's last, so the task
+        -- tombstones alone cannot tell.
         CREATE TABLE IF NOT EXISTS deleted_chats (
             chat_id TEXT PRIMARY KEY,
             deleted_ts REAL NOT NULL
@@ -4469,7 +4481,9 @@ def _log_orphaned_task_forensics(
     state.  This is the primary forensic evidence when a kill
     (SIGKILL / OOM) prevents the normal
     ``_save_task_result`` → ``_append_chat_event`` finally block from
-    running.
+    running.  Where the installation has several users, the private
+    package says what the log gets of a row's prompt
+    (``history_vault.log_text``): of a guest's, only how long it is.
 
     Args:
         db: Active database connection.
@@ -4480,10 +4494,11 @@ def _log_orphaned_task_forensics(
         return
     placeholders = ",".join(["?"] * len(rowids))
     diag_rows = db.execute(
-        "SELECT id, task, chat_id, model, start_ts, steps, cost "
+        "SELECT id, task, chat_id, model, start_ts, steps, cost, user "
         f"FROM task_history WHERE rowid IN ({placeholders})",
         list(rowids),
     ).fetchall()
+    vault = singularity.module("multiuser.history_vault")
     for row in diag_rows:
         task_id_val = row["id"]
         last_events = db.execute(
@@ -4508,6 +4523,8 @@ def _log_orphaned_task_forensics(
         steps = row["steps"] if row["steps"] is not None else "?"
         cost = row["cost"] if row["cost"] is not None else "?"
         task_preview = (row["task"] or "")[:120]
+        if vault is not None:
+            task_preview = vault.log_text(row["user"] or "", row["task"] or "", 120)
         logger.warning(
             "Orphaned task recovered: id=%s chat_id=%s model=%s "
             "startTs=%s steps=%s cost=%s task=%r last_events=[%s]",
@@ -6455,6 +6472,24 @@ def task_end_ms(task_id: str) -> int:
     return 0 if row is None else _safe_int(row["end_ts"], 0)
 
 
+def task_chat_id(task_id: str) -> str:
+    """Return the id of the chat task *task_id* is in. Thread-safe.
+
+    Args:
+        task_id: Primary key of the ``task_history`` row.
+
+    Returns:
+        The row's ``chat_id``; ``""`` when the row is missing (the task
+        was deleted, with its chat or alone) or names no chat.
+    """
+    db = _get_db()
+    with _rw_lock.read_lock():
+        row = db.execute(
+            "SELECT chat_id FROM task_history WHERE id = ?", (task_id,),
+        ).fetchone()
+    return "" if row is None else str(row["chat_id"] or "")
+
+
 def task_start_ms(task_id: str) -> int:
     """Return when task *task_id* started, in epoch milliseconds. Thread-safe.
 
@@ -7017,15 +7052,15 @@ def _delete_task_rows(
     task_ids: list[str],
     chat_id: str = "",
     idle_owners: set[str] | None = None,
+    gone: list[str] | None = None,
 ) -> int:
     """Under the write lock: drop *task_ids*, their sub-tasks and their events in one transaction.
 
     When *chat_id* is set, the chat's tasks are dropped too and its
     ``chat_summaries`` row goes in the same transaction; otherwise the
     rows of the chats the dropped listable tasks belonged to are
-    recomputed from the tasks that remain (:func:`upsert_chat_summary`;
-    the derived fields are cleared when none remains, the user's title
-    is kept).  The sub-tasks
+    recomputed from the tasks that remain (:func:`upsert_chat_summary`),
+    and a chat left with no task is deleted as a chat is.  The sub-tasks
     (and the chat's tasks) are looked up inside the transaction, once
     ``BEGIN IMMEDIATE`` holds the database's write lock: ``_rw_lock``
     orders this process only, and a sub-task another process committed
@@ -7047,7 +7082,10 @@ def _delete_task_rows(
     ``deleted_tasks`` in that transaction too (and the chat in
     ``deleted_chats``), so that the deletion travels to the other
     machines the database is synced with instead of the task coming
-    back from them.
+    back from them.  Given *gone*, the ids of the chats that were
+    deleted (*chat_id*, and each chat left with no task) are appended to
+    it once the transaction is committed: only the transaction knows
+    which task was a chat's last, another delete may run beside it.
 
     Returns:
         The number of ``task_history`` rows removed.
@@ -7057,6 +7095,7 @@ def _delete_task_rows(
             the owner of every unfinished row.  Nothing was changed.
     """
     removed = 0
+    deleted_chats = [chat_id] if chat_id else []
     with _immediate_txn(db):
         if chat_id:
             rows = db.execute(
@@ -7101,15 +7140,14 @@ def _delete_task_rows(
                 [(task_id, now) for task_id in task_ids],
             )
         if chat_id:
-            db.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
-            db.execute(f"DELETE FROM {OWNER_TABLE} WHERE chat_id = ?", (chat_id,))
-            db.execute("DELETE FROM shares WHERE kind = 'chat' AND object_id = ?", (chat_id,))
-            db.execute("DELETE FROM write_requests WHERE chat_id = ?", (chat_id,))
-            db.execute(
-                "INSERT OR REPLACE INTO deleted_chats (chat_id, deleted_ts) VALUES (?, ?)",
-                (chat_id, time.time()),
-            )
+            _delete_chat_rows(db, chat_id)
         for chat in chats:
+            if db.execute(
+                "SELECT 1 FROM task_history WHERE chat_id = ? LIMIT 1", (chat,)
+            ).fetchone() is None:
+                _delete_chat_rows(db, chat)
+                deleted_chats.append(chat)
+                continue
             db.execute(
                 "UPDATE chat_summaries SET summary = '', last_launched = 0, last_finished = 0 "
                 "WHERE chat_id = ?",
@@ -7117,7 +7155,26 @@ def _delete_task_rows(
             )
             upsert_chat_summary(db, chat)
     locked_call(_caches_lock, _drop_event_caches, set(task_ids))
+    if gone is not None:
+        gone += deleted_chats
     return removed
+
+
+def _delete_chat_rows(db: sqlite3.Connection, chat_id: str) -> None:
+    """Inside the caller's transaction: drop chat *chat_id*'s own rows and tombstone it.
+
+    Its ``chat_summaries`` row, its owner, its shares and the messages
+    that wait for its owner go, and the chat is recorded in
+    ``deleted_chats`` so that the deletion travels to synced machines.
+    """
+    db.execute("DELETE FROM chat_summaries WHERE chat_id = ?", (chat_id,))
+    db.execute(f"DELETE FROM {OWNER_TABLE} WHERE chat_id = ?", (chat_id,))
+    db.execute("DELETE FROM shares WHERE kind = 'chat' AND object_id = ?", (chat_id,))
+    db.execute("DELETE FROM write_requests WHERE chat_id = ?", (chat_id,))
+    db.execute(
+        "INSERT OR REPLACE INTO deleted_chats (chat_id, deleted_ts) VALUES (?, ?)",
+        (chat_id, time.time()),
+    )
 
 
 def _task_tree(task_id: str) -> list[str]:
@@ -7146,17 +7203,19 @@ def _chat_task_tree(chat_id: str) -> list[str]:
         return _chat_tree_ids(db, chat_id)
 
 
-def _delete_task(task_id: str) -> int:
+def _delete_task(task_id: str, gone: list[str] | None = None) -> int:
     """Delete task *task_id*, its sub-tasks and all their events from the database.
 
     Sub-tasks are the rows whose ``parent_task_id`` chain leads to
     *task_id* (a ``run_parallel`` child's trajectory is meaningless
-    without its parent).  The chat's ``chat_summaries`` row is kept,
-    recomputed from the tasks that remain: the chat may still hold
-    other tasks.
+    without its parent).  The chat's ``chat_summaries`` row is
+    recomputed from the tasks that remain; a chat left with no task is
+    deleted as :func:`_delete_chat` deletes it.
 
     Args:
         task_id: Primary key of the ``task_history`` row to delete.
+        gone: When given, the id of the chat that was deleted with its
+            last task is appended to it.
 
     Returns:
         The number of ``task_history`` rows removed (0 when no such task).
@@ -7171,16 +7230,18 @@ def _delete_task(task_id: str) -> int:
     idle_owners = _idle_owners(_task_tree(task_id))
     db = _get_db()
     with _rw_lock.write_lock():
-        removed = _delete_task_rows(db, [task_id], idle_owners=idle_owners)
+        removed = _delete_task_rows(db, [task_id], idle_owners=idle_owners, gone=gone)
     _invalidate_chat_context_cache("")
     return removed
 
 
-def _delete_chat(chat_id: str) -> int:
+def _delete_chat(chat_id: str, gone: list[str] | None = None) -> int:
     """Delete chat *chat_id*: every task of the chat, their events and its summary.
 
     Args:
         chat_id: The chat session id.
+        gone: When given, *chat_id* is appended to it once the chat is
+            deleted.
 
     Returns:
         The number of ``task_history`` rows removed (0 for an unknown chat).
@@ -7195,7 +7256,7 @@ def _delete_chat(chat_id: str) -> int:
     idle_owners = _idle_owners(_chat_task_tree(chat_id))
     db = _get_db()
     with _rw_lock.write_lock():
-        removed = _delete_task_rows(db, [], chat_id, idle_owners)
+        removed = _delete_task_rows(db, [], chat_id, idle_owners, gone)
     _invalidate_chat_context_cache(chat_id)
     return removed
 

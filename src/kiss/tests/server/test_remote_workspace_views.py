@@ -28,7 +28,9 @@ what every test here that reaches ``box`` relies on.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -36,7 +38,7 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from kiss.agents.sorcar import machines as mach
-from kiss.server.web_server import RemoteAccessServer
+from kiss.server.web_server import _OPEN_BINARY_MAX_BYTES, RemoteAccessServer
 from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.remote_daemon import start_remote_daemon
@@ -160,6 +162,22 @@ class TestRemoteWorkspaceViews(IsolatedAsyncioTestCase):
         self.assertEqual(
             [e["name"] for e in reverse["entries"]], ["made-here.txt", "also-here.txt"],
         )
+        # A file dropped on a folder of the machine's Explorer travels to
+        # the machine whole, one of the largest size too (about 32 MiB of
+        # base64 in one frame of the link), and is written there; one
+        # byte more is the machine's to refuse.
+        data = os.urandom(_OPEN_BINARY_MAX_BYTES)
+        dropped = self.box_work / "box-dir" / "dropped.bin"
+        for sent, error in ((data, ""), (data + b"!", "File too large to upload: dropped.bin")):
+            uploaded = await self._ask(self._on_box({
+                "type": "fsAction", "action": "upload", "path": str(dropped.parent),
+                "name": dropped.name, "data": base64.b64encode(sent).decode(),
+                "overwrite": True,
+            }), "fsResult")
+            self.assertEqual(uploaded["machine"], "box")
+            self.assertEqual(uploaded.get("error", "").partition(" (")[0], error)
+            self.assertEqual(dropped.read_bytes(), data)
+        self.assertFalse((self.home_work / "box-dir").exists())
 
     async def test_open_file_and_save_file_read_and_write_on_the_machine(self) -> None:
         opened = await self._ask(self._on_box({

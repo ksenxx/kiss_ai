@@ -35,7 +35,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import IO, Any
 
-from kiss.core import guest
+from kiss.core import guest, singularity
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.html_to_markdown import html_to_markdown
 from kiss.core.kiss_error import KISSError
@@ -637,6 +637,34 @@ def _git_command(
     return cmd, env
 
 
+@singularity.takes_over("multiuser.git_guard")
+def _guarded(
+    cmd: list[str], cwd: str | Path, env: dict[str, str], extra: dict[str, str] | None,
+) -> tuple[list[str], dict[str, str]] | None:
+    """Return what to start instead of *cmd* where another user can write *cwd*, else ``None``.
+
+    A repository names programs that git runs (hooks, filters, a pager
+    ...), and on a machine with guests whoever can write a repository
+    is not always who git runs for.  The private module answers for
+    such a machine.  A machine of one user has nobody else, so here the
+    answer is always ``None``: the command starts as it is.
+
+    Args:
+        cmd: The command (``git ...``, ``gh ...``).
+        cwd: The repository folder the command works in.
+        env: The environment of the owner's command.
+        extra: The variables of this one call.
+
+    Returns:
+        ``None``, or the argv and environment to start instead.
+
+    Raises:
+        PermissionError: On a machine with guests, for a command that
+            is not run at all where another user can write.
+    """
+    return None
+
+
 def _for_whoever(
     cmd: list[str], cwd: str | Path, env: dict[str, str], extra: dict[str, str] | None,
 ) -> tuple[list[str], dict[str, str]]:
@@ -660,7 +688,12 @@ def _for_whoever(
         PermissionError: A guest's command cannot be put in the sandbox
             (:class:`kiss.core.guest.SpawnRefused`): *cwd* is not a
             folder the guest may work in, or this machine cannot sandbox.
+            Or, for anybody, the command is not run where another user
+            of the machine can write (:func:`_guarded`).
     """
+    guarded = _guarded(cmd, cwd, env, extra)
+    if guarded is not None:
+        return guarded
     if not guest.active():
         return cmd, env
     try:

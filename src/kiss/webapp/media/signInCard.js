@@ -89,12 +89,71 @@
     return [title, row];
   }
 
+  // Google's own "Use another account" inside its device page answers
+  // Error 400 in a browser that already holds a Google account.  Its
+  // plain sign-in page adds the account to the browser instead and then
+  // goes on to the device page, where the new account can be picked.
+  const GOOGLE_ADD_ACCOUNT_URL =
+    'https://accounts.google.com/AddSession?continue=' +
+    encodeURIComponent('https://www.google.com/device');
+
+  /**
+   * A link that the browser itself opens in a new tab.  No script
+   * opens it: iOS Safari drops a `window.open` that a page's click
+   * handler makes, while it always follows a link the user tapped.
+   * @param {string} href An https address.
+   * @param {string} className
+   * @param {string} text
+   * @returns {HTMLAnchorElement}
+   */
+  function newTabLink(href, className, text) {
+    const link = document.createElement('a');
+    link.className = className;
+    link.textContent = text;
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.dataset.nativeLink = '';
+    return link;
+  }
+
+  /**
+   * Whether `href` is Google's device page (`https://www.google.com/device`).
+   * @param {string} href An https address.
+   * @returns {boolean}
+   */
+  function isGoogleDevicePage(href) {
+    try {
+      const page = new URL(href);
+      return page.hostname === 'www.google.com' && page.pathname === '/device';
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  /**
+   * The line of a Google sign-in for an account the browser does not
+   * hold yet: a link to Google's page that adds it first.
+   * @returns {HTMLElement}
+   */
+  function googleAddAccountLine() {
+    const line = document.createElement('div');
+    line.className = 'sign-in-card-step sign-in-card-add-account';
+    line.append(
+      'Signing in with an account this browser does not have yet? ',
+      newTabLink(GOOGLE_ADD_ACCOUNT_URL, 'sign-in-card-url', 'Add it first'),
+      ', then open the page above.',
+    );
+    return line;
+  }
+
   /**
    * Build the card of a sign-in that waits for its user.  What the
    * daemon sent (`url`, `completeUrl`, `code`) is set as text; the
    * page is a link only when its address is an https one, and the link
    * opens the page that already carries the code when the sign-in
-   * names one (`completeUrl`).
+   * names one (`completeUrl`).  A sign-in at Google's device page also
+   * links to Google's page that adds another account to the browser.
    *
    * @param {{url: string, completeUrl?: string, code: string,
    *     expiresAt?: number}} prompt The page to open, the one-time code
@@ -110,13 +169,13 @@
     const url = String(prompt.url);
     const href = prompt.completeUrl || url;
     const linked = /^https:\/\//i.test(href);
-    const page = document.createElement(linked ? 'a' : 'span');
-    page.className = 'sign-in-card-url';
-    page.textContent = url;
+    let page;
     if (linked) {
-      page.href = href;
-      page.target = '_blank';
-      page.rel = 'noopener noreferrer';
+      page = newTabLink(href, 'sign-in-card-url', url);
+    } else {
+      page = document.createElement('span');
+      page.className = 'sign-in-card-url';
+      page.textContent = url;
     }
     const code = document.createElement('code');
     code.className = 'sign-in-card-code';
@@ -149,8 +208,9 @@
         String(prompt.code),
         'Copy the code',
       ),
-      foot,
     );
+    if (linked && isGoogleDevicePage(href)) card.append(googleAddAccountLine());
+    card.append(foot);
     return card;
   }
 

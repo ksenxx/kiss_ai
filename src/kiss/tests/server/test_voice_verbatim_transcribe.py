@@ -4,11 +4,12 @@
 # add your name here
 """E2E: speech written down in the language it was said in, and a failure that is raised.
 
-``transcribe_pcm`` has two options for a caller that keeps a record of
-what was said instead of taking a dictated command: ``verbatim`` asks the
-speech-to-text for the words as they were said, not for their English,
-and ``raise_failure`` raises when the model does not answer, so that such
-a caller can tell silence from a provider that is down.
+``transcribe_pcm`` asks the speech-to-text for the words as they were
+said, never for a translation, with the product's name spelled as it
+is; of a recording that begins with the wake word it asks for that word
+in Latin letters instead.  ``raise_failure`` raises when
+the model does not answer, so that a caller that keeps a record of what
+was said can tell silence from a provider that is down.
 
 The tests drive the real ``transcribe_pcm`` against the scripted local
 chat-completions server of the agent tests, which the transcription
@@ -73,17 +74,18 @@ def requests(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, Any]]]:
     RefusingModel.down.clear()
 
 
-def test_verbatim_asks_for_the_words_as_they_were_said(requests: list[dict[str, Any]]) -> None:
-    """With ``verbatim`` the model is asked for the words in their language, else for English."""
-    assert speech.transcribe_pcm(tone(), verbatim=True) == {
+def test_the_words_are_asked_for_as_they_were_said(requests: list[dict[str, Any]]) -> None:
+    """The model is asked for the words in their language; of the wake word only after one."""
+    assert speech.transcribe_pcm(tone()) == {
         "text": "Nous livrons vendredi.", "language": "fr",
     }
-    speech.transcribe_pcm(tone())
-    as_said, in_english = (asked(request) for request in requests)
-    assert as_said == speech.VERBATIM_USER_PROMPT
-    assert "English" not in as_said
-    assert in_english == speech.TRANSCRIPTION_USER_PROMPT
-    assert "English" in in_english
+    # French that does not begin with the wake word is no command.
+    assert speech.transcribe_pcm(tone(), expect_wake_prefix=True) == NO_WORDS
+    as_said, after_the_wake_word = (asked(request) for request in requests)
+    assert as_said == speech.TRANSCRIPTION_USER_PROMPT + speech.PRODUCT_NAME_PROMPT
+    assert "Never translate" in as_said and speech.WAKE_PHRASE not in as_said
+    assert after_the_wake_word == speech.TRANSCRIPTION_USER_PROMPT + speech.WAKE_WORD_PROMPT
+    assert speech.WAKE_PHRASE in after_the_wake_word
 
 
 def test_a_model_that_does_not_answer_is_raised_to_the_caller_that_asks(
@@ -98,5 +100,5 @@ def test_a_model_that_does_not_answer_is_raised_to_the_caller_that_asks(
     assert "transcription failed" not in capsys.readouterr().err
     # Silence holds no words, whatever was asked for: the model is not called.
     RefusingModel.down.clear()
-    assert speech.transcribe_pcm(bytes(32_000), raise_failure=True, verbatim=True) == NO_WORDS
+    assert speech.transcribe_pcm(bytes(32_000), raise_failure=True) == NO_WORDS
     assert requests == []

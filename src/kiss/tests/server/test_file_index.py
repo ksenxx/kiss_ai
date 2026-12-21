@@ -854,6 +854,42 @@ class TestRegistry:
             held.release.set()
             reg.stop()
 
+    def test_a_root_that_is_forgotten_keeps_nothing_also_of_a_scan_that_runs(
+        self, tmp_path: Path
+    ) -> None:
+        """``forget_roots`` drops the index and the persisted listings of the roots it is told.
+
+        A root that is being scanned meanwhile (the reader of its ``.gitignore``
+        is held at its entry) publishes and persists nothing of that scan, and
+        whoever waits for it is still called.  Any other root stays as it is.
+        """
+        root, other, cache = tmp_path / "root", tmp_path / "other", tmp_path / "cache"
+        touch(root, "a.py", ".gitignore")
+        touch(other, "b.py")
+        reg = _registry(tmp_path, tmp_path / "home")
+        gone = [str(root)].__contains__
+        held = EntryGate(file_index._read_file_into.__code__)
+        threading.setprofile(held)  # carried by the worker and the reader thread it starts
+        try:
+            scanned = threading.Event()
+            reg.ensure(str(root), scanned.set)
+            assert held.reached.wait(10.0), "the scan read no .gitignore"
+            reg.forget_roots(gone)
+            held.release.set()
+            assert scanned.wait(10.0)
+            assert local_view(reg, str(root)) is None and list(cache.glob("*.json")) == []
+            assert _build(reg, str(other)).paths == ["b.py"]
+            assert _build(reg, str(root)).paths == ["a.py", ".gitignore"]
+            assert len(list(cache.glob("*.json"))) == 2
+            reg.forget_roots(gone)
+            assert local_view(reg, str(root)) is None
+            assert local_view(reg, str(other)).paths == ["b.py"]  # type: ignore[union-attr]
+            assert len(list(cache.glob("*.json"))) == 1
+        finally:
+            threading.setprofile(None)
+            held.release.set()
+            reg.stop()
+
     @posix_only("named pipes")
     def test_listings_cache_that_is_no_file_is_not_waited_on(self, tmp_path: Path) -> None:
         """A named pipe where a root's persisted listings go is no cache.

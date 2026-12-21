@@ -625,6 +625,12 @@ def test_replay_report_scores_the_answers_and_pairs_them_with_another_replay() -
     changed = {"n": 2, "lost": 1, "gained": 0, "mean": -0.347, "stderr": 0.752}
     assert report["agent_vs_logged"] == changed
     assert "agent_vs_against" not in report and "sea_vs_against" not in report
+    # How long the runs took: of the runs that were timed (a replay kept earlier has none).
+    assert "seconds_median" not in report and "seconds_p90" not in report
+    timed = [one | {"seconds": took} for one, took in zip(items, (4.0, 9.5, 2.25), strict=True)]
+    waited = eta_judge.replay_report(timed, [])
+    assert (waited["seconds_median"], waited["seconds_p90"]) == (4.0, 9.5)
+    assert {key: waited[key] for key in report} == report
     kept = [
         asked_again("a", 600.0, logged=200.0, agent=600.0, sea=1800.0),
         asked_again("b", 1200.0, logged=1200.0, agent=3600.0, sea=1200.0),
@@ -703,6 +709,10 @@ def test_replay_asks_the_script_again_at_moments_of_finished_tasks(
     assert (one["model"], one["error"], one["agent"]) == (MODEL, "", [*AGENT])
     assert one["logged"] == [first["low_s"], first["best_s"], first["high_s"]]
     assert 1.5 * AGENT.best < one["sea"][1] < 2.5 * AGENT.best and one["cost"] > 0
+    # Each run is timed and its answer kept: the corrected one, as the user reads it.
+    assert 0 < one["seconds"] <= report["seconds_p90"] and report["seconds_median"] > 0
+    assert time_left.split(one["answer"]).estimate == tuple(one["sea"])
+    assert time_left.split(other["answer"]).estimate is None and other["answer"]
     corrected = eta_sea.EtaSea().corrected(first["task_id"], first["asked_at"], AGENT)
     assert one["sea"] == [*time_left.stated(corrected)]
     # The agent was asked about the task as it stood at that instant.

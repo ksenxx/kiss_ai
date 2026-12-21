@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar import web_stealth
+from kiss.agents.sorcar.decide_tool import DEFAULT_DECISIONS_MODEL
 from kiss.agents.sorcar.web_use_tool import (
     _ACCOUNTS_GOOGLE_URL_RE,
     _SCROLL_AT_POINT_JS,
@@ -29,6 +30,7 @@ from kiss.agents.sorcar.web_use_tool import (
     _kill_driver_process,
     _profile_lock_state,
 )
+from kiss.core.models.model_info import model
 from kiss.tests.conftest import posix_only
 
 # Without pidfds (macOS) asyncio's _ThreadedChildWatcher reaps the driver
@@ -557,6 +559,34 @@ class TestNavigation:
         assert f"(unresponsive) - {hostile_url}" in listing
         assert web_tool._page is healthy
         assert "Second Page" in web_tool.go_to_url(f"{http_server}/second")
+
+
+class TestScreenshot:
+
+    def test_a_described_screenshot_is_saved_and_the_schema_offers_the_description(
+        self, web_tool, http_server, tmp_path
+    ):
+        """``description`` says what the picture shows, for the chat to
+        caption the picture with.  The tool saves the picture and answers
+        with its path as it does without one, and the schema the model
+        gets offers the argument, optional, with its docstring text."""
+        assert "Second Page" in web_tool.go_to_url(f"{http_server}/second")
+        plain, described = tmp_path / "plain.png", tmp_path / "described.png"
+        assert web_tool.screenshot(str(plain)) == f"Screenshot saved to {plain}"
+        said = web_tool.screenshot(str(described), description="The second page")
+        assert said == f"Screenshot saved to {described}"
+        png = b"\x89PNG\r\n\x1a\n"
+        assert described.read_bytes().startswith(png)
+        # The same picture: the PNG header states the same width and height.
+        assert described.read_bytes()[:24] == plain.read_bytes()[:24]
+
+        schema = model(DEFAULT_DECISIONS_MODEL)._function_to_openai_tool(web_tool.screenshot)
+        params = schema["function"]["parameters"]
+        assert list(params["properties"]) == ["file_path", "description"]
+        offered = params["properties"]["description"]
+        assert offered["type"] == "string"
+        assert offered["description"].startswith("What the screenshot shows")
+        assert "description" not in params["required"]
 
 
 class TestClick:

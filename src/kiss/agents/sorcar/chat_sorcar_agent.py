@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,7 @@ from kiss.agents.sorcar.persistence import (
     usage_totals_event,
 )
 from kiss.agents.sorcar.relentless_agent import DEFAULT_MAX_BUDGET
+from kiss.agents.sorcar.run_config import without_budget_marks
 from kiss.agents.sorcar.sea_commands import named_commands_help
 from kiss.agents.sorcar.sorcar_agent import (
     SorcarAgent,
@@ -312,6 +314,22 @@ def _extract_result_summary(result: str) -> str:
     return _result_summary_text(result, _parse_result(result))
 
 
+@dataclass
+class _PublishedTask:
+    """The running task whose budget :meth:`ChatSorcarAgent.set_max_budget` changes.
+
+    Attributes:
+        printer: The run's printer, ``None`` for a headless run.
+        task_id: The task's ``task_history`` row id.
+        settings: The ``task_settings`` payload published last for the
+            task; a change replaces it, under the agent's ``_budget_lock``.
+    """
+
+    printer: Any
+    task_id: str
+    settings: dict[str, Any]
+
+
 class ChatSorcarAgent(SorcarAgent):
     """SorcarAgent with chat-session state management.
 
@@ -371,6 +389,14 @@ class ChatSorcarAgent(SorcarAgent):
         self._last_user_prompt: str = ""
         self._last_result_summary: str = ""
         self._task_id_lock: threading.RLock = threading.RLock()
+        # The task whose budget ``set_max_budget`` changes, ``None``
+        # while no task runs.  The run's thread alone assigns it: when
+        # the run publishes the task's settings and in the run's
+        # cleanup, under ``_budget_lock`` (``_end_budget_changes`` has
+        # the one assignment without it).  Other threads read it, and
+        # replace the settings it holds, under that lock.
+        self._budget_task: _PublishedTask | None = None
+        self._budget_lock: threading.RLock = threading.RLock()
 
     @property
     def chat_id(self) -> str:
@@ -735,7 +761,10 @@ class ChatSorcarAgent(SorcarAgent):
             is one, ``sea`` when the run executes a SEA, ``user`` when
             the run is for a signed-in user (:attr:`user`),
             the :attr:`run_config` keys (the ones
-            :func:`kiss.agents.sorcar.run_config.run_config_line` prints),
+            :func:`kiss.agents.sorcar.run_config.run_config_line` prints,
+            and ``router``, the name of the model-picker SEA the run
+            was submitted to: ``model`` is then the real model the
+            run started on),
             ``summaries: False`` for a run made with the settings
             panel's "Show/hide summaries" off and ``simple: True``
             for a task the pre-run classifier called simple.
@@ -862,6 +891,132 @@ class ChatSorcarAgent(SorcarAgent):
         channel banked into it while the task was still setting up
         (e.g. classifying).
         """
+
+    def _begin_run_budget(self, max_budget: float | None) -> None:
+        """Keep the budget of the task :meth:`run` has published, else take *max_budget*.
+
+        :meth:`run` takes the budget before the task's row exists, and
+        from the publication of the task's settings
+        :meth:`set_max_budget` may change it: assigning it again at
+        ``_reset`` would undo that change.  A ``_reset`` that
+        :meth:`run` did not call has no published task and takes the
+        budget as any agent's does.  Only the run's own thread
+        publishes a task and ends its publication, so ``_budget_task``
+        is read here without ``_budget_lock``.
+        """
+        if self._budget_task is None:
+            super()._begin_run_budget(max_budget)
+
+    def running_budget(self, task_id: str) -> float | None:
+        """Return the budget (USD) the running task *task_id* is under.
+
+        A task runs, for this and for :meth:`set_max_budget`, from the
+        publication of its ``task_settings`` to its run's cleanup.
+
+        Args:
+            task_id: The task's ``task_history`` row id.
+
+        Returns:
+            The budget, or ``None`` when this agent is not running that task.
+        """
+        with self._budget_lock:
+            running = self._budget_task
+            return self.max_budget if running is not None and running.task_id == task_id else None
+
+    def _publish_task_settings(
+        self, broadcast: Any, run_printer: Any, task_id: str, task_settings: dict[str, Any],
+    ) -> None:
+        """Publish the first ``task_settings`` of the task this agent starts to run.
+
+        From here to the run's cleanup :meth:`set_max_budget` changes
+        the task's budget and publishes these settings again.  The
+        caller holds ``_budget_lock``, so whoever asks for a change on
+        seeing the settings finds the task running, and no changed
+        settings are published before these.
+
+        The event is recorded and persisted by the run's printer
+        (``task_settings`` is a display event), so replays and shares
+        repopulate the task panel's settings info.  A headless run (a
+        fan-out child without a printer) persists it itself, as
+        :meth:`_persist_replay_events_if_missing` does for the prompt
+        and the result.
+
+        Args:
+            broadcast: The run printer's ``broadcast``, or ``None``.
+            run_printer: The run's printer, ``None`` for a headless run.
+            task_id: The task's ``task_history`` row id.
+            task_settings: The settings payload (:meth:`_task_settings_payload`).
+        """
+        if run_printer is None:
+            _append_chat_event(
+                {"type": "task_settings", "settings": task_settings}, task_id=task_id,
+            )
+        _safe_broadcast(broadcast, {"type": "task_settings", "settings": task_settings})
+        self._budget_task = _PublishedTask(run_printer, task_id, task_settings)
+
+    def _end_budget_changes(self) -> None:
+        """End the changes of the running task's budget: a step of the run's cleanup.
+
+        ``_budget_lock`` is taken so that a change under way is stored
+        and published first, and the run's final save stores the budget
+        the task ended under.  A Stop raised in the wait for the lock
+        ends the changes without it: the run's thread alone assigns
+        ``_budget_task``, so the change under way cannot make the task
+        changeable again; it is still finished, on the record of a task
+        that is over.
+        """
+        try:
+            locked_call(self._budget_lock, setattr, self, "_budget_task", None)
+        finally:
+            self._budget_task = None
+
+    def set_max_budget(self, max_budget: float, task_id: str = "") -> bool:
+        """Make *max_budget* (USD) the budget of the task this agent is running.
+
+        The task's record follows the agent's budget
+        (:meth:`RelentlessAgent.set_max_budget`): the ``max_budget`` of
+        its row, and its ``task_settings`` event, published again whole
+        with the new budget, which its record calls neither inherited
+        nor a SEA's nor a default any more
+        (:func:`~kiss.agents.sorcar.run_config.without_budget_marks`),
+        through the path the first one took (the
+        run's printer, which records it, persists it and sends it to
+        every tab that shows the task; the stored transcript itself for
+        a run without a printer).  The row is written first: when that
+        fails nothing has changed.  ``_budget_lock`` is held throughout,
+        so two changes are published in the order they are stored, and
+        the run's cleanup, which takes it to end the changes, saves the
+        last one with the task's result.
+
+        Args:
+            max_budget: The new budget, a positive finite number.
+            task_id: The task the change is for; ``""`` is the task
+                this agent runs, whichever it is.
+
+        Returns:
+            Whether the budget was changed: ``False``, and nothing
+            done, when the agent runs no task (see
+            :meth:`running_budget`) or another one than *task_id*.
+
+        Raises:
+            sqlite3.Error, OSError: When the row cannot be written.
+        """
+        with self._budget_lock:
+            running = self._budget_task
+            if running is None or task_id not in ("", running.task_id):
+                return False
+            _save_task_extra({"max_budget": max_budget}, task_id=running.task_id)
+            super().set_max_budget(max_budget)
+            running.settings = {**without_budget_marks(running.settings), "max_budget": max_budget}
+            event: dict[str, Any] = {"type": "task_settings", "settings": running.settings}
+            if running.printer is None:
+                _append_chat_event(event, task_id=running.task_id)
+            else:
+                # The command's thread has no task bound to it: the
+                # event names its task itself.
+                event["taskId"] = running.task_id
+                _safe_broadcast(getattr(running.printer, "broadcast", None), event)
+        return True
 
     def run(  # type: ignore[override]
         self,
@@ -1135,6 +1290,12 @@ class ChatSorcarAgent(SorcarAgent):
         # until ``_reset`` banks it (the ``finally`` below, for a run
         # that ends earlier), so nothing is lost here.
         self.reset_usage()
+        # So does its budget: once the task's settings are published
+        # ``set_max_budget`` may change it, so ``_reset`` must not assign
+        # it again (see ``_begin_run_budget``).  No change meant for an
+        # earlier task of this agent reaches this one.
+        locked_call(self._budget_lock, setattr, self, "_budget_task", None)
+        self.max_budget = resolved_budget
         # ``super().run`` binds the printer from the *printer* argument
         # (``None`` gives a fresh console printer or none, never the one
         # an earlier run left in ``self.printer``), so the setup and
@@ -1218,23 +1379,13 @@ class ChatSorcarAgent(SorcarAgent):
                 task_id=task_id,
                 tool_profile=effective_profile,
             )
-            if run_printer is None:
-                # Headless (a fan-out child without a printer): persist
-                # the event ourselves, as :meth:`_persist_replay_events_if_missing`
-                # does for the prompt and result.
-                _append_chat_event(
-                    {"type": "task_settings", "settings": task_settings},
-                    task_id=task_id,
-                )
             # Emitted AFTER on_task_id_allocated: the server's
             # WebPrinter only sends a task event's stamped copies
             # to tabs subscribed via ``subscribe_tab``, which that
-            # callback performs.  The event is also recorded and
-            # persisted (``task_settings`` is a display event), so
-            # replays and shares repopulate the static task
-            # panel's settings info.
-            _safe_broadcast(
-                broadcast, {"type": "task_settings", "settings": task_settings},
+            # callback performs.
+            locked_call(
+                self._budget_lock, self._publish_task_settings,
+                broadcast, run_printer, task_id, task_settings,
             )
 
             self._launch_owns_endpoint = owns_endpoint
@@ -1295,6 +1446,12 @@ class ChatSorcarAgent(SorcarAgent):
             # already unwinding on an exception.
             first: BaseException | None = None
             try:
+                # The task's budget changes no more: the final save below
+                # stores the one it ended under, and no ``task_settings``
+                # is published once the task's recording is closed.
+                first = _retried_cleanup_step(
+                    first, "end of budget changes", self._end_budget_changes,
+                )
                 # ``SorcarAgent.run``'s cleanup folds the pre-run classifier's
                 # spend, but a run stopped or failing before ``super().run``
                 # never gets there.  The fold is keyed and consumes the
@@ -1368,18 +1525,22 @@ class ChatSorcarAgent(SorcarAgent):
                                 # these values; until it has (a run
                                 # stopped during setup, or as the base
                                 # run starts) they are a blank or the
-                                # previous run's model, mode, directory
-                                # and budget, which would be carried
-                                # into this row.  Usage is read from the
-                                # ledger: its epoch began right before
-                                # the row was allocated, so a task
-                                # stopped during setup still records any
-                                # side-channel spend banked into it.
+                                # previous run's model, mode and
+                                # directory, which would be carried
+                                # into this row.  The budget is the
+                                # agent's: this run took it before the
+                                # row existed, and ``set_max_budget``
+                                # may have changed it since.  Usage is
+                                # read from the ledger: its epoch began
+                                # right before the row was allocated, so
+                                # a task stopped during setup still
+                                # records any side-channel spend banked
+                                # into it.
                                 extra_payload = self._build_extra_payload(
                                     model=resolved_model,
                                     work_dir=resolved_work_dir,
                                     is_parallel=run_is_parallel,
-                                    max_budget=resolved_budget,
+                                    max_budget=self.max_budget,
                                 )
                                 # One coherent triple (see usage_snapshot):
                                 # three property reads could tear across a

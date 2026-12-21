@@ -53,6 +53,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from kiss.core import model_access
 from kiss.core.locked import locked_call
 from kiss.core.memoryfield.pages import (
     MAX_PAGE_BYTES,
@@ -271,7 +272,8 @@ def default_embedder() -> Embedder:
 
     :class:`ModelEmbedder` with :data:`DEFAULT_EMBEDDING_MODEL` when an
     ``OPENAI_API_KEY`` is present in the environment (the daemon loads the
-    key store into the environment at startup), else the fully offline
+    key store into the environment at startup) and is the caller's to use
+    (:func:`kiss.core.model_access.environment_key`), else the fully offline
     :func:`hashed_embedding`.  Each embedder names its own index file
     (``text-embedding-3-small.sqlite3`` vs ``hashed-bow-v1.sqlite3``), so a
     store used first without a key and later with one never mixes vectors:
@@ -280,7 +282,7 @@ def default_embedder() -> Embedder:
     Returns:
         An :data:`Embedder` callable safe to invoke in this process.
     """
-    if os.environ.get("OPENAI_API_KEY", "").strip():
+    if model_access.environment_key("OPENAI_API_KEY").strip():
         return ModelEmbedder()
     return hashed_embedding
 

@@ -60,15 +60,22 @@ def showcase_data() -> dict[str, Any]:
     return data
 
 
+# What the page has that the tour leaves out: the Office tile of the Apps grid opens
+# KISS Office, a private feature (singularity/office) that the public repository lacks.
+LEFT_OUT = "<style>#office-btn { display: none !important; }</style>"
+
+
 def app_html() -> str:
-    """Return the chat page with the fake daemon in place of its transport."""
+    """Return the chat page with the fake daemon in place of its transport, less ``LEFT_OUT``."""
     # "</" would end the inline script element.
     data = json.dumps(showcase_data()).replace("</", "<\\/")
     scripts = [f"window.__SHOWCASE_DATA__ = {data};", (HERE / "daemon.js").read_text()]
     scripts += [(HERE / f"daemon_{area}.js").read_text() for area in AREAS]
     if private_areas is not None:
         scripts += private_areas.handler_scripts()
-    return shots.remote_page_html("\n".join(scripts))
+    page = shots.remote_page_html("\n".join(scripts))
+    assert page.count("</head>") == 1, "the chat page has no single </head>"
+    return page.replace("</head>", LEFT_OUT + "</head>")
 
 
 def new_context(browser: Browser, width: int, height: int, scale: float) -> BrowserContext:

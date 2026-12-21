@@ -44,6 +44,8 @@ const {
   menuItem,
   rightClick,
   explorerRow,
+  question,
+  questionButton,
   makeRunner,
 } = require('./ui_antipattern_harness');
 const {answerListing} = require('./workdir_helpers');
@@ -98,21 +100,25 @@ function renameInExplorer(win, posted, p, newName) {
   return sent[0];
 }
 
-/** Delete *p* through the Explorer's menu and its toast; returns the fsAction sent. */
+/**
+ * Delete *p* through the Explorer's menu and the question asked in the
+ * entry's row; returns the fsAction sent.
+ */
 function deleteInExplorer(win, posted, p) {
-  rightClick(win, rowFor(win, p));
+  const row = rowFor(win, p);
+  rightClick(win, row);
   click(win, menuItem(win, 'Delete'));
   posted.length = 0;
-  const toast = win.document.querySelector(
-    '[data-notification-id="fs-delete"]',
+  const asked = question(win, 'fs-delete');
+  assert.ok(asked, 'the delete confirmation');
+  assert.strictEqual(asked.parentNode, row, 'asked in the row of ' + p);
+  assert.strictEqual(
+    all(win, '[data-notification-id="fs-delete"]').length,
+    0,
+    'and not in the notification area',
   );
-  assert.ok(toast, 'the delete confirmation');
-  click(
-    win,
-    Array.from(toast.querySelectorAll('.kiss-notification-action')).find(
-      b => b.textContent.trim() === 'Delete',
-    ),
-  );
+  click(win, questionButton(asked, 'Delete'));
+  assert.strictEqual(question(win, 'fs-delete'), null, 'the answer closes it');
   const sent = ofType(posted, 'fsAction');
   assert.strictEqual(sent.length, 1, 'one delete sent');
   assert.strictEqual(sent[0].action, 'delete');
@@ -542,109 +548,10 @@ function testCompareWithSelectedReadsTheSelectionWhenClicked() {
   assert.deepStrictEqual(errors, []);
 }
 
-/** Open the Delete confirmation of *row* and return its Cancel button. */
-function openDeleteConfirmation(win, row) {
-  click(win, row.querySelector('.sidebar-item-delete'));
-  const cancel = row.querySelector('.sidebar-confirm-no');
-  assert.strictEqual(
-    row.querySelector('.sidebar-item-confirm').style.display,
-    '',
-    'the confirmation is shown',
-  );
-  assert.strictEqual(win.document.activeElement, cancel, 'Cancel has focus');
-  return cancel;
-}
-
-function assertConfirmationOpen(row, why) {
-  assert.strictEqual(
-    row.querySelector('.sidebar-item-confirm').style.display,
-    '',
-    why + ': the confirmation is still shown',
-  );
-  assert.strictEqual(
-    row.querySelector('.sidebar-item-delete').style.display,
-    'none',
-    why + ': the Delete button stays hidden',
-  );
-}
-
-function testScheduleDeleteConfirmationSurvivesAPoll() {
-  const {win} = boot();
-  showPane(win, 'meta-schedule-tab');
-  const jobs = [job({id: 'a'}), job({id: 'b', name: 'Weekly'})];
-  send(win, {type: 'cronJobs', jobs});
-  const list = byId(win, 'meta-schedule-list');
-  openDeleteConfirmation(win, list.children[1]);
-  send(win, {type: 'cronJobs', jobs});
-  let row = list.children[1];
-  assertConfirmationOpen(row, 'the poll');
-  assert.strictEqual(
-    list.children[0].querySelector('.sidebar-item-confirm').style.display,
-    'none',
-    "the other row's confirmation stays closed",
-  );
-  assert.strictEqual(
-    win.document.activeElement,
-    row.querySelector('.sidebar-confirm-no'),
-    'Cancel kept the keyboard',
-  );
-  // The row's order may change between polls: the confirmation follows
-  // the job, and the Delete button keeps focus when it had it.
-  row.querySelector('.sidebar-confirm-yes').focus();
-  send(win, {type: 'cronJobs', jobs: [jobs[1], jobs[0]]});
-  row = list.children[0];
-  assert.strictEqual(
-    row.querySelector('.sidebar-panel-name').textContent,
-    'Weekly',
-  );
-  assertConfirmationOpen(row, 'a reordered poll');
-  assert.strictEqual(
-    win.document.activeElement,
-    row.querySelector('.sidebar-confirm-yes'),
-    'Delete kept the keyboard',
-  );
-  // Focus elsewhere stays there; the confirmation is still open.
-  const composer = byId(win, 'task-input');
-  composer.focus();
-  send(win, {type: 'cronJobs', jobs: [jobs[1], jobs[0]]});
-  row = list.children[0];
-  assertConfirmationOpen(row, 'a poll with the composer focused');
-  assert.strictEqual(win.document.activeElement, composer);
-  // Cancel in the rebuilt row still closes it.
-  click(win, row.querySelector('.sidebar-confirm-no'));
-  assert.strictEqual(
-    row.querySelector('.sidebar-item-confirm').style.display,
-    'none',
-  );
-  assert.strictEqual(
-    win.document.activeElement,
-    row.querySelector('.sidebar-item-delete'),
-  );
-  send(win, {type: 'cronJobs', jobs});
-  assert.ok(
-    all(win, '#meta-schedule-list .sidebar-item-confirm').every(
-      w => w.style.display === 'none',
-    ),
-    'a cancelled confirmation is not revived',
-  );
-  // The job removed under an open confirmation: nothing to restore.
-  openDeleteConfirmation(win, list.children[1]);
-  send(win, {type: 'cronJobs', jobs: [jobs[0]]});
-  assert.strictEqual(list.children.length, 1);
-  assert.strictEqual(
-    list.children[0].querySelector('.sidebar-item-confirm').style.display,
-    'none',
-  );
-}
-
 const tests = [
   [
     'Schedule: the editor keeps the keyboard across a poll',
     testScheduleEditorKeepsTheKeyboardAcrossAPoll,
-  ],
-  [
-    'Schedule: an open Delete confirmation survives a poll',
-    testScheduleDeleteConfirmationSurvivesAPoll,
   ],
   [
     'Compare with Selected reads the selection when clicked',

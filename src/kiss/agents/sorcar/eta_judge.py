@@ -307,17 +307,20 @@ def ask_again(sea: Path, model: str, one: dict[str, Any]) -> dict[str, Any]:
         estimate made then), ``agent`` and ``sea`` (the agent's own
         estimate now and what the script made of it, each low, most
         likely and high in seconds; ``None`` when the run stated
-        none), the run's ``cost`` (USD) and its ``error`` (``""`` when
-        it returned).
+        none), the run's ``cost`` (USD), ``seconds`` (how long the
+        user waited for the answer), the ``answer`` text and its
+        ``error`` (``""`` when it returned).
     """
     from kiss.agents.sorcar.chat_sorcar_agent import _extract_result_summary
     from kiss.agents.sorcar.headless import run_sea
 
+    started = time.monotonic()
     outcome = run_sea(
         sea, eta_observations.target_text(one["task_id"], one["asked_at"]),
         model=model or one["model"], budget_cap=REPLAY_BUDGET_USD, save_trajectories=False,
     )
-    read = time_left.split(_extract_result_summary(outcome.result))
+    answer = _extract_result_summary(outcome.result)
+    read = time_left.split(answer)
     return {
         "id": one["id"],
         "task_id": one["task_id"],
@@ -328,6 +331,8 @@ def ask_again(sea: Path, model: str, one: dict[str, Any]) -> dict[str, Any]:
         "agent": list(read.agent or read.estimate) if read.estimate else None,
         "sea": list(read.estimate) if read.estimate else None,
         "cost": round(outcome.budget_used, 4),
+        "seconds": round(time.monotonic() - started, 2),
+        "answer": answer,
         "error": outcome.error,
     }
 
@@ -430,10 +435,13 @@ def replay_report(items: list[dict[str, Any]], against: list[dict[str, Any]]) ->
 
     Returns:
         ``moments`` asked and ``answered`` with an estimate, the
-        ``cost`` (USD), the metrics of the estimates ``logged`` at the
-        answered moments when the tasks ran, of the ``agent``'s own
-        estimates now and of what the ``sea`` made of them, and the
-        paired changes (:func:`_change`): ``agent_vs_logged`` and, with
+        ``cost`` (USD), the median and the slowest tenth of the
+        ``seconds`` a run took (``seconds_median``, ``seconds_p90``;
+        absent in a replay kept before runs were timed), the
+        metrics of the estimates ``logged`` at the answered moments
+        when the tasks ran, of the ``agent``'s own estimates now and
+        of what the ``sea`` made of them, and the paired changes
+        (:func:`_change`): ``agent_vs_logged`` and, with
         *against*, ``agent_vs_against`` and ``sea_vs_against``.
     """
     answered = [one for one in items if one["sea"]]
@@ -442,6 +450,10 @@ def replay_report(items: list[dict[str, Any]], against: list[dict[str, Any]]) ->
         "answered": len(answered),
         "cost": round(sum(one["cost"] for one in items), 2),
     }
+    seconds = sorted(one["seconds"] for one in items if "seconds" in one)
+    if seconds:
+        report["seconds_median"] = round(statistics.median(seconds), 2)
+        report["seconds_p90"] = seconds[min(len(seconds) - 1, int(0.9 * len(seconds)))]
     for name in ("logged", "agent", "sea"):
         report[name] = measure([(TimeLeft(*one[name]), one["actual_s"]) for one in answered])
     report["agent_vs_logged"] = _change(items, "logged", items, "agent")

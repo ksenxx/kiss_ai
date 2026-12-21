@@ -119,16 +119,16 @@ def test_batch_edit_reports_use_final_line_numbers(tmp_path: Path) -> None:
     reports = _reports(result)
     assert len(reports) == 4
     # Edit 1 sat at lines 15-16 right after it; edits 2 (+2) and 3 (-1) moved it to 16-17.
-    assert reports[0].startswith("edit 1 (1 occurrence(s)); lines 13-20 after the edit:\n")
+    assert reports[0].startswith("edit 1 (1 occurrence(s)); lines 14-19 after the edit:\n")
     assert f"{16:5d} | LINE 15\n{17:5d} | LINE 15b" in reports[0]
     assert final[15] == "LINE 15" and final[16] == "LINE 15b"
     # Edit 2 was at lines 3-5 right after it; the deletion above moved it to 2-4.
-    assert reports[1].startswith("edit 2 (1 occurrence(s)); lines 1-7 after the edit:\n")
+    assert reports[1].startswith("edit 2 (1 occurrence(s)); lines 1-6 after the edit:\n")
     assert f"{2:5d} | l3a\n{3:5d} | l3b\n{4:5d} | l3c" in reports[1]
     assert final[1:4] == ["l3a", "l3b", "l3c"]
-    assert reports[2].startswith("edit 3 (1 occurrence(s)); lines 1-4 after the edit:\n")
+    assert reports[2].startswith("edit 3 (1 occurrence(s)); lines 1-3 after the edit:\n")
     # The file ends at line 22: the header names no line after it (review 2026-11-11 S4r3).
-    assert reports[3].startswith("edit 4 (1 occurrence(s)); lines 19-22 after the edit:\n")
+    assert reports[3].startswith("edit 4 (1 occurrence(s)); lines 20-22 after the edit:\n")
     assert reports[3].endswith(f"\n{22:5d} | LAST")
     assert final[21] == "LAST" and len(final) == 22
 
@@ -156,9 +156,9 @@ def test_batch_edit_swallowed_by_a_later_edit_reports_the_replacement(tmp_path: 
     )
     assert result.startswith("Successfully replaced 2 occurrence(s)"), result
     reports = _reports(result)
-    assert reports[0].startswith("edit 1 (1 occurrence(s)); lines 1-4 after the edit:\n")
+    assert reports[0].startswith("edit 1 (1 occurrence(s)); lines 1-3 after the edit:\n")
     assert f"{1:5d} | REPLACED\n{2:5d} | 1\n" in reports[0]
-    assert reports[1].startswith("edit 2 (1 occurrence(s)); lines 1-4 after the edit:\n")
+    assert reports[1].startswith("edit 2 (1 occurrence(s)); lines 1-3 after the edit:\n")
     assert target.read_text(encoding="utf-8").startswith("REPLACED\n1\n2\n")
     # Three occurrences of a later replace_all: one above edit 1, one inside its
     # text (a partial overlap keeps edit 1's anchor), one below.
@@ -174,9 +174,46 @@ def test_batch_edit_swallowed_by_a_later_edit_reports_the_replacement(tmp_path: 
     assert result.startswith("Successfully replaced 4 occurrence(s)"), result
     reports = _reports(result)
     assert target.read_text(encoding="utf-8") == "c\nd\ne\nY\nc\nd\ne\nY\nc\nd\ne\n"
-    # Edit 1 began at the old line 2 ("X"), now line 4 after the first occurrence grew.
-    assert reports[0].startswith("edit 1 (1 occurrence(s)); lines 1-9 after the edit:\n")
-    assert f"{4:5d} | Y\n" in reports[0]
+    # Edit 1 began at the old line 2 ("X"), now line 4 after the first occurrence grew,
+    # and ends at its second "Y", line 8 now that the occurrence inside it grew too.
+    assert reports[0].startswith("edit 1 (1 occurrence(s)); lines 2-10 after the edit:\n")
+    assert f"{4:5d} | Y\n" in reports[0] and f"{8:5d} | Y\n" in reports[0]
+    # An earlier edit in the lines a later one only quotes (its old and new text share
+    # them) is not swallowed: it stays, or moves with what the later one put above it.
+    target.write_text("a\nb\nc\nd\ne\nf\n", encoding="utf-8")
+    tools.Read(str(target))
+    result = tools.Edit(
+        str(target),
+        edits=json.dumps([
+            {"old_string": "b", "new_string": "B"},
+            {"old_string": "e", "new_string": "E"},
+            {"old_string": "a\nB\nc\nd\nE\n", "new_string": "a\nB\nC\nc2\nd\nE\n"},
+        ]),
+    )
+    reports = _reports(result)
+    assert target.read_text(encoding="utf-8") == "a\nB\nC\nc2\nd\nE\nf\n"
+    assert reports[0].startswith("edit 1 (1 occurrence(s)); lines 1-4 after the edit:\n")
+    assert reports[1].startswith("edit 2 (1 occurrence(s)); lines 4-7 after the edit:\n")
+    assert reports[2].startswith("edit 3 (1 occurrence(s)); lines 1-6 after the edit:\n")
+    # A later edit that changes some of an earlier one's lines leaves the others in the
+    # earlier report: it showed the later edit's line only, and "D" and "E" were in none.
+    # One that adds lines among them moves the report's end ("E", line 8) down with them.
+    for second, first_report, second_report in (
+        ({"old_string": "A\nB\nC\nD\nE\n", "new_string": "Z\nB\nC\nD\nE\n"}, "1-7", "1-3"),
+        ({"old_string": "B\n", "new_string": "b1\nb2\nb3\nb4\n"}, "1-10", "1-7"),
+    ):
+        target.write_text("old\n1\n2\n3\n", encoding="utf-8")
+        tools.Read(str(target))
+        result = tools.Edit(
+            str(target),
+            edits=json.dumps([{"old_string": "old\n", "new_string": "A\nB\nC\nD\nE\n"}, second]),
+        )
+        reports = _reports(result)
+        assert reports[0].startswith(
+            f"edit 1 (1 occurrence(s)); lines {first_report} after the edit:\n"), result
+        assert " | D\n" in reports[0] and " | E\n" in reports[0] and " | 2" in reports[0]
+        assert reports[1].startswith(
+            f"edit 2 (1 occurrence(s)); lines {second_report} after the edit:\n"), result
 
 
 def test_batch_edit_replace_all_shifts_reports_once_per_occurrence_above(
@@ -197,7 +234,9 @@ def test_batch_edit_replace_all_shifts_reports_once_per_occurrence_above(
     assert result.startswith("Successfully replaced 4 occurrence(s)"), result
     reports = _reports(result)
     # TARGET was line 4; the two occurrences above it each added a line: now line 6.
-    assert reports[0].startswith("edit 1 (1 occurrence(s)); lines 3-8 after the edit:\n")
+    assert reports[0].startswith("edit 1 (1 occurrence(s)); lines 4-8 after the edit:\n")
     assert f"{6:5d} | hit" in reports[0]
-    assert reports[1].startswith("edit 2 (3 occurrence(s)); lines 1-5 after the edit:\n")
+    # Every occurrence is reported (lines 1-2, 4-5 and 7-8), not the first alone.
+    assert reports[1].startswith("edit 2 (3 occurrence(s)); lines 1-8 after the edit:\n")
+    assert reports[1].endswith(f"{7:5d} | y\n{8:5d} | y")
     assert target.read_text(encoding="utf-8") == "y\ny\nmid\ny\ny\nhit\ny\ny\n"

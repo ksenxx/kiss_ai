@@ -14,7 +14,7 @@ passes it back as ``since`` gets only the texts used after it, with
 ``since`` echoed (``AgentServer._get_input_history``,
 ``persistence._load_input_texts``).  A delta cannot name a prompt a
 deleted task took with it, so a page whose list predates the last
-deletion (``_input_history_cut``) gets the whole list again.
+deletion (``_input_history_cuts``) gets the whole list again.
 
 Real ``AgentServer`` over a real sqlite file in a temp directory; the
 replies are captured from the printer's broadcast.
@@ -139,7 +139,8 @@ class TestIncrementalInputHistory:
         before = time.time()
         self.server._handle_command({"type": "deleteTask", "taskId": t2})
         assert self.events[-1] == {"type": "tasks_updated"}
-        assert before <= self.server._input_history_cut <= time.time()
+        ((_user, cut),) = self.server._input_history_cuts
+        assert before <= cut <= time.time()
 
         # The page's refresh after the nudge: the whole list, without
         # the deleted prompt, replacing the one on hand (no ``since``);
@@ -148,7 +149,7 @@ class TestIncrementalInputHistory:
         whole = self._replies()[1]
         assert whole["tasks"] == ["steer one", "first task"]
         assert "since" not in whole
-        assert whole["newest"] == self.server._input_history_cut
+        assert whole["newest"] == cut
 
         # From then on a refresh is a delta again.
         self.server._get_input_history(since=whole["newest"])

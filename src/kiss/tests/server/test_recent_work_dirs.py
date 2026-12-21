@@ -2,14 +2,14 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""The daemon side of the chat header drop-down's selected-so-far list.
+"""The daemon side of the bottom strip drop-down's selected-so-far list.
 
 Every directory adopted as the global working directory -- a
 ``setWorkDir``, a ``saveConfig`` carrying ``work_dir`` (the Settings
 sheet's "Default working directory") -- passes through
 ``_apply_new_work_dir``, which records it in ``config.json``
 (``recent_work_dirs``: ``{path, ts}`` rows).  A folder picked for one
-chat in its header changes no default and is recorded by
+chat in the bottom strip changes no default and is recorded by
 ``pickWorkDir``.  ``getConfig`` returns the rows most recently opened first,
 skipping directories that no longer exist.  Tested against a real
 ``RemoteAccessServer`` over its local channel plus the config helpers on a
@@ -508,7 +508,7 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
 
     async def test_save_config_reply_omits_deleted_directory(self) -> None:
         """The ``configData`` a ``saveConfig`` answers with is what the
-        chat header's drop-down shows next: like ``getConfig`` it must
+        bottom strip's drop-down shows next: like ``getConfig`` it must
         leave out a recorded directory that was deleted since, even
         though the stored list still names it."""
         reader, writer = await self._connect()
@@ -536,7 +536,7 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
         )
 
     async def test_panel_pick_records_persists_and_broadcasts(self) -> None:
-        """A folder picked in any surface's chat-header drop-down
+        """A folder picked in any surface's bottom-strip drop-down
         arrives as ``setWorkDir``: it joins the shared history, becomes
         the global working directory, is persisted as ``config.json``
         ``work_dir`` and is broadcast as ``workDirChanged`` to every

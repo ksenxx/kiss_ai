@@ -7,10 +7,12 @@
 ``media/panelExpand.js`` puts an expand button into the header of every
 sub panel of the right sidebar (one of the row's small icon buttons there,
 which leaves the header as short as it was without it), and a big one into
-the head row of the left sidebar and over the right end of the chat view's
-header.  A press fixes the panel over the whole window (a class on the
-element; nothing moves in the document), the button is the close button
-then, and it or Escape puts the panel back.  The composer's fold button
+the head row of the left sidebar and over the top right corner of the chat
+view's transcript.  A press fixes the panel over the whole window (a class
+on the element; nothing moves in the document), the button is the close button
+then, and it or Escape puts the panel back.  A phone's chats, chat and file
+screens fill the window already: there the big buttons show only on a panel
+that fills the window, to close it.  The composer's fold button
 (``#input-drawer-btn``) is the twin of Send at the left end of the button
 row: a press folds the whole composer away and leaves the button alone to
 bring it back.
@@ -21,10 +23,15 @@ The tests measure the real page in headless Chromium with element boxes
 
 * the buttons' size and place in their headers, in the docked desktop
   layout, on a phone and in a narrow mouse window (32px, 40px under a
-  finger; 14px in a sub panel's header, which stays 12px or 14px high,
+  finger on a touch device's wide side, where it shows them; 14px in a
+  sub panel's header, which stays 12px or 14px high,
   with a press area of 24px, 32px across under a finger), and the close
   button a panel has while it fills the window: bigger (40px, 44px under
   a finger), with a frame and an opaque ground;
+* a phone's Chats screen has neither a close button nor an expand
+  button, its chat no expand button and no room kept for one over the
+  transcript; a panel that fills the window on the device's wide side
+  keeps the window and its close button on the phone;
 * an expanded panel covers the window with an opaque ground and its
   content fills it; a close leaves every box, scroll position and fold
   state where it was (a list that was at its top is at its top again)
@@ -34,10 +41,19 @@ The tests measure the real page in headless Chromium with element boxes
 * ``PanelExpand.expand`` takes a panel out of a closed drawer, takes
   the window over from the panel that fills it, and chooses the tab of
   a pane that is not on show;
+* the content pane (the files, the browser and the terminal, each in a
+  tab) has its button at the end of its row of tabs beside the chat,
+  and over the end of the tab strip where a file stands in the chat's
+  place (a phone's strip ends with the pane's close button instead);
+  filling the window it is that row, with every tab, over the
+  view on show, and the chat view that fills the window keeps the
+  strip of its sub-agents' tabs;
 * the fold button has Send's size, shape and colours in both themes,
   folds the composer down to itself without moving, gives the room to the
   transcript, and the fold survives a reload;
-* the fold a phone makes by itself while a task runs keeps the button row.
+* the fold a phone makes by itself while a task runs leaves the fold
+  button alone, floating over the transcript's lower right corner, and
+  the composer takes no room.
 
 Real ``RemoteAccessServer`` (the ``harness`` fixture), real clicks and
 keys, and real fingers for the phone's swipes (CDP touch events).
@@ -62,6 +78,8 @@ from kiss.tests.server.test_explorer_scm_commands import (
 )
 from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
 from kiss.tests.webapp.test_mobile_swipe_screens import (
+    _VIEW,
+    _open_file_from_drawer,
     _swipe_left,
     _swipe_right,
     _touch_session,
@@ -69,6 +87,7 @@ from kiss.tests.webapp.test_mobile_swipe_screens import (
 )
 from kiss.tests.webapp.test_phone_machine_dropdown import _IPHONE_UA
 from kiss.tests.webapp.test_workspace_sections import (
+    _explorer_row,
     _show_view,
     browser,  # noqa: F401  (module fixture used by param name)
 )
@@ -82,7 +101,7 @@ _LONG_CHAT = "expand-long-chat"
 _LONG_ROW = f"#history-list .history-chat-group[data-chat-id='{_LONG_CHAT}'] .history-chat-header"
 
 _SECTIONS = "#meta-panel > .meta-section:not([hidden])"
-_SIDEBAR_BTN = "#sidebar .sidebar-refresh-row > .kiss-expand-btn"
+_SIDEBAR_BTN = "#sidebar .sidebar-expand-row > .kiss-expand-btn"
 _CHAT_BTN = "#app > .kiss-expand-btn"
 
 # What "exactly where it was" allows: the noise of float arithmetic.
@@ -91,13 +110,12 @@ _SAME = 0.01
 _CORNER = 24
 # The header of a sub panel of the right sidebar: its icon buttons, the
 # expand button among them (--meta-hdr-row), and its title's one line,
-# which is the whole row while it holds no other button (Task Info
-# without a running task, Recommendations; Machines, #meta-users, where
-# its header shows none).  The heights the rows had before they held an
-# expand button.
+# which is the whole row while it holds no other button
+# (Recommendations; Machines, #meta-users, where its header shows
+# none).  The heights the rows had before they held an expand button.
 _HEADER_ICON = 14
 _TITLE_ROW = 12
-_TITLE_ONLY = ("meta-section-info", "meta-recommendations")
+_TITLE_ONLY = ("meta-recommendations",)
 _TITLE_ONLY_OR_NOT = ("meta-users",)
 
 # Every box a close must put back, as [left, top, width, height], the
@@ -110,9 +128,9 @@ _LAYOUT_JS = (
   };
   const boxes = {};
   const scroll = {};
-  for (const sel of ['#app', '#sidebar', '#meta-panel', '#chat-header', '#output',
-                     '#input-area', '.sidebar-refresh-row', '#history-list',
-                     '#sidebar-footer', '#meta-footer']) {
+  for (const sel of ['#app', '#sidebar', '#meta-panel', '#output', '#input-area',
+                     '#bottom-strip', '.sidebar-expand-row', '#history-list',
+                     '#meta-footer']) {
     boxes[sel] = box(document.querySelector(sel));
   }
   for (const sel of ['#output', '#history-list']) {
@@ -160,6 +178,14 @@ _COVER_JS = """async ([panelSel, buttonSel]) => {
   const bottoms = boxes(panel)
     .filter(c => c.height && c.left < w && c.right > 0 && c.top < h)
     .map(c => c.bottom);
+  // Which way each arrow of the drawing the button shows points: 'in'
+  // where the tip of the arrow's head (the middle of its three points)
+  // is nearer to the middle of the drawing than the head's two ends.
+  const reach = point => Math.hypot(point.x - 12, point.y - 12);
+  const arrows = Array.from(button.querySelectorAll('svg polyline'))
+    .filter(head => head.getBoundingClientRect().width)
+    .map(head => [0, 1, 2].map(at => reach(head.points.getItem(at))))
+    .map(([a, tip, b]) => tip < Math.min(a, b) ? 'in' : 'out');
   return {
     window: [w, h],
     expanded: panel.classList.contains('kiss-expanded'),
@@ -176,6 +202,7 @@ _COVER_JS = """async ([panelSel, buttonSel]) => {
     buttonFrameColours: sides.map(side => look['border' + side + 'Color']),
     buttonGround: look.backgroundColor,
     buttonOpacity: look.opacity,
+    arrows,
     label: button.getAttribute('aria-label'),
     pressed: button.getAttribute('aria-expanded'),
     focused: document.activeElement === button,
@@ -268,7 +295,10 @@ _PRESSES_JS = """() => {
 }"""
 
 # The button of the left sidebar in its head row, and the chat view's
-# over the chat's header: [left, top, right, bottom] boxes.
+# over the transcript's top right corner, with what the transcript
+# shows and how far it is scrolled: [left, top, right, bottom] boxes.
+# Whether the chat view's button is on show, and the room the
+# transcript keeps for it: its top padding and what that is made of.
 _OTHER_BUTTONS_JS = """() => {
   const box = el => {
     const r = el.getBoundingClientRect();
@@ -279,10 +309,12 @@ _OTHER_BUTTONS_JS = """() => {
     return el.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2));
   };
   const shownChildren = el => Array.from(el.children).filter(c => c.getClientRects().length);
-  const row = document.querySelector('.sidebar-refresh-row');
+  const row = document.querySelector('.sidebar-expand-row');
   const side = row.querySelector(':scope > .kiss-expand-btn');
   const chat = document.querySelector('#app > .kiss-expand-btn');
-  const header = document.getElementById('chat-header');
+  const output = document.getElementById('output');
+  const held = document.querySelector('.sticky-task');
+  const task = output.querySelector('.task-panel');
   return {
     side: {
       button: box(side), onTop: onTop(side), label: side.getAttribute('aria-label'),
@@ -293,8 +325,13 @@ _OTHER_BUTTONS_JS = """() => {
     },
     chat: {
       button: box(chat), onTop: onTop(chat), label: chat.getAttribute('aria-label'),
-      header: box(header),
-      others: shownChildren(header).map(box),
+      shown: chat.getClientRects().length > 0,
+      padTop: getComputedStyle(output).paddingTop,
+      cornerRoom: getComputedStyle(chat.parentElement).getPropertyValue('--corner-room'),
+      transcript: box(output), scrolled: output.scrollTop,
+      others: shownChildren(output).map(box),
+      room: parseFloat(getComputedStyle(output).scrollPaddingTop),
+      held: held.hidden ? null : box(held), task: task && box(task),
     },
   };
 }"""
@@ -341,7 +378,7 @@ _CHAT_VIEW_JS = """() => {
   const out = document.getElementById('output');
   return {
     window: [innerWidth, innerHeight],
-    header: box('#chat-header'), output: box('#output'), composer: box('#input-area'),
+    output: box('#output'), composer: box('#input-area'), strip: box('#bottom-strip'),
     shown: {tabBar: shown('#tab-bar'), sidebar: shown('#sidebar'), meta: shown('#meta-panel')},
     margins: [app.marginTop, app.marginRight, app.marginBottom, app.marginLeft],
     padTop: parseFloat(app.paddingTop),
@@ -408,7 +445,7 @@ _PANELS_WAIT_JS = """() => Array.from(document.querySelectorAll('#meta-panel *')
 # (`display: contents`), and an empty list in it has no height.
 _PANE_SHOWS_JS = "id => getComputedStyle(document.getElementById(id)).display !== 'none'"
 
-# The task-info drawer of a narrow window: whether it takes no press
+# The side panel's drawer of a narrow window: whether it takes no press
 # (closed, it is inert), whether it is open, and the panel that fills
 # the window (its id; null when none does).
 _DRAWER_JS = """() => {
@@ -421,7 +458,7 @@ _DRAWER_JS = """() => {
   };
 }"""
 
-# The closed task-info drawer while the panel the API took out of it
+# The closed drawer of the side panel while the panel the API took out of it
 # gives the window back: the drawer's left edge at the close and on
 # every frame of the 300ms after it, and the window's width (where
 # that edge is while the drawer is slid away).
@@ -637,15 +674,18 @@ def _cover(page, panel: str, button: str) -> dict:
 
 
 def _assert_fills_window(
-    seen: dict, size: int = 40, corner: int = _CORNER, to_bottom: bool = True,
+    seen: dict, size: int = 40, corner: int = _CORNER, to_bottom: bool = True, drop: int = 0,
 ) -> None:
     """The panel of *seen* is the whole window: its box, what a press
     anywhere would hit, an opaque ground, content down to its bottom
     (not *to_bottom*: a call without pictures shows its bar in the
     window's middle), and its button, the close button now, in the top
-    right corner: *size* px wide and high (40, and 44 under a finger),
-    with a 1px frame that shows and an opaque ground of its own, and
-    not see-through itself."""
+    right corner (within *corner* px of the window's right edge, and
+    of its top but for a row *drop* px taller): *size* px wide and high
+    (40, and 44 under a finger), with a 1px frame that shows and an
+    opaque ground of its own, and not see-through itself.  It shows
+    two arrows that meet (the expand button's, turned round), not a
+    cross."""
     width, height = seen["window"]
     assert seen["expanded"], seen
     assert seen["box"] == pytest.approx([0, 0, width, height], abs=1), seen
@@ -659,9 +699,10 @@ def _assert_fills_window(
     assert all(_alpha(colour) > 0 for colour in seen["buttonFrameColours"]), seen
     assert _is_opaque(seen["buttonGround"]) and seen["buttonOpacity"] == "1", seen
     assert seen["buttonOnTop"], seen
+    assert seen["arrows"] == ["in", "in"], seen
     assert seen["pressed"] == "true", seen
     assert seen["label"].startswith("Close expanded "), seen
-    assert 0 <= top <= corner, seen
+    assert 0 <= top <= corner + drop, seen
     assert 0 <= width - (left + wide) <= corner, seen
     assert seen["overflow"] <= 0, seen
 
@@ -669,6 +710,48 @@ def _assert_fills_window(
 def _overlap(a: list[float], b: list[float]) -> bool:
     """Whether two ``[left, top, right, bottom]`` boxes share an area."""
     return min(a[2], b[2]) - max(a[0], b[0]) > 0.5 and min(a[3], b[3]) - max(a[1], b[1]) > 0.5
+
+
+def _chat_button_at_rest(page) -> dict:
+    """The chat view's button (``_OTHER_BUTTONS_JS``) while the transcript
+    rests at its top, where it keeps the button's room: what scrolls
+    passes under the button.  The transcript is put back where it was."""
+    was = page.evaluate(
+        "() => { const o = document.getElementById('output');"
+        " const top = o.scrollTop; o.scrollTop = 0; return top; }"
+    )
+    _settle(page)
+    chat = dict(page.evaluate(_OTHER_BUTTONS_JS)["chat"])
+    page.evaluate("top => { document.getElementById('output').scrollTop = top; }", was)
+    _settle(page)
+    assert chat["scrolled"] == 0 and chat["others"], chat
+    return chat
+
+
+def _assert_chat_button_clear_of_the_task(page, button: bool = True) -> None:
+    """The long chat rests at its end: its task's text is held at the
+    chat's top, under the room the transcript keeps for the chat view's
+    button (``_OTHER_BUTTONS_JS``), and a press on it lands the task's
+    own panel on that line.  The button is on top and covers neither.
+    A phone's chat shows no *button* and keeps no room for one: the
+    task rests at the transcript's top edge.
+    The transcript is put back at its end."""
+    for held in (True, False):
+        chat = page.evaluate(_OTHER_BUTTONS_JS)["chat"]
+        task = chat["held"] if held else chat["task"]
+        assert bool(chat["held"]) == held and chat["onTop"] == chat["shown"] == button, chat
+        assert task[1] == pytest.approx(chat["transcript"][1] + chat["room"], abs=0.5), chat
+        if button:
+            assert chat["button"][3] <= task[1] and not _overlap(chat["button"], task), chat
+        else:
+            assert chat["room"] == 0, chat
+        if held:
+            page.click(".sticky-task")
+            _settle(page)
+    page.evaluate(
+        "() => { const o = document.getElementById('output'); o.scrollTop = o.scrollHeight; }"
+    )
+    _settle(page)
 
 
 def _assert_header_button(row: dict, size: int) -> None:
@@ -693,13 +776,12 @@ def _assert_sub_panel_header(row: dict, finger: bool = False) -> None:
     buttons (:func:`_assert_header_button`) and none of the row's
     height, which is that of the tallest of the row's other children:
     exactly what it was before the row held the button, 12px a title
-    alone (Task Info without a running task, Recommendations; Machines
-    where its header shows no other button) and 14px a title with icon
-    buttons; the title is one line.  A press is the
-    button's 5px past its box to each side (9px under a *finger*),
-    neither over nor under it: in an area 24px across (32px) and as
-    high as the button, all of it the button's, and none of it inside
-    anything else that takes a press."""
+    alone (Recommendations; Machines where its header shows no other
+    button) and 14px a title with icon buttons; the title is one line.
+    A press is the button's 5px past its box to each side (9px under a
+    *finger*), neither over nor under it: in an area 24px across (32px)
+    and as high as the button, all of it the button's, and none of it
+    inside anything else that takes a press."""
     _assert_header_button(row, _HEADER_ICON)
     high = row["header"][3] - row["header"][1]
     tallest = max(other[3] - other[1] for other in row["others"])
@@ -725,6 +807,35 @@ def _press_beside(page, button: str) -> None:
 def _expand(page, panel: str, button: str, press=None) -> None:
     """Press the expand *button* of *panel* and wait for the class."""
     (press or page.click)(button)
+    page.wait_for_selector(f"{panel}.kiss-expanded", state="attached")
+
+
+def _expand_on_the_wide_side(page, panel: str, button: str) -> dict:
+    """Fill a phone's window with *panel*, whose *button* a phone does
+    not show: the window grows as wide as the desktop page's (a tablet
+    turned on its long side), where the button shows and takes a tap,
+    and is the phone's again.  The panel keeps the window.  Returns the
+    buttons of the left sidebar and of the chat (``_OTHER_BUTTONS_JS``)
+    as the wide window shows them, the chat's while the transcript
+    rests at its top."""
+    narrow = page.viewport_size
+    assert not page.locator(button).is_visible()
+    page.set_viewport_size({"width": 1000, "height": 800})
+    page.wait_for_selector("body.remote-desktop", state="attached")
+    _settle(page)
+    wide = {"side": page.evaluate(_OTHER_BUTTONS_JS)["side"], "chat": _chat_button_at_rest(page)}
+    _expand(page, panel, button, press=page.tap)
+    page.set_viewport_size(narrow)
+    page.wait_for_selector("body:not(.remote-desktop)", state="attached")
+    return wide
+
+
+def _expand_by_api(page, panel: str, button: str) -> None:
+    """Fill the window with *panel* through the page's API: the way to
+    it on a phone for a panel that leaves the page when the window
+    turns narrow, where its *button* is not on show."""
+    assert not page.locator(button).is_visible()
+    page.evaluate("panel => PanelExpand.expand(document.querySelector(panel))", panel)
     page.wait_for_selector(f"{panel}.kiss-expanded", state="attached")
 
 
@@ -782,8 +893,7 @@ def test_every_panel_has_an_expand_button_at_the_end_of_its_header(
         _settle(page)
         rows = page.evaluate(_SECTION_HEADERS_JS)
         assert [row["id"] for row in rows] == [
-            "meta-section-info", "meta-users", "meta-explorer", "meta-skills", "meta-apps",
-            "meta-recommendations",
+            "meta-users", "meta-explorer", "meta-skills", "meta-apps", "meta-recommendations",
         ]
         for row in rows:
             # The header is exactly as high as it was before it held
@@ -803,15 +913,15 @@ def test_every_panel_has_an_expand_button_at_the_end_of_its_header(
 
         seen = page.evaluate(_OTHER_BUTTONS_JS)
         _assert_header_button(seen["side"], 32)
-        chat = seen["chat"]
+        chat = _chat_button_at_rest(page)
         left, top, right, bottom = chat["button"]
-        head_left, head_top, head_right, head_bottom = chat["header"]
+        out_left, out_top, out_right, out_bottom = chat["transcript"]
         assert [right - left, bottom - top] == pytest.approx([32, 32], abs=0.5), chat
         assert chat["onTop"] and chat["label"] == "Expand chat", chat
-        # Over the right end of the chat's header row, clear of what the
-        # row holds (its drop-downs).
-        assert head_top - 1 <= top and bottom <= head_bottom + 1, chat
-        assert 0 <= head_right - right <= _CORNER, chat
+        # In the top right corner of the transcript, clear of what the
+        # transcript holds while it rests at its top.
+        assert 0 <= top - out_top <= _CORNER, chat
+        assert 0 <= out_right - right <= _CORNER, chat
         for other in chat["others"]:
             assert not _overlap(chat["button"], other), chat
 
@@ -834,7 +944,7 @@ def test_every_panel_has_an_expand_button_at_the_end_of_its_header(
 def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
     browser, harness, chats  # noqa: F811
 ):
-    """The sub panel under Task Info, which lists the machines; the
+    """The first sub panel, which lists the machines; the
     tabbed sub panels (Apps · Explorer · Source Control, whose tree
     scrolls; Skills · Extensions · Plugins); the panels
     ``PanelExpand.expand`` is given (the pane of a tab that is not on
@@ -853,7 +963,7 @@ def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
         assert before["scroll"]["meta-explorer body 1"] == 40, before["scroll"]
         assert before["folded"] == []
 
-        # The sub panel under Task Info: closed by Escape, then by the button.
+        # The Machines sub panel: closed by Escape, then by the button.
         users = _section_btn("meta-users")
         named = page.get_attribute("#meta-users", "aria-label")
         assert named, "the sub panel has no label"
@@ -869,6 +979,7 @@ def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
             after = _cover(page, "#meta-users", users)
             assert after["focused"] and after["pressed"] == "false", after
             assert after["label"] == f"Expand {named}", after
+            assert after["arrows"] == ["out", "out"], after
             # The close button was bigger: the expand button is 14px again.
             assert after["button"][2:] == pytest.approx([_HEADER_ICON] * 2, abs=0.5), after
 
@@ -1001,6 +1112,7 @@ def test_left_sidebar_and_chat_view_fill_the_window_and_go_back(
     context, page = _open(browser, harness)
     try:
         _open_long_chat(page)
+        _assert_chat_button_clear_of_the_task(page)
         page.wait_for_function(
             "() => { const l = document.getElementById('history-list');"
             " return l.scrollHeight > l.clientHeight + 200; }", timeout=30000,
@@ -1026,17 +1138,18 @@ def test_left_sidebar_and_chat_view_fill_the_window_and_go_back(
             seen = _cover(page, "#app", _CHAT_BTN)
             _assert_fills_window(seen)
             assert seen["label"] == "Close expanded chat", seen
-            # The header's row on top, then the transcript and the
-            # composer, edge to edge, down to the window's bottom; the
-            # tab bar and both side panels are gone, and #app has no
-            # margin of the docked layout left.
+            # The transcript on top, then the composer and the strip,
+            # edge to edge, down to the window's bottom; both side
+            # panels are gone, a chat without sub-agents has no tab
+            # bar, and #app has no margin of the docked layout left.
             view = page.evaluate(_CHAT_VIEW_JS)
             width, height = view["window"]
-            assert view["header"][:3] == pytest.approx([0, 0, width], abs=1), view
             assert view["output"] == pytest.approx(
-                [0, view["header"][3], width, view["composer"][1]], abs=1), view
+                [0, 0, width, view["composer"][1]], abs=1), view
             assert view["composer"] == pytest.approx(
-                [0, view["output"][3], width, height], abs=1), view
+                [0, view["output"][3], width, view["strip"][1]], abs=1), view
+            assert view["strip"] == pytest.approx(
+                [0, view["composer"][3], width, height], abs=1), view
             assert view["shown"] == {"tabBar": False, "sidebar": False, "meta": False}, view
             assert view["margins"] == ["0px"] * 4, view
             _close(page, close, _CHAT_BTN)
@@ -1238,7 +1351,8 @@ def test_escape_closes_a_popover_of_the_panel_before_the_panel(
 def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
     browser, harness, chats  # noqa: F811
 ):
-    """Looks in both themes, place, the fold and its way back, a reload."""
+    """Looks in both themes, place, the fold and its way back, a reload.
+    Send is 28px across for a mouse, and so is its twin."""
     context, page = _open(browser, harness)
     try:
         _open_long_chat(page)
@@ -1250,7 +1364,7 @@ def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
             looks = page.evaluate(_TWINS_JS)
             assert not looks["sendDisabled"], looks
             assert looks["fold"] != looks["send"], looks
-            assert looks["send"]["width"] == looks["send"]["height"] == "36px", looks
+            assert looks["send"]["width"] == looks["send"]["height"] == "28px", looks
             page.hover("#send-btn")
             hovered = page.evaluate(_TWINS_JS)
             # Folded, the button in the bar is Send's twin, at rest and
@@ -1294,7 +1408,7 @@ def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
                     if name not in ("task-input", "input-drawer-btn"))
         assert stays[0] == pytest.approx(first, abs=1), (stays, controls)
         assert stays[1] + stays[3] == pytest.approx(send[1] + send[3], abs=1), (stays, send)
-        assert stays[2:] == [36, 36], stays
+        assert stays[2:] == [28, 28], stays
         given_up = before["area"][3] - folded["area"][3]
         assert given_up > 20, (before, folded)
         assert folded["output"][3] - before["output"][3] == pytest.approx(given_up, abs=1), folded
@@ -1338,13 +1452,16 @@ def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
 def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
     browser, harness, chats  # noqa: F811
 ):
-    """An iPhone: 40px buttons (44px the close button of a panel that
-    fills the window; in the short headers of the task-info drawer's
-    sub panels 14px icon buttons with a press area 32px across), the
-    composer's row on one line, a sub panel of the task-info drawer
-    over the whole window, a finger's press on a separator's end that
-    is the separator's, and the fold the phone makes while a task
-    runs."""
+    """An iPhone: the composer's row on one line; no expand button on
+    the screens that fill the window already (the chat and the Chats
+    screen, which has no close button either) and no room kept for
+    one; the Chats panel that fills the window from the device's wide
+    side, where the buttons show (40px), under its close button (44px);
+    in the short headers of the side panel drawer's sub panels 14px
+    icon buttons with a press area 32px across, a sub panel of that
+    drawer over the whole window, a finger's press on a separator's
+    end that is the separator's, and the fold the phone makes while a
+    task runs."""
     context, page = _open(browser, harness, width=390, height=844, phone=True)
     try:
         page.wait_for_selector("body.remote-mobile", state="attached")
@@ -1375,24 +1492,55 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
             assert box[1] + box[3] / 2 == pytest.approx(row[0][1] + row[0][3] / 2, abs=1), controls
         assert idle["overflow"] <= 0, idle
 
-        # The chat view's button over the header, clear of its drop-downs.
-        chat = page.evaluate(_OTHER_BUTTONS_JS)["chat"]
+        # The chat fills the phone already: it shows no button that
+        # makes it do so, and its transcript keeps no room for one:
+        # 12px of padding over what it holds, and none where a task
+        # that scrolls to its top comes to rest.
+        chat = _chat_button_at_rest(page)
+        assert not chat["shown"], chat
+        assert [chat["cornerRoom"], chat["padTop"], chat["room"]] == ["0px", "12px", 0], chat
+
+        # A panel that fills the window keeps its button on a phone,
+        # to close it: the Chats panel, made to fill the window on the
+        # device's wide side.  There the left sidebar's button and the
+        # chat's show, 40px under a finger, the chat's in the
+        # transcript's top right corner, clear of what the transcript
+        # holds.  The close button is 44px; a tap on it gives the
+        # window back to the phone's chat, with no button on show.
+        before = _layout(page)
+        wide = _expand_on_the_wide_side(page, "#sidebar", _SIDEBAR_BTN)
+        _assert_header_button(wide["side"], 40)
+        chat = wide["chat"]
         left, top, right, bottom = chat["button"]
         assert [right - left, bottom - top] == pytest.approx([40, 40], abs=0.5), chat
-        assert chat["onTop"] and right <= 390, chat
+        assert chat["onTop"] and right <= 1000, chat
+        assert chat["transcript"][1] <= top and right <= chat["transcript"][2], chat
         for other in chat["others"]:
             assert not _overlap(chat["button"], other), chat
+        _assert_fills_window(_cover(page, "#sidebar", _SIDEBAR_BTN), size=44, corner=56)
+        page.tap(_SIDEBAR_BTN)
+        _wait_closed(page)
+        _assert_same_layout(_layout(page), before)
+        assert not page.locator(_SIDEBAR_BTN).is_visible()
 
-        # The task-info drawer: its headers are as short as on a desk
+        # The side panel's drawer: its headers are as short as on a desk
         # (the title's line, or the icon buttons), every header's
         # button takes a finger 9px to each side of what it shows, and
         # the press area of the first one keeps clear of the drawer's
-        # own close button.
+        # own close button.  Recommendations is one of them once the
+        # daemon has answered, with no suggestion stored, and the first
+        # header lies 28px under the window's top (12px more than the
+        # card's padding), where a finger takes it and not the edge of
+        # the screen.
         _swipe_left(cdp, rest=True)
         _wait_screen(page, "info")
         _wait_for_sub_panels(page)
+        page.wait_for_selector("#meta-recommendations", state="visible", timeout=30000)
         rows = page.evaluate(_SECTION_HEADERS_JS)
-        assert len(rows) == 5, rows
+        assert [row["id"] for row in rows] == [
+            "meta-users", "meta-explorer", "meta-skills", "meta-apps", "meta-recommendations",
+        ], rows
+        assert rows[0]["header"][1] == pytest.approx(28, abs=0.5), rows[0]
         for row in rows:
             _assert_sub_panel_header(row, finger=True)
             assert not row["titleIsCut"], row
@@ -1403,10 +1551,10 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
         assert close_box[2] <= 390, close_box
         assert not _overlap(rows[0]["press"], close_box), (rows[0], close_box)
 
-        # The drawer is narrower than the window and slid in by a
-        # transform; the panel in it still fills the window.
+        # The drawer is a card as wide as the window, slid in by a
+        # transform; the panel in it fills the window all the same.
         before = _layout(page)
-        assert before["boxes"]["#meta-panel"][2] < 390 - 40, before["boxes"]
+        assert before["boxes"]["#meta-panel"][2] == pytest.approx(390, abs=0.5), before["boxes"]
         users = _section_btn("meta-users")
         _expand(page, "#meta-users", users, press=page.tap)
         seen = _cover(page, "#meta-users", users)
@@ -1437,48 +1585,46 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
         assert page.evaluate("() => window.pressed") == ["meta-section-resizer"] * 2
         assert page.locator(".kiss-expanded").count() == 0
 
-        # The Chats drawer: its own close button keeps the corner, the
-        # panel's button sits beside it.
+        # The Chats screen: a phone swipes to it and away, so it has no
+        # close button, and none that would make it fill the window.
         _swipe_right(cdp, rest=True)
         _wait_screen(page, "chat")
         _swipe_right(cdp, rest=True)
         _wait_screen(page, "chats")
-        side = page.evaluate(_OTHER_BUTTONS_JS)["side"]
-        _assert_header_button(side, 40)
-        _expand(page, "#sidebar", _SIDEBAR_BTN, press=page.tap)
-        seen = _cover(page, "#sidebar", _SIDEBAR_BTN)
-        _assert_fills_window(seen, size=44, corner=56)
-        drawer_close = page.locator("#sidebar-close").bounding_box()
-        assert seen["button"][0] + seen["button"][2] <= drawer_close["x"] + 0.5, (
-            seen, drawer_close,
-        )
-        assert drawer_close["x"] + drawer_close["width"] <= 390, drawer_close
-        page.tap(_SIDEBAR_BTN)
-        _wait_closed(page)
-        _swipe_left(cdp, rest=True)
+        for button in ("#sidebar-close", _SIDEBAR_BTN):
+            assert not page.locator(button).is_visible(), button
+        # The long chat, picked on that screen, which gives way to it:
+        # what is held or landed at its top rests at the transcript's
+        # top edge, where no button is.
+        _open_long_chat(page)
         _wait_screen(page, "chat")
+        _assert_chat_button_clear_of_the_task(page, button=False)
 
-        # A task runs: the phone folds the text box by itself and keeps
-        # the button row.
+        # A task runs: the phone folds the composer by itself, down to
+        # the fold button, and the composer takes no room: the
+        # transcript reaches the window's bottom.
         _dismiss_toasts(page)
         page.evaluate(_RUN_TASK_JS)
         page.wait_for_selector("#input-area.drawer-collapsed", state="attached")
         running = page.evaluate(_COMPOSER_JS)
         assert running["classes"] == ["drawer-collapsed"], running
-        assert "task-input" not in running["controls"], running
-        assert {"input-drawer-btn", "new-chat-btn", "more-btn", "stop-btn"} <= set(
-            running["controls"]), running
+        assert list(running["controls"]) == ["input-drawer-btn"], running
         assert running["pressed"] == "false", running
-        # In the row it is Send's twin, with a 40px target, where the
-        # row starts, inside the display.
+        assert running["area"][3] == 0, running
+        assert running["output"][1] + running["output"][3] == pytest.approx(844, abs=0.5), running
+        # The button is Send's twin (36px under a finger), with a 40px
+        # target, inside the display: it floats over the transcript's
+        # lower right corner, 16px from the window's right edge and
+        # 8px over the composer's area at the window's bottom.
         looks = page.evaluate(_TWINS_JS)
         assert looks["fold"] == looks["send"], looks
         assert min(looks["finger"]) >= 40, looks
         kept = running["controls"]["input-drawer-btn"]
-        assert kept[0] == min(box[0] for box in running["controls"].values()), running
+        assert kept == pytest.approx([390 - 16 - 36, 844 - 8 - 36, 36, 36], abs=0.5), running
         assert kept[0] >= 2 and kept[1] + kept[3] <= 844 - 2, kept
-        # The button says "show": the user's press brings the text box
-        # back, and the next one, the user's own fold, takes the row too.
+        # The button says "show": the user's press brings the composer
+        # back, and the next one, the user's own fold, leaves the
+        # button alone where the phone's fold did.
         page.tap("#input-drawer-btn")
         page.wait_for_selector("#input-area:not(.drawer-collapsed)", state="attached")
         assert "task-input" in page.evaluate(_COMPOSER_JS)["controls"]
@@ -1503,13 +1649,14 @@ def test_narrow_window_expands_the_drawers_panels_and_the_chat_without_overflow(
     try:
         assert not page.evaluate("document.body.classList.contains('remote-desktop')")
         _open_long_chat_from_drawer(page)
+        _assert_chat_button_clear_of_the_task(page)
         before = _layout(page)
         assert page.evaluate(_COMPOSER_JS)["overflow"] <= 0
-        chat = page.evaluate(_OTHER_BUTTONS_JS)["chat"]
+        chat = _chat_button_at_rest(page)
         for other in chat["others"]:
             assert not _overlap(chat["button"], other), chat
 
-        # A sub panel in the task-info drawer: Escape is the panel's
+        # A sub panel in the side panel's drawer: Escape is the panel's
         # before it is the drawer's, so either way of closing the panel
         # leaves the drawer open.
         page.click("#meta-drawer-btn")
@@ -1566,13 +1713,24 @@ def test_narrow_window_expands_the_drawers_panels_and_the_chat_without_overflow(
         assert min(after["lefts"]) >= after["width"] - 0.5, after
         _assert_same_layout(_layout(page), closed)
 
-        # The Chats drawer.
+        # The Chats drawer: its own close button keeps the corner, the
+        # panel's button sits beside it, at rest and over the window.
         page.click("#menu-btn")
         _wait_screen(page, "chats")
         in_drawer = _layout(page)
+        side = page.evaluate(_OTHER_BUTTONS_JS)["side"]
+        _assert_header_button(side, 32)
+        drawer_close = page.locator("#sidebar-close").bounding_box()
+        assert side["button"][2] <= drawer_close["x"] + 0.5, (side, drawer_close)
+        assert drawer_close["x"] + drawer_close["width"] <= 700, drawer_close
         for close in ("Escape", "button"):
             _expand(page, "#sidebar", _SIDEBAR_BTN)
-            _assert_fills_window(_cover(page, "#sidebar", _SIDEBAR_BTN), corner=56)
+            seen = _cover(page, "#sidebar", _SIDEBAR_BTN)
+            _assert_fills_window(seen, corner=56)
+            drawer_close = page.locator("#sidebar-close").bounding_box()
+            assert seen["button"][0] + seen["button"][2] <= drawer_close["x"] + 0.5, (
+                seen, drawer_close,
+            )
             _close(page, close, _SIDEBAR_BTN)
             _assert_same_layout(_layout(page), in_drawer)
             assert _cover(page, "#sidebar", _SIDEBAR_BTN)["focused"]
@@ -1580,17 +1738,19 @@ def test_narrow_window_expands_the_drawers_panels_and_the_chat_without_overflow(
         _wait_screen(page, "chat")
 
         # The chat view: already as wide as the window, it takes the
-        # whole of it; the header row sits under #app's top padding.
+        # whole of it; the transcript starts under #app's top padding
+        # and the strip ends the window.
         for close in ("button", "Escape"):
             _expand(page, "#app", _CHAT_BTN)
             _assert_fills_window(_cover(page, "#app", _CHAT_BTN))
             view = page.evaluate(_CHAT_VIEW_JS)
             width, height = view["window"]
-            assert view["header"][:3] == pytest.approx([0, view["padTop"], width], abs=1), view
             assert view["output"] == pytest.approx(
-                [0, view["header"][3], width, view["composer"][1]], abs=1), view
+                [0, view["padTop"], width, view["composer"][1]], abs=1), view
             assert view["composer"] == pytest.approx(
-                [0, view["output"][3], width, height], abs=1), view
+                [0, view["output"][3], width, view["strip"][1]], abs=1), view
+            assert view["strip"] == pytest.approx(
+                [0, view["composer"][3], width, height], abs=1), view
             assert view["margins"] == ["0px"] * 4, view
             _close(page, close, _CHAT_BTN)
             _assert_same_layout(_layout(page), before)
@@ -1607,3 +1767,327 @@ def _open_long_chat_from_drawer(page) -> None:
     _wait_screen(page, "chats")
     _open_long_chat(page)
     _wait_screen(page, "chat")
+
+
+_PANE_BTN = "#content-tab-bar > .kiss-expand-btn"
+
+# The content pane: its own row of tabs with the pane's button in it
+# (whether that is on show) after the pane's close button,
+# the strip a stacked surface lists the tabs in, the area under them
+# and the view on show in it, as [left, top, right, bottom] boxes; the
+# names on the tabs of either row and the tabs' boxes; the tab the
+# pane's own row has picked.  `rowFrame` and `stripFrame` are what
+# either row adds to the height of its tabs (its paddings, its
+# hairline and what its list, the box a finger scrolls, keeps around
+# the tabs).
+_CONTENT_PANE_JS = (
+    """() => {
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return [r.left, r.top, r.right, r.bottom];
+  };
+  const q = sel => document.querySelector(sel);
+  const all = sel => Array.from(document.querySelectorAll(sel));
+  const names = sel => all(sel + ' .chat-tab-label').map(label => label.textContent);
+  const px = (el, ...lengths) =>
+    lengths.reduce((sum, length) => sum + parseFloat(getComputedStyle(el)[length]), 0);
+  const frame = el => px(el, 'paddingTop', 'paddingBottom', 'borderBottomWidth')
+    + px(el.firstElementChild, 'paddingTop', 'paddingBottom', 'marginTop', 'marginBottom');
+  const row = q('#content-tab-bar');
+  const button = row.querySelector(':scope > .kiss-expand-btn');
+  const r = button.getBoundingClientRect();
+  const filling = window.PanelExpand.expanded();
+  return {
+    window: [innerWidth, innerHeight],
+    row: box(row), strip: box(q('#tab-bar')), area: box(q('#content-tab-area')),
+    view: box(q("%s")),
+    rowFrame: frame(row), stripFrame: frame(q('#tab-bar')),
+    button: box(button), isLast: row.lastElementChild === button,
+    shown: button.getClientRects().length > 0,
+    close: box(row.querySelector(':scope > .content-pane-close')),
+    onTop: button.contains(
+      document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)),
+    label: button.getAttribute('aria-label'),
+    own: names('#content-tab-list'), ownTabs: all('#content-tab-list .chat-tab').map(box),
+    picked: names('#content-tab-list .chat-tab.active')[0] ?? null,
+    listed: names('#tab-list'), listedTabs: all('#tab-list .chat-tab').map(box),
+    filling: filling && filling.id,
+    overflow: document.documentElement.scrollWidth - innerWidth,
+  };
+}"""
+    .replace("%s", _VIEW.strip())
+)
+
+# The card of the phone layout that a finger in the middle of the
+# window is on.
+_CARD_AT_MIDDLE_JS = """() => document
+  .elementFromPoint(innerWidth / 2, innerHeight / 2)
+  .closest('#sidebar, #meta-panel, #content-pane, #output').id"""
+
+
+@pytest.mark.parametrize(
+    ("width", "phone"), [(1400, False), (700, False), (390, True)],
+    ids=["beside-the-chat", "narrow-window", "phone"],
+)
+def test_content_pane_fills_the_window_with_its_tabs_and_goes_back(
+    browser, harness, width, phone  # noqa: F811
+):
+    """The content pane, with two files open.  Beside the chat of the
+    docked layout its button ends the pane's own row of tabs; where a
+    file stands in the chat's place (a narrow window, a phone) the strip
+    lists the tabs and the button lies over the strip's end.  A phone,
+    whose file screen fills the window already, does not show the
+    button: the pane's close button ends the strip there, and the
+    page's API fills the window with the pane.  Filling
+    the window, the pane is its row with every tab over the view on
+    show; the tabs switch and close there, and the last one that closes
+    gives the window back.  So does a phone's swipe, to the card it
+    turns to."""
+    context, page = _open(browser, harness, width=width, height=844 if phone else 900, phone=phone)
+    press = page.tap if phone else page.click
+    expand = _expand_by_api if phone else _expand
+    size, close_size = (40, 44) if phone else (32, 40)
+    names = ["feature.txt", "main-only.txt"]
+    try:
+        split = page.evaluate("document.body.classList.contains('remote-desktop')")
+        assert split == (width >= 900)
+        # No pane, and no button of one, before a tab is open.
+        assert not page.locator(_PANE_BTN).is_visible()
+        cdp = _touch_session(page) if phone else None
+        if split:
+            _show_explorer(page)
+        for name in names:
+            if split:
+                _explorer_row(page, name).click()
+            else:
+                if phone:
+                    _swipe_left(cdp, rest=True)
+                    _wait_screen(page, "info")
+                _open_file_from_drawer(page, name)
+            row = "#content-tab-list" if split else "#tab-list"
+            page.wait_for_selector(f"{row} .chat-tab.active:has-text('{name}')")
+        page.wait_for_selector(
+            _VIEW + ".monaco-editor, " + _VIEW + ".content-code-fallback", timeout=30000,
+        )
+        if split:
+            # After a real key press every button focused shows its
+            # ring, and the pane's row, which cuts what leaves it, cuts
+            # none of this one's.
+            page.keyboard.press("Tab")
+            assert page.evaluate(_BAD_RINGS_JS) == []
+
+        before = _layout(page)
+        rest = page.evaluate(_CONTENT_PANE_JS)
+        # What ends the row of the tabs: the pane's button or, on a
+        # phone, which does not show it, the pane's close button.
+        left, top, right, bottom = rest["close"] if phone else rest["button"]
+        assert rest["isLast"] and rest["label"] == "Expand contents", rest
+        assert rest["shown"] == rest["onTop"] == (not phone), rest
+        assert [right - left, bottom - top] == pytest.approx([size, size], abs=0.5), rest
+        assert rest["filling"] is None and rest["overflow"] <= 0, rest
+        if split:
+            # The pane's own row lists the tabs.
+            bar, tabs, frame = rest["row"], rest["ownTabs"], rest["rowFrame"]
+            assert rest["own"] == names, rest
+        else:
+            # The strip lists the tabs; the pane's own row lists none
+            # and has no height: what ends it hangs over the strip.
+            bar, tabs, frame = rest["strip"], rest["listedTabs"], rest["stripFrame"]
+            assert rest["own"] == [] and rest["listed"] == names, rest
+            assert rest["row"][3] == rest["row"][1], rest
+        # The row of the tabs is as tall as they make it: none of its
+        # height is the button's.
+        height = bar[3] - bar[1]
+        assert height == pytest.approx(frame + tabs[0][3] - tabs[0][1], abs=0.5), rest
+        # It ends that row, level with the tabs and clear of them,
+        # inside the row: a button taller than its row would reach as
+        # far over the row as under it.
+        assert 0 <= bar[2] - right <= _CORNER, rest
+        assert max(bar[1] - top, bottom - bar[3]) <= max(0, (size - height) / 2 + 1), rest
+        for tab in tabs:
+            assert tab[2] <= left + 0.5, rest
+            assert (tab[1] + tab[3]) / 2 == pytest.approx((top + bottom) / 2, abs=0.5), rest
+
+        for close in ("Escape", "button"):
+            expand(page, "#content-pane", _PANE_BTN)
+            cover = _cover(page, "#content-pane", _PANE_BTN)
+            _assert_fills_window(cover, size=close_size)
+            assert cover["label"] == "Close expanded contents", cover
+            # The row along the window's top, with every tab on every
+            # layout; the view on show has the rest of the window.
+            seen = page.evaluate(_CONTENT_PANE_JS)
+            wide, high = seen["window"]
+            assert seen["own"] == names and seen["picked"] == names[-1], seen
+            assert seen["row"] == pytest.approx([0, 0, wide, seen["area"][1]], abs=1), seen
+            assert seen["area"] == pytest.approx([0, seen["row"][3], wide, high], abs=1), seen
+            assert seen["view"] == pytest.approx(seen["area"], abs=1), seen
+            if close == "button":
+                press(_PANE_BTN)
+            else:
+                page.keyboard.press("Escape")
+            _wait_closed(page)
+            _assert_same_layout(_layout(page), before)
+            after = page.evaluate(_CONTENT_PANE_JS)
+            for part in ("row", "strip", "area", "view", "button"):
+                assert after[part] == pytest.approx(rest[part], abs=_SAME), part
+            assert [after["own"], after["listed"]] == [rest["own"], rest["listed"]], after
+            # The keyboard is on the button again, where it is on show.
+            assert _cover(page, "#content-pane", _PANE_BTN)["focused"] == (not phone)
+
+        if phone:
+            # A swipe turns the card as ever: the pane gives the window
+            # back to the card that comes, the task info on its right
+            # and the chat on its left, and is as it was when a swipe
+            # brings the file back.
+            turns = (
+                (_swipe_left, "info", "meta-panel", _swipe_right),
+                (_swipe_right, "chat", "output", _swipe_left),
+            )
+            for swipe, screen, card, swipe_back in turns:
+                expand(page, "#content-pane", _PANE_BTN)
+                swipe(cdp, rest=True)
+                _wait_screen(page, screen)
+                assert page.evaluate(_CONTENT_PANE_JS)["filling"] is None
+                assert page.evaluate(_CARD_AT_MIDDLE_JS) == card
+                swipe_back(cdp, rest=True)
+                _wait_screen(page, "file")
+                after = page.evaluate(_CONTENT_PANE_JS)
+                for part in ("row", "strip", "area", "view", "button"):
+                    assert after[part] == pytest.approx(rest[part], abs=_SAME), part
+
+        # The tabs switch in the window the pane fills, and close
+        # there: the pane goes with the last of them.
+        expand(page, "#content-pane", _PANE_BTN)
+        press(f"#content-tab-list .chat-tab:has-text('{names[0]}')")
+        page.wait_for_selector(f"#content-tab-list .chat-tab.active:has-text('{names[0]}')")
+        assert page.evaluate(_CONTENT_PANE_JS)["filling"] == "content-pane"
+        for _ in range(page.locator("#content-tab-list .chat-tab").count()):
+            press("#content-tab-list .chat-tab.active .chat-tab-close")
+            _settle(page)
+        _wait_closed(page)
+        if not split:
+            _wait_screen(page, "chat")
+        assert not page.locator(_PANE_BTN).is_visible()
+    finally:
+        context.close()
+
+
+def test_escape_typed_into_the_terminal_leaves_the_window_to_the_content_pane(
+    browser, harness  # noqa: F811
+):
+    """Escape is a key of the shell (it leaves vi's insert mode): typed
+    into the terminal of the content pane that fills the window it goes
+    to the shell, and the pane keeps the window.  On the pane's button
+    the key is the pane's again."""
+    context, page = _open(browser, harness)
+    try:
+        _show_view(page, "launcher")
+        page.click("#terminal-btn")
+        # The first terminal of a page downloads xterm.js from a CDN.
+        keys = _VIEW + ".terminal-view .xterm-helper-textarea"
+        page.wait_for_selector(
+            keys + ", .terminal-load-error", state="attached", timeout=60000,
+        )
+        if page.locator(".terminal-load-error").count():
+            pytest.skip("xterm.js CDN unreachable: no terminal to type into")
+        _expand(page, "#content-pane", _PANE_BTN)
+        page.click(_VIEW + ".terminal-view")
+        page.wait_for_function("sel => document.activeElement.matches(sel)", arg=keys)
+        page.keyboard.press("Escape")
+        _settle(page)
+        assert page.evaluate(_CONTENT_PANE_JS)["filling"] == "content-pane"
+        page.focus(_PANE_BTN)
+        page.keyboard.press("Escape")
+        _wait_closed(page)
+    finally:
+        context.close()
+
+
+# The strip of the chat's tabs (the chat and its sub-agents), the
+# transcript under it and the chat view's button, as [left, top, right,
+# bottom] boxes; the names on the tabs, which one is picked, and
+# whether a press on the middle of each tab is that tab's.
+_CHAT_TABS_JS = """() => {
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return [r.left, r.top, r.right, r.bottom];
+  };
+  const onTop = el => {
+    const r = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+  };
+  const tabs = Array.from(document.querySelectorAll('#tab-list .chat-tab'));
+  const filling = window.PanelExpand.expanded();
+  return {
+    window: [innerWidth, innerHeight],
+    strip: box(document.getElementById('tab-bar')),
+    output: box(document.getElementById('output')),
+    button: box(document.querySelector('#app > .kiss-expand-btn')),
+    padTop: parseFloat(getComputedStyle(document.getElementById('app')).paddingTop),
+    names: tabs.map(tab => tab.querySelector('.chat-tab-label').textContent),
+    picked: tabs.findIndex(tab => tab.getAttribute('aria-selected') === 'true'),
+    onTop: tabs.every(onTop),
+    filling: filling && filling.id,
+  };
+}"""
+
+
+@pytest.mark.parametrize(("width", "phone"), [(1400, False), (390, True)], ids=["desktop", "phone"])
+def test_chat_that_fills_the_window_keeps_the_tabs_of_its_sub_agents(
+    browser, harness, width, phone  # noqa: F811
+):
+    """A chat that runs sub-agents has a strip of tabs over its
+    transcript: the chat and each sub-agent.  The strip is part of the
+    chat view that fills the window, along the window's top, and its
+    tabs switch there.  A phone's chat fills the window on the device's
+    wide side, where its button shows, and keeps the window and the
+    button, which closes it, when the device is a phone's width again;
+    the chat that gave the window back shows no button."""
+    context, page = _open(browser, harness, width=width, height=844 if phone else 900, phone=phone)
+    press = page.tap if phone else page.click
+    expand = _expand_on_the_wide_side if phone else _expand
+    try:
+        chat = page.evaluate("() => window._testApi.getActiveTabId()")
+        page.evaluate(_DELIVER_JS, {
+            "type": "status", "running": True, "tabId": chat, "startTs": 1700000000000,
+            "taskId": "parent-task",
+        })
+        for n in (1, 2):
+            page.evaluate(_DELIVER_JS, {
+                "type": "openSubagentTab", "tab_id": f"{chat}__sub{n}", "parent_tab_id": chat,
+                "description": f"child {n}", "task_id": f"task-sub{n}", "isSubagentTab": True,
+            })
+        page.wait_for_selector("#tab-bar", state="visible")
+        before = _layout(page)
+
+        expand(page, "#app", _CHAT_BTN)
+        # The strip has the window's top: the close button keeps the
+        # transcript's corner, under the strip (a phone's is a finger
+        # tall: the page's 12px, 44px and its hairline, 57px).
+        size, drop = (44, 1) if phone else (40, 0)
+        _assert_fills_window(_cover(page, "#app", _CHAT_BTN), size=size, corner=56, drop=drop)
+        seen = page.evaluate(_CHAT_TABS_JS)
+        wide = seen["window"][0]
+        assert seen["names"][1:] == ["child 1", "child 2"] and seen["picked"] == 0, seen
+        assert seen["onTop"], seen
+        # A phone's strip begins at the window's edge: the page's top
+        # padding is the strip's there, for a finger to scroll the tabs.
+        top = 0 if phone else seen["padTop"]
+        assert seen["strip"] == pytest.approx([0, top, wide, seen["output"][1]], abs=1), seen
+        assert seen["button"][1] >= seen["strip"][3] - 0.5, seen
+        press(_CHAT_BTN)
+        _wait_closed(page)
+        _assert_same_layout(_layout(page), before)
+        assert page.locator(_CHAT_BTN).is_visible() == (not phone)
+
+        # A tab of the strip switches to its sub-agent in the window
+        # the chat fills.
+        expand(page, "#app", _CHAT_BTN)
+        press("#tab-list .chat-tab:nth-child(2)")
+        page.wait_for_function(
+            "id => window._testApi.getActiveTabId() === id", arg=f"{chat}__sub1",
+        )
+        seen = page.evaluate(_CHAT_TABS_JS)
+        assert seen["filling"] == "app" and seen["picked"] == 1 and seen["onTop"], seen
+    finally:
+        context.close()

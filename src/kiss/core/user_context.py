@@ -74,6 +74,20 @@ def current() -> UserContext | None:
     return _current.get()
 
 
+def log_text(text: str, limit: int = 200) -> str:
+    """Return what the machine's log may say of *text*, a text of the task at hand.
+
+    Its first characters for the owner.  For a guest only how long it
+    is: the log is the machine's, the text is the guest's, and it has
+    no other place on the machine while that guest's files are locked.
+
+    Args:
+        text: A prompt, a result, a model's answer.
+        limit: How many characters of it the owner's log gets.
+    """
+    return text[:limit] if current() is None else f"<{len(text)} characters of a guest's task>"
+
+
 @contextmanager
 def use(ctx: UserContext | None) -> Iterator[None]:
     """Run the block for *ctx* and give the previous context back afterwards.

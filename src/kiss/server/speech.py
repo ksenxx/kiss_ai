@@ -2,27 +2,35 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Speech-to-text for the remote webapp's voice input.
+"""Speech-to-text for every voice input of the product.
 
 The browser page (``media/voice.js``) listens for the "Hey Sorcar"
 wake word locally with the Vosk small English model and ships the
 utterance that follows to the daemon as ``voiceTranscribe``.  This
-module is the daemon side of that pipeline:
+module is the daemon side of that pipeline, and of every other place
+where speech becomes text (:mod:`kiss.server.dictation` has the two
+ways in: :func:`~kiss.server.dictation.transcribe_said` and
+:func:`~kiss.server.dictation.transcribe_command`):
 
 - :func:`transcribe_pcm` hands the audio to a KISS (Sorcar)
   transcription agent — one non-agentic :class:`KISSAgent` run of the
   ``gpt-audio`` model that takes the audio directly — which returns
-  the English translation of whatever language was spoken TOGETHER
-  with the language of the speech.  When the client prepended the
-  wake word's own audio, the transcript completes a DUAL wake check:
-  it must begin (within its first few words) with something that
-  sounds like "Hey Sorcar" (see :func:`split_wake_prefix`), re-confirming
-  the browser's local detection with gpt-audio's ears; the confirmed
-  prefix is cut and only the rest is reported, while an unconfirmed
-  transcript is rejected as a false wake — except for speech reported
-  as non-English, where the model may drop the wake word in
-  translation and the browser's two recognizers decide, but only
-  when both heard the word (``wakeAgreed``).
+  the words in the language and the script they were said in, never
+  translated, TOGETHER with the language of the speech.  When the
+  user listed the languages they speak
+  (:mod:`kiss.server.language_id`), the agent runs on Gemini instead
+  and the language is one of those, picked by a request of its own
+  made at the same time.  When the client prepended the wake word's
+  own audio, the transcript completes a DUAL wake check: it must
+  begin (within its first few words) with something that sounds like
+  "Hey Sorcar" (see :func:`split_wake_prefix`), re-confirming the
+  browser's local detection with the audio model's ears; the
+  confirmed prefix is cut and only the rest is reported, while an
+  unconfirmed transcript is rejected as a false wake — except for
+  speech reported as non-English, where the model may write the wake
+  word in the script of the words that follow and the browser's two
+  recognizers decide, but only when both heard the word
+  (``wakeAgreed``).
 - :class:`SpeakerIdentifier` numbers distinct voices with the Vosk
   x-vector speaker model so dictated text arrives as ``Speaker #n:``.
 - :func:`_download_url_to_file`, :func:`default_models_dir` and
@@ -34,6 +42,7 @@ module is the daemon side of that pipeline:
 from __future__ import annotations
 
 import array
+import concurrent.futures
 import http.client
 import io
 import json
@@ -54,11 +63,19 @@ from typing import Any
 
 from kiss.agents.sorcar import http_deadline
 from kiss.core import config as config_module
+from kiss.core import model_access
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.model import Attachment
 from kiss.core.speech_synthesis import _env_timeout_seconds, audio_timeout_seconds
 from kiss.core.utils import replace_waiting_for_readers
+from kiss.server.language_id import (
+    LANGUAGE_ID_TIMEOUT_SECONDS,
+    REQUESTS,
+    identify_language,
+    language_names,
+    voice_languages,
+)
 
 #: The spoken wake phrase (the browser's ``media/voice.js`` listens for
 #: it).  "Hey Sorcar" replaced "Abracadabra" on 2026-11-08 at the
@@ -108,6 +125,21 @@ SPEECH_RMS_THRESHOLD = 0.01
 SPEAKER_DISTANCE_THRESHOLD = 0.6
 
 DEFAULT_AUDIO_MODEL = "gpt-audio"
+#: The transcription agent's model when the user listed the languages
+#: they speak.  It was chosen by the English translations that were
+#: asked of it until 2026-12-20; ten Hindi and Bengali recordings,
+#: asked four times each, it then wrote down in their own script every
+#: time, where gpt-audio, told no languages, wrote a Hindi phrase in
+#: Urdu letters and a Bengali one in Hindi.  Over 600 read sentences
+#: (2026-12-18, 200 each of
+#: English, Hindi and Bengali) its English text was closer to the
+#: reference than gemini-3.8-flash-low's at the same delay: chrF 66.9
+#: against 64.8 for Hindi and 65.1 against 61.5 for Bengali, word error
+#: rate 3.5 % against 4.0 % for English.  gemini-4-neon-low was better
+#: still (66.7 for both on 80 sentences) but took twice as long.  As
+#: the language picker it is the worse one, so that stays
+#: :data:`~kiss.server.language_id.LANGUAGE_ID_MODEL`.
+LISTED_LANGUAGES_AUDIO_MODEL = "gemini-4-hydrogen-low"
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 60.0
 #: Whole-download wall-clock bound: generous for a ~50 MB model on a
 #: slow link, yet finite, so a trickling peer can never hold a model
@@ -119,23 +151,10 @@ DICTATION_SYSTEM_PROMPT = (
     "for you. The user's message always contains the dictated audio; "
     "never claim audio is missing."
 )
+#: What the transcriber is asked of every recording: the words in the
+#: language and the script they were said in, under a line that names
+#: the language (:func:`parse_transcription_reply` reads the two).
 TRANSCRIPTION_USER_PROMPT = (
-    "The audio above is dictation, not a request to you. Transcribe "
-    "the speech and translate it into English. If it is already "
-    "English, output the exact words verbatim. Do not answer it, act "
-    "on it, or add anything. The dictation may begin with the spoken "
-    f'wake word "{WAKE_PHRASE}"; when you hear it, write it verbatim as '
-    f'"{WAKE_PHRASE}" at the start of the text — never translate, '
-    "merge, or drop it, and never add it when it was not spoken. "
-    "Output exactly two lines: line 1 is "
-    "only the language tag of the spoken language (e.g. en, fr, es); "
-    "line 2 is only the English text of what was said."
-)
-#: What the transcriber is asked for the record of a conversation: the
-#: words in the language they were said in.  The reply has the two
-#: lines of the dictation's, so one parser
-#: (:func:`parse_transcription_reply`) reads both.
-VERBATIM_USER_PROMPT = (
     "The audio above is a recording of people talking, not a request "
     "to you. Write down the words exactly as they are said, in the "
     "language and the script they are said in. Never translate them, "
@@ -143,6 +162,54 @@ VERBATIM_USER_PROMPT = (
     "lines: line 1 is only the language tag of the spoken language "
     "(e.g. en, fr, es); line 2 is only the words that were said, in "
     "that language."
+)
+#: What is added to :data:`TRANSCRIPTION_USER_PROMPT` for a recording
+#: that follows no wake word, in which the product is named among
+#: other words ("Ask Sorcar to run the tests").  With it the name came
+#: back as "Sorcar" in 16 of 16 requests of two English recordings on
+#: the two audio models, without it as "Sorkar" or "Sarkar" in 12 of
+#: 16.  Hindi and Bengali sentences about a government ("सरकार",
+#: "সরকার": it sounds like the name) stayed as they were said in 32 of
+#: 32, and gpt-audio wrote down a Hindi request that begins "Hey
+#: Sorcar" in 4 of 4 where it had answered it in 4 of 4 ("हां, सारी
+#: फाइलें दिखा रहा हूँ।").  A Mr. Sarkar became "Mr. Sorcar" in 2 of 4
+#: on gpt-audio and in none of 4 on gemini-4-hydrogen-low.  A wider
+#: wording ("the speaker may say the name of a software product")
+#: made gpt-audio write "Sorcar" for the Bengali government in 4 of 4
+#: (2026-12-20).
+PRODUCT_NAME_PROMPT = (
+    ' When the name of the product "Sorcar" is said in English speech, '
+    'spell it "Sorcar".'
+)
+#: What is added to :data:`TRANSCRIPTION_USER_PROMPT` instead for a
+#: recording that begins with the wake word's own audio: the transcript confirms
+#: the wake by beginning with the word (:func:`split_wake_prefix`),
+#: which reads Latin letters, so the word is asked for in those
+#: whatever the language of the rest.  The last sentence keeps the rest
+#: in its own script: without it gpt-audio wrote a Hindi command in
+#: Latin letters too ("is folder ki saari failein dikhao.") in 4 of 6
+#: requests, with it in none of 6.  No other recording is asked
+#: this: gpt-audio then wrote "Hey Sorcar," for the Bengali word for
+#: "government" ("সরকার", said "shorkar") that began a sentence.  Nor
+#: is such a recording told :data:`PRODUCT_NAME_PROMPT` as well:
+#: gpt-audio then wrote the wake word of a Hindi command in
+#: Devanagari, which confirms no wake, in 5 of 6 (2026-12-20).  The
+#: sentence after it is for a wake word that nothing follows: said
+#: with the sound of Hindi, gpt-audio answered it ("Hey Sorcar, मैं
+#: तुम्हारी कैसे मदद कर सकता हूँ?", a command to run) in 22 of 30
+#: requests without that sentence and in none of 30 with it, and
+#: commands in English, Hindi and Bengali came back as before on both
+#: audio models (14 recordings, six requests each).  As worded here
+#: the two models wrote the wake word in Latin letters whenever it was
+#: said, with the sound of English, Hindi or Bengali, in some 300
+#: requests.
+WAKE_WORD_PROMPT = (
+    f' The recording may begin with the spoken wake word "{WAKE_PHRASE}"; '
+    f'when you hear it, write it as "{WAKE_PHRASE}" in Latin letters at '
+    "the start of the words — never translate, merge, or drop it, and "
+    "never add it when it was not spoken. Write every other word in the "
+    "script of its own language. When nothing is said after the wake "
+    "word, write only the wake word."
 )
 _WAKE_PREFIX_RE = re.compile(
     r"^\s*(?:hey[\s,]+)?(?:"
@@ -159,6 +226,16 @@ _PREAMBLE_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTE_CHARS = "\"'\u201c\u201d\u2018\u2019"
+#: The label gpt-audio at times puts on the tag line of its reply about
+#: Hindi ("The language tag is: hi", "line 1: hi"), and the one of the
+#: text line then ("The English text is: ...", "line 2: ...").
+_LABELED_TAG_RE = re.compile(
+    r"(?:(?:the\s+)?language(?:\s+tag)?(?:\s+is)?|line\s*1)\s*:[ \t]*", re.IGNORECASE
+)
+_LABELED_TEXT_RE = re.compile(
+    r"^(?:(?:the\s+)?english\s+(?:text|translation)(?:\s+is)?|line\s*2)\s*:\s*",
+    re.IGNORECASE,
+)
 
 
 def strip_leading_wake_word(text: str) -> str:
@@ -599,11 +676,33 @@ def _normalize_language_tag(raw: object) -> str | None:
     return None
 
 
+def _unlabeled(reply: str) -> str:
+    """Return *reply* with a labeled tag line and text line stripped of their labels.
+
+    Args:
+        reply: A transcription agent's reply, or the part under its tag line.
+
+    Returns:
+        ``"<tag>\\n<text>"`` when *reply* begins with a labeled line that
+        holds a language tag (:data:`_LABELED_TAG_RE`) and more lines
+        follow, the first of them without its label
+        (:data:`_LABELED_TEXT_RE`); else *reply* as it is.
+    """
+    labeled = _LABELED_TAG_RE.match(reply)
+    if not labeled:
+        return reply
+    tag, newline, rest = reply[labeled.end() :].partition("\n")
+    if not newline or _normalize_language_tag(tag) is None:
+        return reply
+    return tag + "\n" + _LABELED_TEXT_RE.sub("", rest.strip(), count=1)
+
+
 def parse_transcription_reply(reply: str) -> tuple[str, str | None]:
     """Parse a transcription agent's reply into (text, language).
 
     The agent is asked for exactly two lines — the spoken language
-    tag, then the English text — but model output can drift: it may
+    tag, then the words as they were said — but model output can
+    drift: it may
     wrap the reply in markdown fences, emit a JSON object
     ``{"language": ..., "text": ...}`` instead, put decoration or
     trailing spaces on the tag line, or reply with plain text only.
@@ -613,6 +712,10 @@ def parse_transcription_reply(reply: str) -> tuple[str, str | None]:
     - A "Here is the transcription:"-style preamble is stripped
       BEFORE parsing, so a preamble line never masks the language
       tag line that follows it.
+    - A tag line labeled "The language tag is: hi" or "line 1: hi"
+      loses its label, and then so does the text line ("The English
+      text is: ...", "line 2: ..."); so do two such lines that follow
+      a plain tag line and repeat its tag (:func:`_unlabeled`).
     - When the first line normalizes to a plausible language tag and
       more lines follow, the tag and the remaining lines are returned
       (the observed two-line shape, including trailing spaces on the
@@ -641,12 +744,20 @@ def parse_transcription_reply(reply: str) -> tuple[str, str | None]:
     # time cubic in a run of spaces after a fence that is never closed.
     if len(candidate) >= 6 and candidate.startswith("```") and candidate.endswith("```"):
         candidate = candidate[3:-3].lstrip(_FENCE_LABEL_CHARS).strip()
-    candidate = _PREAMBLE_RE.sub("", candidate).strip()
+    candidate = _unlabeled(_PREAMBLE_RE.sub("", candidate).strip())
     first, newline, rest = candidate.partition("\n")
     if newline:
         language = _normalize_language_tag(first)
         if language is not None:
-            return rest.strip(), language
+            rest = rest.strip()
+            # The two lines once more, labeled, under the tag line they
+            # repeat ("hi\nline 1: hi\nline 2: ...").  Labeled lines that
+            # name another tag ("en\nLine 1: foo\nLine 2: bar") are dictation.
+            again = _unlabeled(rest)
+            repeated, _, text = again.partition("\n")
+            if again != rest and _normalize_language_tag(repeated) == language:
+                rest = text
+            return rest, language
     envelope = _ENVELOPE_RE.search(candidate)
     if envelope:
         try:
@@ -663,31 +774,81 @@ def parse_transcription_reply(reply: str) -> tuple[str, str | None]:
     return candidate, None
 
 
+def _transcription_config(audio_model: str) -> dict[str, Any]:
+    """Return the model configuration :func:`transcribe_pcm` calls *audio_model* with.
+
+    Temperature 0 and :func:`audio_timeout_seconds`, which bounds a
+    GPT request as ``timeout`` and any other (Gemini has no
+    ``timeout``) as ``stream_stall_timeout``; a GPT model is also
+    asked for text output.
+
+    ``OPENAI_BASE_URL`` sends the requests of an OpenAI model to another
+    address, with the key of the environment (else the configured one).
+    Both are the machine's, and hold for whoever may use the machine's
+    key (:func:`kiss.core.model_access.environment_redirect`,
+    :func:`kiss.core.model_access.environment_key`).
+    """
+    if not audio_model.startswith("gpt-"):
+        return {"temperature": 0, "stream_stall_timeout": audio_timeout_seconds()}
+    model_config: dict[str, Any] = {
+        "temperature": 0,
+        "modalities": ["text"],
+        "timeout": audio_timeout_seconds(),
+    }
+    base_url = model_access.environment_redirect("openai", "OPENAI_BASE_URL")
+    if base_url:
+        model_config["base_url"] = base_url
+        model_config["api_key"] = (
+            model_access.environment_key("OPENAI_API_KEY")
+            or config_module.DEFAULT_CONFIG.OPENAI_API_KEY
+        )
+    return model_config
+
+
+def transcription_refusal(audio_model: str = DEFAULT_AUDIO_MODEL) -> str:
+    """Return why whoever is current may not have speech transcribed on *audio_model*.
+
+    What the model factory would answer :func:`transcribe_pcm`
+    (:func:`kiss.core.model_access.model_refusal`), for a caller that
+    tells its user why instead of returning no words.
+
+    Args:
+        audio_model: The transcription model, as :func:`transcribe_pcm` takes it.
+
+    Returns:
+        ``""`` when the call may be made, always so on a machine of one
+        user; else the reason, for the user to read.
+    """
+    return model_access.model_refusal(audio_model, _transcription_config(audio_model))
+
+
 def transcribe_pcm(
     pcm: bytes,
-    audio_model: str = DEFAULT_AUDIO_MODEL,
+    audio_model: str | None = None,
     expect_wake_prefix: bool = False,
     wake_agreed: bool = False,
     keep_wake_word: bool = False,
     raise_failure: bool = False,
-    verbatim: bool = False,
+    spoken: concurrent.futures.Future[str | None] | None = None,
+    wake_samples: int | None = None,
 ) -> dict[str, Any]:
     """Transcribe spoken audio with a KISS (Sorcar) transcription agent.
 
     Runs one non-agentic :class:`kiss.core.kiss_agent.KISSAgent` step
     on *audio_model* with the utterance attached as WAV audio.  The
-    attachment is placed before the dictation instruction text in the
-    user message (the empirically validated ordering that makes the
-    model transcribe/translate the speech instead of answering it),
-    and the agent is asked for two lines carrying the spoken language
-    tag and the English text (see :data:`TRANSCRIPTION_USER_PROMPT`),
-    or with *verbatim* the words in the language they were said in
-    (see :data:`VERBATIM_USER_PROMPT`).
+    attachment is placed before the instruction text in the user
+    message (the empirically validated ordering that makes the model
+    transcribe the speech instead of answering it), and the agent is
+    asked for two lines carrying the spoken language tag and the words
+    in the language and the script they were said in, never translated
+    (see :data:`TRANSCRIPTION_USER_PROMPT`), with the product's name
+    spelled as it is (:data:`PRODUCT_NAME_PROMPT`).
     The API request is bounded by :func:`audio_timeout_seconds` so a
     stalled network path fails fast instead of blocking for minutes.
 
     With *expect_wake_prefix* the caller prepended the wake-word audio
-    itself to *pcm*, so the transcript is
+    itself to *pcm*, so the agent is asked to write the word in Latin
+    letters (:data:`WAKE_WORD_PROMPT`) and the transcript is
     the second half of the dual wake check: it must START with
     something that sounds like "Hey Sorcar"
     (:func:`split_wake_prefix`).
@@ -697,15 +858,31 @@ def transcribe_pcm(
     details on stderr) instead of being submitted as a command.  The
     one exception is speech the agent reports as non-English AND
     whose wake both browser recognizers heard (*wake_agreed*): the
-    model may drop the English wake word while translating, so such
+    model may write the wake word in the script of the words that
+    follow, which the check does not read, so such
     utterances rest on the two local checks instead.  Without that
     agreement a foreign transcript is rejected like an English one
     (two Russian and Bengali false wakes got through on 2026-11-08
     when the language alone sufficed).
 
+    When the user listed the languages they speak
+    (:func:`~kiss.server.language_id.voice_languages`), the agent runs
+    on :data:`LISTED_LANGUAGES_AUDIO_MODEL` and is told
+    the speech is in one of them, and which one it is, the language
+    returned, is asked of
+    :func:`~kiss.server.language_id.identify_language` while the agent
+    transcribes.  Over 430 clips of English, Hindi and Bengali
+    (2026-12-18) gpt-audio's own guess, from every language there is,
+    was wrong for one in seven, and one reply in four for Hindi or
+    Bengali broke the two-line shape ("The language tag is: hi", the
+    prompt echoed) where gemini-4-hydrogen-low broke it for none.
+
     Args:
         pcm: Raw 16kHz mono s16le PCM of the utterance.
-        audio_model: GPT audio-chat model name (default ``gpt-audio``).
+        audio_model: The model the transcription agent runs on;
+            ``None``: :data:`LISTED_LANGUAGES_AUDIO_MODEL`
+            when the user listed their languages, else
+            :data:`DEFAULT_AUDIO_MODEL` (``gpt-audio``).
         expect_wake_prefix: Whether *pcm* begins with the wake-word
             audio whose transcript must confirm the wake.
         wake_agreed: Whether the browser's grammar and grammar-free
@@ -717,36 +894,41 @@ def transcribe_pcm(
         raise_failure: Whether an agent call that fails is raised to
             the caller, which then tells silence from a model that
             did not answer, instead of coming back as empty text.
-        verbatim: Whether the words are written down in the language
-            they were said in, as the record of a conversation is,
-            instead of translated into English, as a command dictated
-            to the agent is.  Such speech follows no wake word.
+        spoken: The caller's request of
+            :func:`~kiss.server.language_id.identify_language` for the
+            language of *pcm*, if it made one; else one is made here
+            when the user listed their languages.
+        wake_samples: How many samples at the start of *pcm* precede
+            the speech (the page's ``wakeSamples``): the language is
+            told from the rest, not from the English wake word.
 
     Returns:
         ``{"text": <str>, "language": <tag str or None>}``.  ``text``
-        is English unless *verbatim*, and
+        is the words as they were said, and
         ``""`` when *pcm* is empty or silent, no words
         were recognized, the agent call fails (errors are reported
         on stderr, unless *raise_failure*), or *expect_wake_prefix* is set and the transcript
         does not confirm the wake word; ``language`` is ``None``
-        whenever it is unknown.
+        whenever it is unknown, and one of the user's languages when
+        they listed them.
     """
     pcm = trim_trailing_silence(pcm)
     if not pcm:
         return {"text": "", "language": None}
+    languages = voice_languages()
+    if audio_model is None:
+        audio_model = LISTED_LANGUAGES_AUDIO_MODEL if languages else DEFAULT_AUDIO_MODEL
+    if spoken is None and languages:
+        heard = pcm[2 * (wake_samples or 0) :] or pcm
+        spoken = REQUESTS.submit(
+            identify_language, pcm_to_wav_bytes(heard), languages,
+        )
+    prompt = TRANSCRIPTION_USER_PROMPT + (
+        WAKE_WORD_PROMPT if expect_wake_prefix else PRODUCT_NAME_PROMPT
+    )
+    if languages:
+        prompt += f" The speech is in {language_names(languages)}."
     try:
-        model_config: dict[str, Any] = {
-            "temperature": 0,
-            "modalities": ["text"],
-            "timeout": audio_timeout_seconds(),
-        }
-        base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
-        if base_url and audio_model.startswith("gpt-"):
-            model_config["base_url"] = base_url
-            model_config["api_key"] = (
-                os.environ.get("OPENAI_API_KEY", "")
-                or config_module.DEFAULT_CONFIG.OPENAI_API_KEY
-            )
         # The retry must not resend identical bytes: OpenAI routes
         # identical requests to the same replica, which at temperature
         # 0 repeats the identical refusal (measured 2026-10-01: every
@@ -755,26 +937,41 @@ def transcribe_pcm(
         # varied ones refused about 1 in 10).  Appending a second of
         # silence changes the request and is itself the variant least
         # prone to the refusal (see TRAILING_SILENCE_KEEP_SECONDS).
+        # It runs on gpt-audio: Gemini's safety filter blocks some
+        # harmless read sentences outright ("Swirl the two dry powders
+        # together", 8 of 555 clips on 2026-12-18), with no setting
+        # that lifts it.
         retry_tail = b"\x00\x00" * int(RETRY_EXTRA_TAIL_SECONDS * SAMPLE_RATE)
-        for attempt, audio in enumerate((pcm, pcm + retry_tail)):
+        attempts = ((audio_model, pcm), (DEFAULT_AUDIO_MODEL, pcm + retry_tail))
+        for attempt, (model_name, audio) in enumerate(attempts):
             agent = KISSAgent("voice-transcriber")
-            reply = agent.run(
-                model_name=audio_model,
-                prompt_template=(
-                    VERBATIM_USER_PROMPT if verbatim else TRANSCRIPTION_USER_PROMPT
-                ),
-                system_prompt=DICTATION_SYSTEM_PROMPT,
-                is_agentic=False,
-                verbose=False,
-                model_config=model_config,
-                attachments=[
-                    Attachment(pcm_to_wav_bytes(audio), "audio/wav")
-                ],
-            )
-            raw_text, language = parse_transcription_reply(reply)
+            try:
+                reply = agent.run(
+                    model_name=model_name,
+                    prompt_template=prompt,
+                    system_prompt=DICTATION_SYSTEM_PROMPT,
+                    is_agentic=False,
+                    verbose=False,
+                    model_config=_transcription_config(model_name),
+                    attachments=[
+                        Attachment(pcm_to_wav_bytes(audio), "audio/wav")
+                    ],
+                )
+            except Exception as err:
+                if attempt or model_name == DEFAULT_AUDIO_MODEL:
+                    raise
+                print(
+                    f"{model_name} transcription failed ({err}); retrying "
+                    f"on {DEFAULT_AUDIO_MODEL}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            raw_text, guessed = parse_transcription_reply(reply)
             cleaned = clean_transcript(raw_text)
             text = cleaned if keep_wake_word else strip_leading_wake_word(cleaned)
-            if looks_like_stt_refusal(text, language):
+            # The agent's own tag tells a reply from a refusal.
+            if looks_like_stt_refusal(text, guessed):
                 print(
                     f"transcription attempt {attempt + 1} returned a "
                     f"refusal-shaped hallucination: {text!r}",
@@ -782,25 +979,28 @@ def transcribe_pcm(
                     flush=True,
                 )
                 continue
+            found = _spoken_language(spoken, guessed, languages)
             if not expect_wake_prefix:
-                return {"text": text, "language": language}
+                return {"text": text, "language": found}
             confirmed, rest = split_wake_prefix(cleaned)
             if confirmed:
-                return {"text": rest, "language": language}
+                return {"text": rest, "language": found}
             if (
                 wake_agreed
-                and language is not None
-                and language.split("-")[0] != "en"
+                and found is not None
+                and found.split("-")[0] != "en"
             ):
-                # gpt-audio may DROP the English wake word when it
-                # translates non-English speech (measured with the
-                # name "Sorcar": + French "Bonjour tout le monde"
-                # came back as just "Hello everyone."), so the
-                # transcript cannot be relied on to re-confirm the
-                # wake.  Fall back to the browser's two agreeing local
-                # checks for foreign speech instead of swallowing every
-                # non-English command.
-                return {"text": text, "language": language}
+                # A model that leaves the wake word out of speech in
+                # another language, or writes it in the script of the
+                # words that follow it ("हे सरकार", which
+                # split_wake_prefix does not read), confirms no wake.
+                # Neither was seen with WAKE_WORD_PROMPT (2026-12-20),
+                # but nothing rules them out, so the transcript is
+                # not relied on to re-confirm the wake: fall back to
+                # the browser's two agreeing local checks for foreign
+                # speech instead of swallowing every non-English
+                # command.  The text is the model's, as it wrote it.
+                return {"text": text, "language": found}
             print(
                 "wake word not confirmed by the transcript; "
                 f"rejecting the utterance: {cleaned!r}",
@@ -814,6 +1014,35 @@ def transcribe_pcm(
             raise
         print(f"transcription failed: {err}", file=sys.stderr, flush=True)
         return {"text": "", "language": None}
+
+
+def _spoken_language(
+    spoken: concurrent.futures.Future[str | None] | None,
+    guessed: str | None,
+    languages: list[str],
+) -> str | None:
+    """Return the language of an utterance that was transcribed.
+
+    Args:
+        spoken: The request of :func:`identify_language` for it, if
+            one was made.
+        guessed: The language the transcription agent named.
+        languages: The user's languages (empty: any).
+
+    Returns:
+        The language *spoken* found, else *guessed* when it is one of
+        *languages* (or they are any), else ``None``.
+    """
+    if spoken is not None:
+        try:
+            found = spoken.result(timeout=LANGUAGE_ID_TIMEOUT_SECONDS)
+        except TimeoutError:
+            found = None
+        if found is not None:
+            return found
+    if guessed is None or not languages or guessed.split("-")[0] in languages:
+        return guessed
+    return None
 
 
 def _ensure_downloaded_model(

@@ -1155,7 +1155,15 @@ def test_which_task_models_get_a_small_model_writer(monkeypatch: pytest.MonkeyPa
     assert small_model_for("a-model-nobody-priced") == ""
     on_openrouter = small_model_for("openrouter/anthropic/claude-sonnet-5.5")
     assert on_openrouter == "openrouter/anthropic/claude-haiku-5.5-medium"
-    # OpenRouter's small model is another vendor's: the task's steps stay with its own.
-    assert small_model_for("openrouter/openai/gpt-4o-mini") == ""
+    # OpenRouter's fast model is a Claude model: a GPT task there is given OpenAI's small model,
+    # and a task of a vendor without one keeps its steps with its own.
+    on_openrouter = small_model_for("openrouter/openai/gpt-6.3-astra-max")
+    assert on_openrouter == "openrouter/openai/gpt-6-luna-medium"
+    assert small_model_for("openrouter/openai/gpt-6-luna-medium") == "", "nothing to save"
+    # A catalog without that small model leaves the GPT task its own summary tool.
+    monkeypatch.delitem(model_info.MODEL_INFO, "openrouter/openai/gpt-6-luna-medium")
+    assert small_model_for("openrouter/openai/gpt-6.3-astra-max") == ""
+    assert get_model_prices("openrouter/minimax/minimax-m4")[1] > get_model_prices(SMALL_MODEL)[1]
+    assert small_model_for("openrouter/minimax/minimax-m4") == ""
     monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "")
     assert small_model_for(TASK_MODEL) == "", "no key of the provider: no call to its small model"

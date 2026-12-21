@@ -4,6 +4,7 @@
 # add your name here
 """Useful tools for agents: file editing and bash execution."""
 
+import bisect
 import codecs
 import collections
 import contextvars
@@ -800,6 +801,13 @@ def _outline(file_path: str, total: int, chars: int, found: int, entries: list[s
 
 _BASH: str | None = find_bash()
 
+# Where a command reaches Git bash on Windows (:func:`_for_whoever`), and the script that runs
+# it: the variable leaves the environment before the command starts.
+_BASH_COMMAND_ENV = "KISS_BASH_COMMAND"
+_RUN_BASH_COMMAND_ENV = (
+    f'kiss_bash_command=${_BASH_COMMAND_ENV}; unset {_BASH_COMMAND_ENV}; eval "$kiss_bash_command"'
+)
+
 
 def _popen_kwargs(command: str) -> dict[str, Any]:
     """Return Popen kwargs appropriate for the current platform.
@@ -1064,26 +1072,76 @@ def _crlf_edit(old: str, new: str, crlf: bool) -> tuple[str, str]:
     return old, new
 
 
+def _changed_part(old: str, new: str) -> tuple[int, int, str]:
+    """Return what replacing *old* by *new* changes: ``(offset, replaced length, new text)``.
+
+    The lines the two texts share at their start and at their end are
+    left out: a model quotes unchanged lines around its change to make
+    ``old_string`` unique, and the Edit's report shows the lines that
+    differ.  A line is shared at the start only when a newline ends it
+    in both texts (the last line of a text goes on with whatever
+    follows it in the file).
+    """
+    olds, news = old.split("\n"), new.split("\n")
+    shorter = min(len(olds), len(news))
+    head = 0
+    while head < shorter - 1 and olds[head] == news[head]:
+        head += 1
+    tail = 0
+    while tail < shorter - head and olds[-1 - tail] == news[-1 - tail]:
+        tail += 1
+    offset = sum(len(line) + 1 for line in news[:head])
+    cut = sum(len(line) + 1 for line in news[len(news) - tail:]) - 1 if tail else 0
+    return offset, len(old) - offset - cut, new[offset:len(new) - cut]
+
+
 def _moved_by_later_edit(
-    placed: list[tuple[int, int, str]], starts: list[int], old_len: int, new: str,
-) -> list[tuple[int, int, str]]:
-    """Return the earlier edits' ``(position, occurrences, text)`` after a later edit.
+    spans: list[tuple[int, int]], starts: list[int], old_len: int, new_len: int,
+) -> list[tuple[int, int]]:
+    """Return an earlier edit's ``(begin, end)`` spans as a later edit leaves them.
 
     The later edit replaced *old_len* characters at each of *starts*
-    (ascending, non-overlapping) with *new*.  An earlier edit below an
-    occurrence moves by the occurrence's net length; one inside an
-    occurrence was swallowed by it, so its report now points at the
-    replacement that stands there (never at a negative position).
+    (ascending, non-overlapping) with *new_len* others.  A span below
+    an occurrence moves by the occurrence's net length.  One an
+    occurrence overlaps grows to hold the replacement too, so the lines
+    of the earlier edit that are left stay in its report; one swallowed
+    whole is the replacement that stands there.
     """
-    shift = len(new) - old_len
-    moved: list[tuple[int, int, str]] = []
-    for at, count, text in placed:
-        above = sum(1 for s in starts if s + old_len <= at)
-        covering = [s for s in starts if s <= at < s + old_len]
-        if covering:
-            at, text = covering[0], new
-        moved.append((at + shift * above, count, text))
+    shift = new_len - old_len
+    moved: list[tuple[int, int]] = []
+    for begin, end in spans:
+        above = bisect.bisect_right(starts, begin - old_len)  # occurrences that end by begin
+        below = bisect.bisect_left(starts, end)  # index of the first that starts at or after end
+        if above < below:
+            begin = min(begin, starts[above])
+            end = max(end, starts[below - 1] + old_len) + shift * (below - above)
+        moved.append((begin + shift * above, end + shift * above))
     return moved
+
+
+# An Edit's report shows what the first occurrences of a ``replace_all`` changed and counts
+# the others: of the 533 replacements of several occurrences recorded from 2026-12-05 to
+# 12-19, 518 had 20 or fewer, and the one of 173 would have printed 48,000 characters.
+_REPORTED_OCCURRENCES = 20
+
+
+def _shown_lines(content: str, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the line ranges of *content* an Edit's report shows for the *spans* it changed.
+
+    Each span's lines (those of *spans* in file order) with the two
+    before and the two after them, up to the file's last line; ranges
+    that overlap or touch are one.
+    """
+    last_line = content.count("\n") + (not content.endswith("\n"))
+    shown: list[tuple[int, int]] = []
+    for begin, end in spans:
+        start = max(1, line_of(content, begin) - 2)
+        stop = min(line_of(content, max(begin, end - 1)) + 2, last_line)
+        if shown and start <= shown[-1][1] + 1:
+            shown[-1] = (shown[-1][0], max(shown[-1][1], stop))
+        else:
+            shown.append((start, stop))
+    return shown
 
 
 def _nearest(content: str, old: str) -> str:
@@ -2006,7 +2064,9 @@ def _for_whoever(
     """Return *popen_kwargs* with the environment of a command, for whoever is current.
 
     For the owner: the command of *popen_kwargs* (:func:`_popen_kwargs`)
-    and :func:`_clean_env`.  For a guest of the machine
+    and :func:`_clean_env`; on Windows Git bash gets the command in
+    :data:`_BASH_COMMAND_ENV`, not as an argument, which its MSYS runtime
+    cuts at 8,186 characters before bash runs what is left.  For a guest of the machine
     (:mod:`kiss.core.guest`): the command of the sandbox launcher, whose
     policy has *cwd* as the work folder and *private_dir* (a sub-agent's
     folder) as the temp directory and gives the program
@@ -2018,7 +2078,12 @@ def _for_whoever(
             sandbox.
     """
     if not guest.active():
-        return {**popen_kwargs, "env": _clean_env(cwd, private_dir)}
+        owner_env = _clean_env(cwd, private_dir)
+        args = popen_kwargs["args"]
+        if sys.platform == "win32" and args[:2] == [_BASH, "-c"]:  # pragma: no cover — Windows
+            owner_env[_BASH_COMMAND_ENV] = args[2]
+            args = [_BASH, "-c", _RUN_BASH_COMMAND_ENV, *args[3:]]  # $0, $1... of a probe
+        return {**popen_kwargs, "args": args, "env": owner_env}
     argv = popen_kwargs["args"]
     if popen_kwargs.get("shell"):  # pragma: no cover — a host without bash
         argv = ["/bin/sh", "-c", argv]
@@ -3270,14 +3335,17 @@ def _folder_names(folder: Path, work_dir: str | None) -> list[str]:
     read (:func:`kiss.core.guest.open_file`, with *work_dir* as the work
     folder), listed through its descriptor: a symbolic link a program of
     the guest puts in the folder's place does not get an owner's folder
-    listed.
+    listed.  The owner gets the names that may be shown
+    (:func:`kiss.core.guest.browsable`): none of a folder of another
+    user of the machine.
 
     Raises:
         OSError: When the folder cannot be listed.
     """
     if guest.active():
         return _guest_folder_names(folder, work_dir or "")
-    return [entry.name for entry in folder.iterdir()]
+    with guest.one_look():
+        return [entry.name for entry in folder.iterdir() if guest.browsable(str(entry))]
 
 
 @_unstopped
@@ -3478,7 +3546,7 @@ def _write_or_append(
 def _edit_locked(
     file_path: str, resolved: Path, pairs: list[tuple[str, str, bool]], exact: bool = False,
     rewrite: MechanicalEdit | None = None, work_dir: str = "",
-) -> str | tuple[str, list[tuple[int, int, str]]]:
+) -> str | tuple[str, list[list[tuple[int, int]]]]:
     """The critical section of :meth:`UsefulTools.Edit`: apply *pairs* to *resolved*.
 
     An *exact* edit matches each ``old`` verbatim: neither the CRLF
@@ -3489,16 +3557,17 @@ def _edit_locked(
     command changes otherwise (a line holding a ``sed`` pattern twice).
 
     Returns:
-        The new content and ``(position, occurrences, new text)`` per
-        edit, or the error naming what went wrong (nothing written).
+        The new content and, per edit, the ``(begin, end)`` span in it of
+        what each of its occurrences changed (:func:`_changed_part`), in
+        file order, or the error naming what went wrong (nothing written).
     """
     original = _read_regular(resolved, work_dir)
     if original is None:
         return f"Error: File not found: {file_path}"
     content = original
     crlf = "\r\n" in content
-    # (position in the final content, occurrences, new text) per edit.
-    placed: list[tuple[int, int, str]] = []
+    # Per edit, the span in the final content of what each occurrence changed.
+    placed: list[list[tuple[int, int]]] = []
     for index, (old, new, every) in enumerate(pairs, 1):
         label = f"edit {index}: " if len(pairs) > 1 else ""
         if old == new:
@@ -3534,12 +3603,19 @@ def _edit_locked(
                 f"Error: {label}String appears {count} times (not unique). "
                 f"Use replace_all=True to replace all occurrences."
             )
+        offset, replaced, changed = _changed_part(old, new)
         starts = (
-            [m.start() for m in re.finditer(re.escape(old), content)]
-            if every else [position]
+            [m.start() + offset for m in re.finditer(re.escape(old), content)]
+            if every else [position + offset]
         )
-        placed = _moved_by_later_edit(placed, starts, len(old), new)
-        placed.append((position, count if every else 1, new))
+        placed = [
+            _moved_by_later_edit(spans, starts, replaced, len(changed)) for spans in placed
+        ]
+        shift = len(changed) - replaced
+        placed.append([
+            (start + shift * nth, start + shift * nth + len(changed))
+            for nth, start in enumerate(starts)
+        ])
         content = (
             content.replace(old, new) if every
             else content[:position] + new + content[position + len(old):]
@@ -4048,6 +4124,7 @@ class UsefulTools:
             self._pending_append = self._pending_edit = None
             resolved = resolve_tool_path(file_path, self.work_dir, Path.exists)
             refusal = guest.readable(str(resolved), self.work_dir or "")
+            refusal = refusal or guest.another_users(str(resolved))
             if refusal:
                 return f"Error: {refusal}"
 
@@ -4196,6 +4273,7 @@ class UsefulTools:
             resolved = resolve_tool_path(file_path, self.work_dir)
             work_dir = self.work_dir or ""
             refusal = guest.writable(str(resolved), work_dir)
+            refusal = refusal or guest.another_users(str(resolved))
             if refusal:
                 return f"Error: {refusal}"
             if resolved.exists() and not resolved.is_file():
@@ -4258,14 +4336,17 @@ class UsefulTools:
                 rewrite (a ``sed -i``, a python ``.replace``) is applied as.
 
         Returns:
-            The lines around each replacement after the edit, up to the
-            file's last (so no verifying Read is needed), or an error
-            naming what went wrong.
+            The lines each replacement changed, with the two lines before
+            and after them, as they are after the edit (so no verifying
+            Read is needed; of a ``replace_all``, the first 20 occurrences
+            are shown and the others counted), or an error naming what
+            went wrong.
         """
         try:
             pending, self._pending_edit, self._pending_append = self._pending_edit, None, None
             resolved = resolve_tool_path(file_path, self.work_dir, Path.is_file)
             refusal = guest.writable(str(resolved), self.work_dir or "")
+            refusal = refusal or guest.another_users(str(resolved))
             if refusal:
                 return f"Error: {refusal}"
             if not resolved.is_file():
@@ -4286,21 +4367,22 @@ class UsefulTools:
                 return applied
             content, placed = applied
             self.written_files.add(resolved)
-            total = sum(replaced for _, replaced, _ in placed)
+            total = sum(len(spans) for spans in placed)
             done = f"Successfully replaced {total} occurrence(s) in {file_path}\n"
             if not content:
                 return done + "The file is empty after the edit."
-            last_line = content.count("\n") + (not content.endswith("\n"))
             reports: list[str] = []
-            for index, (position, replaced, new) in enumerate(placed, 1):
-                first = line_of(content, position)
-                start = max(1, first - 3)
-                end = min(first + new.rstrip("\n").count("\n") + 3, last_line)
-                head = f"edit {index} ({replaced} occurrence(s)); " if len(pairs) > 1 else ""
-                reports.append(
-                    f"{head}lines {start}-{end} after the edit:\n"
-                    + numbered_region(content, start, end)
+            for index, spans in enumerate(placed, 1):
+                shown = _shown_lines(content, spans[:_REPORTED_OCCURRENCES])
+                head = f"edit {index} ({len(spans)} occurrence(s)); " if len(pairs) > 1 else ""
+                named = ", ".join(f"{start}-{end}" for start, end in shown)
+                report = f"{head}lines {named} after the edit:\n" + "\n".join(
+                    numbered_region(content, start, end) for start, end in shown
                 )
+                if len(spans) > _REPORTED_OCCURRENCES:
+                    more = len(spans) - _REPORTED_OCCURRENCES
+                    report += f"\n... and {more} more occurrence(s), not shown"
+                reports.append(report)
             return done + "\n\n".join(reports)
         except Exception as e:
             logger.debug("Exception caught", exc_info=True)
@@ -5035,7 +5117,10 @@ class UsefulTools:
         exited: a job writing faster than the pieces are taken, or a
         writer the exited shell left on its log, cannot hold the wait
         past them.  The wait ends early on a stop, and a tool-panel
-        Stop raises after it.
+        Stop raises after it.  While the log has nothing new the
+        shell's exit is seen as it happens (:func:`_exits_within`): a
+        fixed 0.2 s sleep made every call last a multiple of it, a
+        command that ends at once included.
 
         Returns:
             Whether the job exited and its log was then read to the end:
@@ -5069,7 +5154,7 @@ class UsefulTools:
                 finished = False
                 break
             if not piece:
-                time.sleep(min(remaining, 0.2))
+                _exits_within(job.process, min(remaining, 0.2))
         redactor.flush()
         tool_interrupt.raise_if_interrupted()
         return finished

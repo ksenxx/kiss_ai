@@ -66,6 +66,8 @@ CONTEXT = b"kiss-relay-answer"
 """The context every answer is signed under (:func:`kiss.core.pqc.verify`)."""
 KEY_ROUTE = "/v1/relay-key"
 VISIT_ROUTE = "/v1/visit/poll"
+PASS_ROUTE = "/v1/visit/pass"
+"""Where a machine redeems the pass of an account signed in at the relay's page."""
 LOGIN_ROUTE = "/v1/login/poll"
 TIMEOUT_SECONDS = 15.0
 """How long the question for a relay's key may take in all."""
@@ -277,10 +279,11 @@ def signed(pin: Pin, route: str, login_id: str, token: str, answer: Mapping[str,
     The signature is checked over the caller's own *route*, *login_id*
     and *token*, never over values of the answer, and over the answer's
     ``email``, ``provider`` and ``issued_at``.  An answer to
-    :data:`VISIT_ROUTE` must say whether the account is the ``owner``, as
-    a boolean; the account of a login answer (:data:`LOGIN_ROUTE`) is the
-    owner by definition.  An answer that lacks one of these, or has one
-    of another type, has no signature to check.
+    :data:`VISIT_ROUTE` or :data:`PASS_ROUTE` must say whether the account
+    is the ``owner``, as a boolean; the account of a login answer
+    (:data:`LOGIN_ROUTE`) is the owner by definition.  An answer that
+    lacks one of these, or has one of another type, has no signature to
+    check.
 
     The caller still has to judge the age of ``issued_at`` and to make
     sure that *login_id* is one it asked about once.
@@ -292,7 +295,7 @@ def signed(pin: Pin, route: str, login_id: str, token: str, answer: Mapping[str,
         token: The token the caller sent (the one a login answer hands out).
         answer: The JSON object answered.
     """
-    owner = answer.get("owner") if route == VISIT_ROUTE else True
+    owner = answer.get("owner") if route in (VISIT_ROUTE, PASS_ROUTE) else True
     email, provider, issued_at, encoded = (
         answer.get(name) for name in ("email", "provider", "issued_at", "sig")
     )

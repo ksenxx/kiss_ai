@@ -20,7 +20,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from kiss.core import user_context
+from kiss.core import model_access, user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.context_compaction import (
     COMPACTION_START_TOKENS,
@@ -598,11 +598,21 @@ def run_overlay_env() -> dict[str, str]:
 
 class Config(BaseModel):
     def __getattribute__(self, name: str) -> Any:
-        """Read attribute *name*, from the calling run's overlay when it names it."""
+        """Read attribute *name*, from the calling run's overlay when it names it.
+
+        An upper-case field is an API key of the machine
+        (:func:`run_overlay_env`).  Code that runs for a guest
+        (:mod:`kiss.core.user_context`) reads the key the guest may use
+        instead (:func:`kiss.core.model_access.usable_api_key`): the
+        machine's only where its owner shared it with that guest.
+        """
         overlay = _run_overlay.get()
         if overlay and name in overlay:
             return overlay[name]
-        return super().__getattribute__(name)
+        value = super().__getattribute__(name)
+        if name.isupper() and user_context.current() is not None:
+            return model_access.usable_api_key(name, value)
+        return value
 
     GEMINI_API_KEY: str = Field(
         default_factory=lambda: os.getenv("GEMINI_API_KEY", ""),
@@ -746,6 +756,17 @@ class Config(BaseModel):
             "once, when it starts."
         ),
     )
+    voice_languages: str = Field(
+        default_factory=lambda: os.environ.get("KISS_VOICE_LANGUAGES", ""),
+        description=(
+            "The languages the user speaks to the voice input, as comma-separated "
+            "tags (\"en,hi,bn\"; KISS_VOICE_LANGUAGES; empty: any language).  "
+            "With two or more, an audio model picks which of them each utterance "
+            "is in (kiss.server.language_id), and no other language is ever "
+            "reported.  The daemon's setting (config.json key ``voice_languages``) "
+            "is mirrored here by user_config.apply_config_to_env."
+        ),
+    )
     refusal_fallback_model: str = Field(
         default_factory=lambda: os.environ.get(
             "KISS_REFUSAL_FALLBACK_MODEL", DEFAULT_REFUSAL_FALLBACK_MODEL
@@ -865,7 +886,7 @@ class Config(BaseModel):
     # that are on (see _cache_lever): unset, each has the default below.
     # ``none`` is the request of before; an A/B of the cache savings names
     # its levers (``order,prefix,pings,ttl``) rather than ``all``, which
-    # also turns on ``stub``, a trade and not a saving.
+    # also turns on ``stub``, a trade and not a saving (as ``payback`` is).
     cache_prompt_order: bool = Field(
         default_factory=lambda: _cache_lever("order", True),
         description=(
@@ -932,8 +953,28 @@ class Config(BaseModel):
         description=(
             "Lever ``summary``: the summary of every ten steps is written by the "
             "provider's small model from a digest of those steps instead of by the "
-            "task's model in a step of its own. A task that starts on a Gemini "
-            "model keeps its own summary tool: the note cost it the prompt cache."
+            "task's model. A task that starts on a Gemini "
+            "model keeps its own summary tool: the note cost it the prompt cache. "
+            "A trade: on an eight-task bench with Claude Opus 5.5 (24 runs each way, "
+            "2026-12-19) the cost fell by 7% with a 95% interval of -13% to +2%, and "
+            "two in three of the small model's summaries held a statement the steps "
+            "did not support, against one in three of the task model's own."
+        ),
+    )
+    cache_capped_payback_floor: bool = Field(
+        default_factory=lambda: _cache_lever("payback", True),
+        description=(
+            "Lever ``payback``: once the context is past half the hand-off limit, a "
+            "compaction at the thresholds of the Compaction settings has to remove 35% "
+            "of the context and no more, where the share that pays its cache write back "
+            "within 50 steps is larger (44% on Claude Fable 5.1 and 5.2, more on a few "
+            "DeepSeek and Xiaomi models; the 28% of Opus and Sonnet 5.5 stays as it "
+            "is). A trade of cache writes for hand-offs: replayed on the 8,498 "
+            "tasks recorded through OpenRouter from 2026-12-05 to 12-19 it compacts 30% "
+            "more often and writes 5% more cache tokens, hands off to a new session "
+            "1,944 times instead of 2,431 and costs 1.1% less, a hand-off counted with "
+            "the fifteen steps the new session is behind (measured on the 2,328 recorded "
+            "hand-offs); counted without them it costs 0.7% more."
         ),
     )
     routine_turn_effort: str = Field(

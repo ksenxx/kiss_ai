@@ -3,7 +3,7 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// End-to-end tests for the task-info panel's SECTIONS (the
+// End-to-end tests for the side panel's SECTIONS (the
 // metasections block of media/main.js): the panels are collapsible,
 // their bodies scroll, and the separator between two of them drags
 // the boundary.  Covered here:
@@ -20,15 +20,17 @@
 //   expanded bodies above the boundary it moves; the resizer after a
 //   section is hidden while nothing shown follows it, `static` unless
 //   both sides are expanded, and a real handle otherwise;
-// * a .meta-section-pinned section (Recommendations, hidden while it
-//   has no task) sits on the bottom strip: its body takes no share, no
+// * a .meta-section-pinned section (Recommendations, hidden until its
+//   machine has answered) sits on the bottom strip: its body takes no share, no
 //   separator beside it is a handle, and only its own chevron folds or
 //   opens it, whatever the other sections do (the first load of a
 //   version opens it);
-// * the task's progress (#meta-info) is content of the Task Info
-//   body, over the list of the task's properties, not a section: it
-//   shows once it has content (the `visible` class, and with it the
-//   refresh button in the section's header) and leaves when emptied,
+// * a task that starts arranges nothing: the sections, their
+//   separators and the stored choices stay as the user left them;
+// * the task's progress (#meta-info) is no part of the panel: it is
+//   content of the Task Info line of the chat, over the list of the
+//   task's properties.  It shows once it has content (the `visible`
+//   class, and with it its refresh button) and leaves when emptied,
 //   and the stack is the same either way;
 // * a tabbed section (Apps · Explorer · Source Control, Skills ·
 //   Extensions · Plugins, Connectors · Schedule · Spend) shows the
@@ -81,20 +83,25 @@ async function main() {
     const {win} = makePage();
     const stored = id =>
       win.localStorage.getItem('kiss-meta-section-collapsed:' + id);
-    const [info, ...others] = foldable(win);
+    // Skills · Extensions · Plugins stands for any section here and
+    // below: it is the same on the released page and on the whole
+    // product, whose first section has other panes.
+    const skills = el(win, 'meta-skills');
+    const others = foldable(win).filter(section => section !== skills);
     const pinned = el(win, 'meta-recommendations');
-    click(win, toggleOf(info));
-    assertExpanded(info, false);
-    assert.strictEqual(stored('meta-section-info'), '1');
+    assert.strictEqual(others.length, 3);
+    click(win, toggleOf(skills));
+    assertExpanded(skills, false);
+    assert.strictEqual(stored('meta-skills'), '1');
     for (const section of others) assertExpanded(section, true);
-    assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), 'equal');
+    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), 'equal');
     // The separator under a collapsed section is no longer a handle.
-    assertResizer(resizerAfter(info), 'static');
+    assertResizer(resizerAfter(skills), 'static');
     // Opening a collapsed section folds the rest: the panel shows one
     // section at a time, as much of it as fits.
-    click(win, toggleOf(info));
-    assertExpanded(info, true);
-    assert.strictEqual(stored('meta-section-info'), null);
+    click(win, toggleOf(skills));
+    assertExpanded(skills, true);
+    assert.strictEqual(stored('meta-skills'), null);
     for (const section of others) {
       assertExpanded(section, false);
       assert.strictEqual(stored(section.id), '1', section.id + ' folded');
@@ -102,17 +109,18 @@ async function main() {
     // ... but for the pinned section, which only its own chevron folds.
     assertExpanded(pinned, true);
     assert.strictEqual(stored(pinned.id), null);
-    // Nothing that shares follows Task Info: its separator is static.
-    assertResizer(resizerAfter(info), 'static');
-    assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), 'equal');
-    // Opening Connectors · Schedule · Spend folds Task Info in turn; a
-    // click on the open section just folds it.
+    // Nothing that shares follows the open section: its separator is
+    // static.
+    assertResizer(resizerAfter(skills), 'static');
+    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), 'equal');
+    // Opening Connectors · Schedule · Spend folds it in turn; a click
+    // on the open section just folds it.
     const apps = el(win, 'meta-apps');
     click(win, toggleOf(apps));
     assertExpanded(apps, true);
-    assertExpanded(info, false);
+    assertExpanded(skills, false);
     assert.strictEqual(stored('meta-apps'), null);
-    assert.strictEqual(stored('meta-section-info'), '1');
+    assert.strictEqual(stored('meta-skills'), '1');
     assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
     click(win, toggleOf(apps));
     assertExpanded(apps, false);
@@ -120,145 +128,159 @@ async function main() {
     for (const section of foldable(win)) assertExpanded(section, false);
     assertExpanded(pinned, true);
     // The pinned section's chevron folds it and opens it again, alone:
-    // the open Task Info stays open through both.
-    click(win, toggleOf(info));
+    // the open section stays open through both.
+    click(win, toggleOf(skills));
     click(win, toggleOf(pinned));
     assertExpanded(pinned, false);
     assert.strictEqual(stored(pinned.id), '1');
-    assertExpanded(info, true);
-    // Another section opening, or a task starting, leaves it folded.
+    assertExpanded(skills, true);
+    // Another section opening, or a task starting, leaves it folded;
+    // the start opens no section over the one the user opened.
     click(win, toggleOf(apps));
     startOnChat(win, 'a1');
     assertExpanded(pinned, false);
-    assertExpanded(info, true);
+    assertExpanded(apps, true);
+    assertExpanded(skills, false);
     click(win, toggleOf(pinned));
     assertExpanded(pinned, true);
     assert.strictEqual(stored(pinned.id), null);
-    assertExpanded(info, true);
+    assertExpanded(apps, true);
   });
 
-  await test('remote webapp: a task start expands Task Info and collapses the rest', () => {
-    // The user's arrangement before the start: Task Info folded,
-    // every other section open.
+  await test('remote webapp: a task start leaves the sections, their separators and the stored choices as the user arranged them', () => {
+    // The user's arrangement before the start: Skills · Extensions ·
+    // Plugins folded, every other section open.
     const {win} = makePage({
       storage: {
-        'kiss-meta-section-collapsed:meta-section-info': '1',
+        'kiss-meta-section-collapsed:meta-skills': '1',
       },
     });
-    const [info, ...others] = foldable(win);
-    assertExpanded(info, false);
-    for (const section of others) assertExpanded(section, true);
-    const users = el(win, 'meta-users');
-    assertResizer(resizerAfter(users), 'handle');
-    // The page arranges the panel when the daemon's running status
-    // starts a task in the chat tab on screen.
+    const stored = id =>
+      win.localStorage.getItem('kiss-meta-section-collapsed:' + id);
+    const skills = el(win, 'meta-skills');
+    const others = foldable(win).filter(section => section !== skills);
+    const explorer = el(win, 'meta-explorer');
+    const pinned = el(win, 'meta-recommendations');
+    const assertAsArranged = why => {
+      assertExpanded(skills, false);
+      assert.strictEqual(stored(skills.id), '1', why + ': the fold stored');
+      for (const section of [...others, pinned]) {
+        assertExpanded(section, true);
+        assert.strictEqual(stored(section.id), null, why + ': ' + section.id);
+      }
+      // The workspace's section has Connectors · Schedule · Spend open
+      // below it; the folded one drags nothing.
+      assertResizer(resizerAfter(explorer), 'handle');
+      assertResizer(resizerAfter(skills), 'static');
+    };
+    assertAsArranged('before the start');
+    // The daemon's running status starts a task in the chat tab on
+    // screen.  The page arranges nothing for the run, whose figures
+    // are in the Task Info line of the chat: no section opens or
+    // folds, no separator changes, nothing is stored.
     startOnChat(win, 'a1');
-    assertExpanded(info, true);
-    // The separators follow: nothing is expanded below the section
-    // under Task Info now.
-    assertResizer(resizerAfter(users), 'static');
-    for (const section of others) {
-      assertExpanded(section, false);
-      assert.strictEqual(
-        win.localStorage.getItem('kiss-meta-section-collapsed:' + section.id),
-        '1',
-        section.id + ' collapse stored',
-      );
+    assertAsArranged('a task started');
+    // What the user opens during the run (the folded section, which
+    // folds the rest) stays through a repeated running status, the
+    // task's end and the start of the next task.
+    click(win, toggleOf(skills));
+    for (const status of [
+      {running: true, startTs: 1},
+      {running: false},
+      {running: true, startTs: 2},
+    ]) {
+      send(win, {type: 'status', tabId: 'a1', ...status});
+      assertExpanded(skills, true);
+      for (const section of others) {
+        assertExpanded(section, false);
+        assert.strictEqual(stored(section.id), '1', section.id + ' folded');
+      }
+      assertExpanded(pinned, true);
     }
-    // The pinned Recommendations stays open under the run's section.
-    for (const section of [info, el(win, 'meta-recommendations')]) {
-      assertExpanded(section, true);
-      assert.strictEqual(
-        win.localStorage.getItem('kiss-meta-section-collapsed:' + section.id),
-        null,
-        section.id + ' expansion stored',
-      );
-    }
-    // The arrangement is a starting point: the user unfolds Connectors
-    // · Schedule · Spend again (which folds Task Info), and a repeated
-    // running status (not a start) keeps it.
-    const apps = el(win, 'meta-apps');
-    click(win, toggleOf(apps));
-    assertExpanded(apps, true);
-    assertExpanded(info, false);
-    send(win, {type: 'status', running: true, tabId: 'a1', startTs: 1});
-    assertExpanded(apps, true);
   });
 
-  await test("remote webapp: the task's progress shows in the Task Info body and leaves when emptied, the stack unchanged", async () => {
+  await test("remote webapp: the task's progress shows in the Task Info line of the chat and leaves when emptied, the stack unchanged", async () => {
     const wv = makePage();
     const win = wv.win;
-    const [info] = sections(win);
-    const body = el(win, 'meta-section-info-body');
+    const skills = el(win, 'meta-skills');
+    const body = el(win, 'meta-skills-body');
     const progress = el(win, 'meta-info');
     const refresh = el(win, 'meta-info-refresh');
     await hideGlobalSections(win);
-    assertResizer(resizerAfter(info), 'hidden');
+    assertResizer(resizerAfter(skills), 'hidden');
+    // The progress is content of the Task Info line, not of the panel.
+    assert.strictEqual(progress.parentElement, el(win, 'task-info-body'));
+    assert.ok(!el(win, 'meta-panel').contains(progress), 'out of the panel');
 
     showTaskUpdate(wv, '<p>progress</p>');
     assert.ok(progress.classList.contains('visible'));
     assert.strictEqual(el(win, 'meta-info-content').textContent, 'progress');
     assert.strictEqual(refresh.hidden, false, 'its refresh button shows too');
     // Still one section with one body, and no separator under it.
-    assert.deepStrictEqual(sections(win).filter(s => !s.hidden), [info]);
+    assert.deepStrictEqual(sections(win).filter(s => !s.hidden), [skills]);
     assert.strictEqual(bodyLayout(body), 'equal');
-    assertResizer(resizerAfter(info), 'hidden');
+    assertResizer(resizerAfter(skills), 'hidden');
 
-    // The task ends: the progress is emptied and leaves the body.
+    // The task ends: the progress is emptied and leaves the line.
     send(win, {type: 'status', running: false});
     assert.ok(!progress.classList.contains('visible'), 'emptied: hidden');
     assert.strictEqual(refresh.hidden, true, 'and its refresh button too');
     assert.strictEqual(bodyLayout(body), 'equal');
-    assertResizer(resizerAfter(info), 'hidden');
+    assertResizer(resizerAfter(skills), 'hidden');
   });
 
   await test('a third section added per the chat.html recipe joins the stack; `hidden` removes it', async () => {
     const {win} = makePage({extraSection: true});
     await hideGlobalSections(win);
-    const [info, explorer, , , , , extra] = sections(win);
+    const skills = el(win, 'meta-skills');
+    const apps = el(win, 'meta-apps');
+    const extra = sections(win).pop();
     assert.strictEqual(extra.id, 'meta-section-extra');
     assertExpanded(extra, true);
-    // Task Info and Extra are shown, sharing equally.
-    assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), 'equal');
+    // Skills · Extensions · Plugins and Extra are shown, sharing
+    // equally.
+    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), 'equal');
     assert.strictEqual(bodyLayout(el(win, 'meta-extra-body')), 'equal');
-    assertResizer(resizerAfter(info), 'handle');
-    assertResizer(resizerAfter(explorer), 'hidden');
+    assertResizer(resizerAfter(skills), 'handle');
+    assertResizer(resizerAfter(apps), 'hidden');
     assertResizer(resizerAfter(extra), 'hidden');
 
-    // The workspace section back between the two: three bodies share
-    // (its body is the one of the pane on show, the Apps grid).
-    explorer.hidden = false;
+    // Connectors · Schedule · Spend back between the two: three
+    // bodies share (its body is the one of the pane on show, the
+    // list of the connectors).
+    apps.hidden = false;
     await flushMicrotasks();
-    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), 'equal');
+    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
     assert.strictEqual(bodyLayout(el(win, 'meta-extra-body')), 'equal');
-    assertResizer(resizerAfter(info), 'handle');
-    assertResizer(resizerAfter(explorer), 'handle');
+    assertResizer(resizerAfter(skills), 'handle');
+    assertResizer(resizerAfter(apps), 'handle');
     assertResizer(resizerAfter(extra), 'hidden');
 
     // Collapse the middle one: the separator above it is still a
     // handle (Extra below is expanded), the one below it is static.
-    click(win, toggleOf(explorer));
-    assertResizer(resizerAfter(info), 'handle');
-    assertResizer(resizerAfter(explorer), 'static');
+    click(win, toggleOf(apps));
+    assertResizer(resizerAfter(skills), 'handle');
+    assertResizer(resizerAfter(apps), 'static');
     // Opening it again folds the other two: both separators static.
-    click(win, toggleOf(explorer));
+    click(win, toggleOf(apps));
+    assertExpanded(skills, false);
     assertExpanded(extra, false);
-    assertResizer(resizerAfter(info), 'static');
-    assertResizer(resizerAfter(explorer), 'static');
+    assertResizer(resizerAfter(skills), 'static');
+    assertResizer(resizerAfter(apps), 'static');
     click(win, toggleOf(extra));
     assertExpanded(extra, true);
-    assertExpanded(explorer, false);
+    assertExpanded(apps, false);
 
     // A section hidden with the `hidden` attribute is out of the stack:
     // the page watches the attribute and lays the panel out again.
     extra.hidden = true;
     await flushMicrotasks();
-    assertResizer(resizerAfter(explorer), 'hidden');
+    assertResizer(resizerAfter(apps), 'hidden');
     assertResizer(resizerAfter(extra), 'hidden');
     extra.hidden = false;
     await flushMicrotasks();
     assert.strictEqual(bodyLayout(el(win, 'meta-extra-body')), 'equal');
-    assertResizer(resizerAfter(explorer), 'static');
+    assertResizer(resizerAfter(apps), 'static');
   });
 
   await test('opaque origin (no localStorage): sections still work, choices last for the page', () => {
@@ -268,26 +290,27 @@ async function main() {
       () => win.localStorage,
       'jsdom must refuse localStorage on an opaque origin',
     );
-    const info = el(win, 'meta-section-info');
+    const skills = el(win, 'meta-skills');
     const explorer = el(win, 'meta-explorer');
-    assertExpanded(info, true);
+    assertExpanded(skills, true);
     assertExpanded(explorer, true);
-    // Every section starts expanded, so the separator under Task Info
-    // is a handle: a height is set and reset without storage.
-    const r = resizerAfter(info);
+    // Every section starts expanded, so the separator under Skills ·
+    // Extensions · Plugins is a handle: a height is set and reset
+    // without storage.
+    const r = resizerAfter(skills);
     assertResizer(r, 'handle');
     key(win, r, 'ArrowDown');
-    assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), '0px');
+    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), '0px');
     r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
-    assert.strictEqual(bodyLayout(el(win, 'meta-section-info-body')), 'equal');
+    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), 'equal');
     click(win, toggleOf(explorer));
     assertExpanded(explorer, false);
-    assertExpanded(info, true);
+    assertExpanded(skills, true);
     click(win, toggleOf(explorer));
     assertExpanded(explorer, true);
-    assertExpanded(info, false);
-    click(win, toggleOf(info));
-    assertExpanded(info, true);
+    assertExpanded(skills, false);
+    click(win, toggleOf(skills));
+    assertExpanded(skills, true);
     assertExpanded(explorer, false);
     // A tab is picked without storage too, the first one until then.
     const [appsTab, , scmTab] = tabsOf(explorer);
@@ -471,8 +494,8 @@ async function main() {
   }
 
   await test('remote webapp: the first load of a version folds every section but the pinned Recommendations, whatever was stored', () => {
-    // A profile in which Recommendations was folded and Task Info
-    // open.
+    // A profile in which Recommendations was folded and Skills ·
+    // Extensions · Plugins open.
     let win = makePage({
       storage: {[CK + RECS]: '1', [CK + 'meta-explorer']: '1'},
       tips: {tips: [], show: false, version: '2026.10.1'},
@@ -481,11 +504,12 @@ async function main() {
     assert.strictEqual(win.localStorage.getItem(VK), '2026.10.1');
     // The reset persists like clicks on the chevrons.
     assert.strictEqual(win.localStorage.getItem(CK + RECS), null);
-    assert.strictEqual(win.localStorage.getItem(CK + 'meta-section-info'), '1');
+    assert.strictEqual(win.localStorage.getItem(CK + 'meta-skills'), '1');
     assert.strictEqual(win.localStorage.getItem(CK + 'meta-apps'), '1');
-    // The user opens Task Info (Recommendations stays under it) ...
-    click(win, toggleOf(el(win, 'meta-section-info')));
-    assertExpanded(el(win, 'meta-section-info'), true);
+    // The user opens Skills · Extensions · Plugins (Recommendations
+    // stays under it) ...
+    click(win, toggleOf(el(win, 'meta-skills')));
+    assertExpanded(el(win, 'meta-skills'), true);
     assertExpanded(el(win, RECS), true);
     const kept = {};
     for (let i = 0; i < win.localStorage.length; i++) {
@@ -497,7 +521,7 @@ async function main() {
       storage: kept,
       tips: {tips: [], show: false, version: '2026.10.1'},
     }).win;
-    assertExpanded(el(win, 'meta-section-info'), true);
+    assertExpanded(el(win, 'meta-skills'), true);
     assertExpanded(el(win, 'meta-apps'), false);
     // An update: the fresh layout again, once, a Recommendations the
     // user folded meanwhile open again.
@@ -519,7 +543,7 @@ async function main() {
       tips: {tips: [], show: false, version: ''},
     }).win;
     assertExpanded(el(win, 'meta-apps'), false);
-    assertExpanded(el(win, 'meta-section-info'), true);
+    assertExpanded(el(win, 'meta-skills'), true);
     assertExpanded(el(win, RECS), false);
     assert.strictEqual(win.localStorage.getItem(CK + RECS), '1');
     assert.strictEqual(win.localStorage.getItem(VK), null);
@@ -534,7 +558,7 @@ async function main() {
         storage: {[CK + 'meta-apps']: '1'},
         tips: {tips: [], show: false, version: ''},
       }).win;
-      assertExpanded(el(win, 'meta-section-info'), true);
+      assertExpanded(el(win, 'meta-skills'), true);
       send(win, {
         type: 'tipsData',
         tips: [],
@@ -598,11 +622,41 @@ async function main() {
     );
     // Layout changes re-measure too.
     panel.style.setProperty('--meta-body-share', '99px');
-    click(win, toggleOf(sections(win)[0]));
+    click(win, toggleOf(el(win, 'meta-skills')));
     assert.strictEqual(
       panel.style.getPropertyValue('--meta-body-share'),
       '0.00px',
     );
+  });
+
+  await test('a column cut off at the bottom gives its bodies that much less', () => {
+    // The sections are `display: contents`: their headers and bodies
+    // are the column's items, so the measure looks into them.  One
+    // body 400px tall ends 100px under a 300px panel; in a taller panel
+    // nothing is cut.
+    const win = makePage().win;
+    const panel = el(win, 'meta-panel');
+    const section = el(win, 'meta-skills');
+    section.style.display = 'contents';
+    const body = section.querySelector('.meta-section-body');
+    let panelBottom = 1000;
+    const jsdomRect = win.Element.prototype.getBoundingClientRect;
+    win.Element.prototype.getBoundingClientRect = function () {
+      if (this === panel)
+        return {top: 0, bottom: panelBottom, height: panelBottom, left: 0, right: 300, width: 300};
+      if (this === body)
+        return {top: 0, bottom: 400, height: 400, left: 0, right: 300, width: 300};
+      return jsdomRect.call(this);
+    };
+    const share = () => {
+      click(win, toggleOf(section));
+      click(win, toggleOf(section));
+      return parseFloat(panel.style.getPropertyValue('--meta-body-share'));
+    };
+    const whole = share();
+    panelBottom = 300;
+    assert.ok(whole > 0, 'setup: the body is measured');
+    assert.strictEqual(share(), whole * 0.75, 'the 100px cut off is taken off');
   });
 
   for (const win of pages) win.close();

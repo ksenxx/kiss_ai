@@ -589,14 +589,23 @@ def test_reported_cost_is_the_whole_charge_as_the_chat_adapter_reads_it(
 
 def test_catalog_flags_jev_as_decisions_only() -> None:
     """All Jev catalog entries are decisions models and nothing else."""
-    for name in (JEV, "openrouter/typesafe/jev-1.13", "openrouter/typesafe/jev-1.14"):
+    # openrouter.ai/api/v1/models?output_modalities=decisions, 2026-12-18:
+    # ``~typesafe/jev-latest`` points at jev-1.16, listed at half the price
+    # of jev-1.13 and jev-1.14.
+    prices = {
+        JEV: 0.021,
+        "openrouter/typesafe/jev-1.16": 0.021,
+        "openrouter/typesafe/jev-1.13": 0.042,
+        "openrouter/typesafe/jev-1.14": 0.042,
+    }
+    for name, price in prices.items():
         info = MODEL_INFO[name]
         assert info.is_decisions_supported is True
         assert (info.is_generation_supported, info.is_function_calling_supported) == (False, False)
         assert info.is_embedding_supported is False
         assert (info.context_length, info.input_price_per_1M, info.output_price_per_1M) == (
             262144,
-            0.042,
+            price,
             0.0,
         )
     assert MODEL_INFO["openrouter/openai/gpt-4o"].is_decisions_supported is False

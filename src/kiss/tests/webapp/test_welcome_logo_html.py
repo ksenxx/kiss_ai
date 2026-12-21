@@ -190,8 +190,10 @@ def test_the_logo_is_twice_its_former_width_where_the_pane_has_room() -> None:
     assert abs(phone["width"] - phone["room"]) < 0.5
     assert not phone["pageOverflows"]
     # A short window draws it smaller (no taller than the window less
-    # 330px): the greeting under it is in sight without scrolling.
-    assert abs(short["width"] - (520 - 330) * 1.28) < 0.5
+    # 368px): the greeting under it is in sight without scrolling, under
+    # the folded Task Info line at the page's head and over the input
+    # box and the strip along the window's bottom.
+    assert abs(short["width"] - (520 - 368) * 1.28) < 0.5
     assert not short["scrolls"]
 
 

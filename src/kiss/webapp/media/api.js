@@ -32,6 +32,7 @@
     'setChatPinned',
     'getTaskTags',
     'setTaskTags',
+    'setTaskBudget',
     'deleteTask',
     'deleteChat',
     'getProjects',
@@ -79,6 +80,7 @@
     'getReplayImage',
     'getTaskEvents',
     'getTaskTimeline',
+    // @@singularity:discovery-graph-command@@
     'getTaskUpdate',
     'getCronJobs',
     'cronAction',
@@ -86,6 +88,9 @@
     // What the Machines pane (media/machinesPane.js) does to the
     // registry and to a machine: add, remove, rename, reboot.
     'machineAction',
+    // The load (CPU, memory, disk I/O) of a machine whose row the pane
+    // has unfolded, asked again every few seconds.
+    'getMachineLoad',
     'getMachineWorkDirs',
     // @@singularity:users-commands@@
     'getAppsStatus',
@@ -136,6 +141,9 @@
     'terminalResize',
     'terminalClose',
     'officeOpen',
+    'officeAi',
+    'connectOpen',
+    'connectSync',
   ];
 
   function createSorcarApi(post) {

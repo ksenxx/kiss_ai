@@ -11,6 +11,7 @@ test runs the SEA against the scripted model server (``conftest.run_sea``).
 """
 
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -215,7 +216,7 @@ def test_read_patent_returns_pages_of_a_built_pdf_and_a_draft(tmp_path: Path) ->
 
 
 def test_sea_description_prompt_tools_and_settings() -> None:
-    """The SEA appends its rules, exposes the three tools, browses and keeps the caller's model."""
+    """The SEA appends its rules, exposes the four tools, browses and keeps the caller's model."""
     sea = review_patent_sea.ReviewPatentSea()
     assert sea.description().startswith("Reviews a patent application draft or a published patent")
     prompt = sea.system_prompt("DEFAULT")
@@ -224,9 +225,13 @@ def test_sea_description_prompt_tools_and_settings() -> None:
     assert "When the task names a second model," in prompt
     assert "gpt-" not in prompt
     assert "set_model" in prompt
+    # Both patent SEAs search the same sources and read the claim gates the same way.
+    assert write_patent_sea.PRIOR_ART_SOURCES in prompt
+    assert write_patent_sea.CLAIM_GATE_NOTE in prompt
     assert [tool.__name__ for tool in sea.tools([])] == [
         "read_patent",
         "check_patent",
+        "check_patent_claims",
         "check_patent_review",
     ]
     settings = sea.settings({"max_budget": 1, "model": "m"})
@@ -241,7 +246,7 @@ def test_sea_description_prompt_tools_and_settings() -> None:
 
 
 def test_agent_gets_the_rules_and_the_tools_and_the_real_gate_report(tmp_path: Path) -> None:
-    """With the SEA's configuration the model sees the three tools and the real review gates."""
+    """With the SEA's configuration the model sees the four tools and the real review gates."""
     path = tmp_path / "review.txt"
     path.write_text(_SLOPPY_REVIEW, encoding="utf-8")
     results = assert_appending_sea_run(
@@ -252,7 +257,14 @@ def test_agent_gets_the_rules_and_the_tools_and_the_real_gate_report(tmp_path: P
             finish_body("<pre>summary: 10 gate(s) failed</pre>", prompt_tokens=600),
         ],
         tmp_path,
-        tools={"read_patent", "check_patent", "check_patent_review", "go_to_url", "finish"},
+        tools={
+            "read_patent",
+            "check_patent",
+            "check_patent_claims",
+            "check_patent_review",
+            "go_to_url",
+            "finish",
+        },
         system_prompt=review_patent_sea.SYSTEM_PROMPT,
         anchors=("# Patent-reviewing agent",),
         summary="10 gate(s) failed",
@@ -260,3 +272,204 @@ def test_agent_gets_the_rules_and_the_tools_and_the_real_gate_report(tmp_path: P
     assert len(results) == 1, results
     assert "summary: 10 gate(s) failed" in results[0]
     assert "dimensions unscored: 9 (limit 0) FAIL" in results[0]
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "What is claimed is:",
+        "We claim:",
+        "I claim:",
+        "The invention claimed is:",
+        "Claims",
+        "CLAIMS",
+        "## CLAIMS",
+        "## CLAIMS\n## What is claimed is:",
+        "## CLAIMS\n## What is claimed is",
+    ],
+)
+def test_check_patent_claims_text_uses_shared_gates(tmp_path: Path, heading: str) -> None:
+    """Published-text claims get the draft gates after removing printing furniture."""
+    claims = (
+        "1. A device comprising the actuator and a substantially rigid housing.\n"
+        "2. The method of claim 1, wherein the actuator includes a nonce element, "
+        "for example a lever.\n"
+        "3. The device of claim 9, comprising means for positioning the actuator."
+    )
+    path = tmp_path / "patent.txt"
+    path.write_text(
+        "Description\n1. Not a claim.\n"
+        + heading
+        + "\n"
+        + claims.replace("substantially", "substan-\nUS 6,285,999 B1\n12\n5    tially").replace(
+            "2. The", "10    2. The"
+        )
+        + "\nABSTRACT\n4. Not a claim.",
+        encoding="utf-8",
+    )
+    report = review_patent_sea.check_patent_claims(str(path))
+    draft = tmp_path / "draft.md"
+    draft.write_text("## CLAIMS\nWhat is claimed is:\n" + claims, encoding="utf-8")
+    expected = write_patent_sea.check_patent(str(draft))
+    assert "claims extracted: 3" in report
+    # Compare the entire public claim report, including offending words and line references.
+    shared = (
+        expected.split("claims preamble missing:", 1)[1]
+        .split("claim terms absent from the description:", 1)[0]
+        .rstrip()
+    )
+    actual = report.split("claims preamble missing:", 1)[1].rsplit("\nsummary:", 1)[0]
+    assert actual == shared
+    assert "claim 3 depends from claim 9" in report
+    assert "claim 2:" in report and "for example" in report
+    assert "substantially" in report and "substan-" not in report
+    assert "claim 4" not in report and "6,285,999" not in report
+    assert "independent claims not in two-part form" in review_patent_sea.check_patent_claims(
+        str(path), jurisdiction="epo"
+    )
+
+
+def test_check_patent_claims_no_claims_and_bad_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing marker or empty claim section is not a passing claim examination.
+
+    Nor is a section that the next Markdown heading ends before its first claim, a file
+    that is no PDF, or a PDF on a machine without Poppler to read it.
+    """
+    path = tmp_path / "patent.txt"
+    for text in (
+        "A discussion of claims.\n1. A numbered example.",
+        "CLAIMS\nNo numbered claims.",
+        "## CLAIMS\nWhat is claimed is:\n## SUMMARY\n1. A method comprising a step.",
+    ):
+        path.write_text(text, encoding="utf-8")
+        report = review_patent_sea.check_patent_claims(str(path))
+        assert report.startswith(
+            f"no numbered claims found: {path} ({len(text.split())} words read)"
+        )
+        assert "write the claims to a text file" in report and "\n" not in report
+    missing = review_patent_sea.check_patent_claims(str(tmp_path / "missing.pdf"))
+    assert missing.startswith("error: no such file:")
+    path = tmp_path / "broken  copy.pdf"
+    path.write_text("Not a PDF", encoding="utf-8")
+    if shutil.which("pdftotext"):  # Poppler says why on several lines
+        error = review_patent_sea.check_patent_claims(str(path))
+        assert error.startswith("error:") and "\n" not in error and "broken  copy.pdf" in error
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert review_patent_sea.check_patent_claims(str(path)) == (
+        "error: pdftotext not found: install poppler (brew install poppler)"
+    )
+
+
+def test_check_patent_claims_european_layout_and_lost_claims(tmp_path: Path) -> None:
+    """A European specification is read as printed; claims the extraction lost are named.
+
+    Its claim numbers stand on lines of their own, the claims start after a sentence that
+    ends in ``what is claimed:`` and end at the French ones, and a line end splits both a
+    word (``com-`` / ``puting``) and a compound the text also writes on one line.
+    """
+    text = (
+        "Having described the invention, what is claimed:\n"
+        "1.\nA computer-implemented method comprising com-\nputing a sum of two numbers.\n"
+        "2.\nThe computer-\nimplemented method of claim 1, wherein the sum is stored.\n"
+        "Revendications\n1.\nProcédé.\n3. Procédé.\n"
+    )
+    path = tmp_path / "ep.txt"
+    path.write_text(text, encoding="utf-8")
+    report = review_patent_sea.check_patent_claims(str(path))
+    draft = tmp_path / "draft.md"
+    draft.write_text(
+        "## CLAIMS\nWhat is claimed is:\n"
+        "1. A computer-implemented method comprising computing a sum of two numbers.\n"
+        "2. The computer-implemented method of claim 1, wherein the sum is stored.\n",
+        encoding="utf-8",
+    )
+    expected = write_patent_sea.check_patent(str(draft))
+    shared = expected.split("claims preamble missing:", 1)[1]
+    shared = shared.split("claim terms absent from the description:", 1)[0].rstrip()
+    assert "claims extracted: 2\n" in report
+    assert report.split("claims preamble missing:", 1)[1].rsplit("\nsummary:", 1)[0] == shared
+    # Without the line that ends the claims, the French ones are read as claims 1 and 3.
+    path.write_text(text.replace("Revendications\n", ""), encoding="utf-8")
+    lost = review_patent_sea.check_patent_claims(str(path)).splitlines()[1]
+    assert lost.startswith("claims extracted: 4, numbered [1, 2, 1, 3]: not 1 to 4 in order")
+    assert "write the claims to a text file" in lost
+
+
+@pytest.mark.usefixtures("tex_bin")
+@pytest.mark.skipif(not shutil.which("pdftotext"), reason="poppler is needed to read the PDF")
+def test_check_patent_claims_built_pdf_and_two_columns(tmp_path: Path, tex_bin: str) -> None:
+    """The public checker follows claims across pages and down each PDF column."""
+    claims = "1. A device comprising a housing and a processor.\n" + "\n".join(
+        f"{n}. The device of claim 1, wherein the housing includes a substantially rigid "
+        "support and the processor is configured to move the support, for example vertically."
+        for n in range(2, 11)
+    )
+    draft = _CLEAN_DRAFT.split("## CLAIMS")[0] + "## CLAIMS\nWhat is claimed is:\n" + claims
+    draft += "\n## ABSTRACT\nA device has a housing and a processor."
+    path = _write(tmp_path, draft, figures=2)
+    write_patent_sea.build_patent(str(path))
+    pdf = path.with_suffix(".pdf")
+    first = review_patent_sea.check_patent_claims(str(pdf))
+    assert "claims extracted: 10" in first
+    assert "claim numbering: 0 (limit 0) PASS" in first
+    assert "claim 10: substantially" in first, first
+    # Reflow the same built draft into the two-column layout used by granted patents.
+    tex = path.with_suffix(".tex")
+    tex.write_text(
+        tex.read_text()
+        .replace("2. The device", r"\makebox[0pt][l]{\hspace*{240pt}5}2. The device")
+        .replace("[12pt]{article}", "[12pt,twocolumn]{article}")
+        .replace(
+            r"\begin{document}",
+            r"\usepackage{fancyhdr}\pagestyle{fancy}\fancyhf{}"
+            r"\fancyhead[C]{US 6,285,999 B1}\fancyfoot[C]{\thepage}"
+            r"\begin{document}",
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [str(Path(tex_bin) / "pdflatex"), "-interaction=nonstopmode", "-halt-on-error", tex.name],
+        cwd=tmp_path,
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    second = review_patent_sea.check_patent_claims(str(pdf))
+    assert "claims extracted: 10" in second
+    assert "claim numbering: 0 (limit 0) PASS" in second
+    assert "claim 10: substantially" in second, second
+    # Claims 3 to 10 are worded as claim 2: the gate a draft gets reads the extracted claims.
+    assert gate(first, "claims repeating an earlier claim").startswith(
+        "claims repeating an earlier claim: 8 (limit 0) FAIL"
+    )
+    assert "    claim 10 (L12) repeats claim 2\n" in first
+    for name in (
+        "dependency on a later, missing or own claim",
+        "antecedent basis problems",
+        "antecedent basis to check",
+        "indefinite terms in claims",
+        "means-plus-function in claims",
+    ):
+        assert gate(first, name) == gate(second, name), second
+    assert first == second
+
+
+def test_review_word_count_explains_whitespace_and_matches_wc(tmp_path: Path) -> None:
+    """The limit includes headings/scores, with an exact strict boundary on the same file."""
+    path = tmp_path / "review.txt"
+    path.write_text(
+        _GOOD_REVIEW.replace("\n", "\r\n") + "\talpha-beta  gamma/delta\f", encoding="utf-8"
+    )
+    count = len(path.read_text().split())
+    if shutil.which("wc"):
+        assert int(subprocess.check_output(["wc", "-w", str(path)]).split()[0]) == count
+    for limit, verdict in ((count + 1, "PASS"), (count, "FAIL"), (count - 1, "FAIL")):
+        line = gate(review_patent_sea.check_patent_review(str(path), limit), "words")
+        assert line == (
+            f"words: {count} (under {limit}) {verdict}; "
+            "Python whitespace-separated tokens, including headings and scores"
+        )
+    path.write_text("one\u0085two three", encoding="utf-8")
+    assert gate(review_patent_sea.check_patent_review(str(path)), "words").startswith("words: 3 ")

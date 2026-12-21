@@ -40,7 +40,7 @@ async function ranges(code) {
 
 async function testHexColours() {
   const tokens = {tokenSelectors: [':root', 'body.remote-chat']};
-  assert.deepStrictEqual(await words(':root { --bg: #1f1f1f; }', tokens), []);
+  assert.deepStrictEqual(await words(':root { --bg: #1a212b; }', tokens), []);
   assert.deepStrictEqual(await words('body.remote-chat { --bg: #fff; }', tokens), []);
   const bad = await words('.a { color: #d29922; }', tokens);
   assert.strictEqual(bad.length, 1);

@@ -10,6 +10,9 @@
 // another.  The suite reads the grid the page writes on #app:
 //
 //   * the content pane has a column only while a content tab is open;
+//   * the strip along the bottom of the window (#bottom-strip, the
+//     area `bottom`) has the grid's last row, under every pane and
+//     handle;
 //   * the chat takes the room the others leave; when the window is too
 //     narrow the others give room back, the widest first, down to
 //     their minimums;
@@ -170,21 +173,26 @@ async function main() {
     assert.strictEqual(layout(win), 'sidebar:280 | chat | meta:280');
     assert.strictEqual(app.style.getPropertyValue('--sidebar-w'), '280px');
     assert.strictEqual(app.style.getPropertyValue('--meta-w'), '280px');
+    // The strip along the bottom of the window has the last row, under
+    // the three panes and the two handles.
+    assert.deepStrictEqual(areaRows(win).pop(), Array(5).fill('bottom'));
 
-    // The content pane takes half of what the side panels leave.
+    // The content pane takes half of what the side panels leave.  Its
+    // row of tabs stands beside the chat's (`strip`), and the bottom
+    // strip runs under its column and its handle too.
     openFile(win);
     assert.strictEqual(layout(win), 'sidebar:280 | chat | content:413 | meta:280');
     const side = ['sidebar', 'hsidebar'];
     const rest = ['hcontent', 'content', 'hmeta', 'meta'];
     assert.deepStrictEqual(areaRows(win), [
       ['gsidebar', 'hsidebar', 'gchat', 'hcontent', 'gcontent', 'hmeta', 'gmeta'],
-      [...side, 'machine', 'hcontent', 'ctabs', 'hmeta', 'meta'],
+      [...side, 'strip', 'hcontent', 'ctabs', 'hmeta', 'meta'],
       [...side, 'panels', ...rest],
       [...side, 'settings', ...rest],
-      [...side, 'strip', ...rest],
       [...side, 'chat', ...rest],
       [...side, 'sheet', ...rest],
       [...side, 'composer', ...rest],
+      Array(7).fill('bottom'),
     ]);
     // Each handle is on the edge of its pane that faces the chat, and
     // can go as far as the pane across it has room to give: the chat
@@ -345,7 +353,16 @@ async function main() {
     assert.strictEqual(layout(win), 'chat | sidebar:264 | content:413 | meta:280');
     key(win, grip(win, 'meta'), 'ArrowLeft');
     assert.strictEqual(layout(win), 'chat | sidebar:264 | meta:280 | content:413');
-    assert.strictEqual(announced(win), 'Task info panel: place 3 of 4');
+    assert.strictEqual(announced(win), 'Side panel: place 3 of 4');
+    // The pane's grip and its handle name it the same way.
+    assert.strictEqual(
+      grip(win, 'meta').getAttribute('aria-label'),
+      'Move side panel',
+    );
+    assert.strictEqual(
+      handle(win, 'meta').getAttribute('aria-label'),
+      'Resize side panel',
+    );
     assert.strictEqual(stored(win, ORDER_KEY), 'chat,sidebar,meta,content');
     // Any other key is the browser's.
     assert.ok(!key(win, chat, 'Enter').defaultPrevented);
@@ -383,7 +400,7 @@ async function main() {
     assert.ok(!meta.classList.contains('dragging'));
     assert.ok(!body.classList.contains('pane-moving'));
     assert.strictEqual(stored(win, ORDER_KEY), 'sidebar,chat,meta,content');
-    assert.strictEqual(announced(win), 'Task info panel: place 3 of 4');
+    assert.strictEqual(announced(win), 'Side panel: place 3 of 4');
 
     // A fast pointer may pass every pane in one move.
     const sidebar = grip(win, 'sidebar');

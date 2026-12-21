@@ -130,3 +130,49 @@ def test_desktop_browser_at_phone_width_keeps_the_buttons(browser, harness):
         assert page.locator(TOAST).count() == 0
     finally:
         context.close()
+
+
+def test_long_sticky_notice_scrolls_on_a_phone(browser, harness):
+    """A notice longer than the screen (the guests' sandbox limits) keeps
+    its title, its close button and its opt-out box in view: the message
+    scrolls inside the toast."""
+    context, page, _ = _open_phone_page(browser, harness, PHONE_UA)
+    try:
+        page.evaluate(
+            """() => window.dispatchEvent(new MessageEvent('message', {data: {
+              type: 'notification',
+              id: 'long-notice',
+              severity: 'warning',
+              sticky: true,
+              title: 'What the sandbox cannot prevent',
+              message: Array.from({length: 60},
+                (_, i) => '\\u2022 Limit number ' + i + ' of the sandbox.').join('\\n'),
+              dontShowAgain: true,
+            }}))"""
+        )
+        toast = '.kiss-notification[data-notification-id="long-notice"]'
+        page.wait_for_selector(toast, state="visible", timeout=5000)
+        box = page.evaluate(
+            """(sel) => {
+              const t = document.querySelector(sel);
+              const m = t.querySelector('.kiss-notification-message');
+              const r = t.getBoundingClientRect();
+              const before = m.scrollTop;
+              m.scrollTop = m.scrollHeight;
+              return {
+                overflowY: getComputedStyle(m).overflowY,
+                scrolls: m.scrollHeight > m.clientHeight,
+                moved: m.scrollTop > before,
+                top: r.top, bottom: r.bottom, vh: window.innerHeight,
+              };
+            }""",
+            toast,
+        )
+        assert box["overflowY"] == "auto"
+        assert box["scrolls"] and box["moved"], box
+        assert box["top"] >= 0 and box["bottom"] <= box["vh"], box
+        assert page.locator(toast + " .kiss-notification-title").is_visible()
+        assert page.locator(toast + " .kiss-notification-close").is_visible()
+        assert page.locator(toast + " .kiss-notification-opt-out").is_visible()
+    finally:
+        context.close()

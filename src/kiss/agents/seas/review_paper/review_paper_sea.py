@@ -382,6 +382,9 @@ every ICLR 2027 reviewer made first.  Their absence is listed, not failed."""
 _MIN_MARGIN_LINES = 20
 """Length of a counting chain of bare-number lines before it is taken for margin numbers."""
 
+_NO_POPPLER = "pdftotext not found: install poppler (brew install poppler)"
+"""What a PDF cannot be read without."""
+
 
 class ReviewPaperSea(BaseSea):
     """The ``/review_paper`` SEA."""
@@ -445,7 +448,7 @@ def _pdf_pages(path: Path, first_page: int, last_page: int) -> tuple[list[str], 
     """Return the text of pages *first_page* to *last_page* of a PDF and its page count."""
     pdftotext, pdfinfo = shutil.which("pdftotext"), shutil.which("pdfinfo")
     if not pdftotext or not pdfinfo:
-        raise FileNotFoundError("pdftotext not found: install poppler (brew install poppler)")
+        raise FileNotFoundError(_NO_POPPLER)
     info = subprocess.run([pdfinfo, str(path)], capture_output=True, text=True, timeout=60)
     found = re.search(r"^Pages:\s+(\d+)", info.stdout, flags=re.MULTILINE)
     if not found:

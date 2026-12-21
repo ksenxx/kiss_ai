@@ -6,7 +6,7 @@
 
 Every browser tab shares the daemon's
 single working directory: ``setWorkDir`` from any connection -- the
-chat-header work-dir drop-down, the remote Explorer's check mark -- adopts
+bottom-strip work-dir drop-down, the remote Explorer's check mark -- adopts
 it for every task of every connection, persists it as ``config.json``
 ``work_dir`` and broadcasts ``workDirChanged`` to every client.  A
 command carrying its own ``workDir`` (the Python API's ``work_dir=``)

@@ -24,8 +24,8 @@
 //     is left alone, an unquoted src and an attribute holding `>` are
 //     real images;
 //  9. a dropped connection settles every pending picture;
-// 10. the task-update info panel loads its pictures as the polled
-//     task's files;
+// 10. the task update in the open Task Info line of the chat loads
+//     its pictures as the polled task's files;
 // 11. a src that is only a query or fragment (`?v=1`) resolves to no
 //     file: it is settled at once (the daemon never answers an empty
 //     path), so a preview holding one renders without the safety timer.
@@ -41,6 +41,7 @@ const {
   captureTimers,
   fakeMatchMedia,
   htmlFrames,
+  click,
 } = require('./simplify2_harness.js');
 const {
   contentTabs,
@@ -450,7 +451,8 @@ function testMarkdownPreviewAndReport() {
 }
 
 function testEdgeCases() {
-  // The desktop layout: its docked task-info panel polls for updates.
+  // The desktop layout: a file opens in the content pane, beside the
+  // chat and the Task Info line of its task (10).
   const {win, posted, tab} = page(w => fakeMatchMedia(w, true));
   // 8. The document is parsed, not searched as text: `<img` inside
   // a script is left alone; an unquoted src and an attribute holding
@@ -527,11 +529,19 @@ function testEdgeCases() {
   assert.strictEqual(win._testApi.getActiveTabId(), activeBefore);
   console.log('  ok - a dropped connection settles pending pictures');
 
-  // 10. The task-update info panel loads its pictures as the polled
-  // task's files.
+  // 10. The task update in the open Task Info line of the running
+  // task loads its pictures as the polled task's files.
   send(win, {type: 'daemonStatus', connected: true});
   win._testApi.switchToTab(tab);
   send(win, {type: 'status', running: true, tabId: tab});
+  send(win, {type: 'setTaskText', text: 'plot the data', tabId: tab});
+  send(win, {type: 'clear', chat_id: 'chat-1', tabId: tab});
+  assert.strictEqual(
+    ofType(posted, 'getTaskUpdate').length,
+    0,
+    'nothing is polled while the Task Info line is folded',
+  );
+  click(win, win.document.querySelector('#output > #task-info > .tc-h'));
   const poll = ofType(posted, 'getTaskUpdate').pop();
   assert.ok(poll, 'a getTaskUpdate poll fired');
   send(win, {
@@ -551,9 +561,11 @@ function testEdgeCases() {
   assert.strictEqual(upd.path, 'tmp/update.png');
   assert.strictEqual(upd.tabId, poll.tabId);
   send(win, pngReply(upd));
-  const updImg = win.document.querySelector('#meta-info-content img');
+  const updImg = win.document.querySelector(
+    '#output > #task-info #meta-info-content img',
+  );
   assert.strictEqual(updImg.src, 'data:image/png;base64,' + PNG);
-  console.log('  ok - the task-update panel loads its pictures');
+  console.log('  ok - the Task Info line loads the pictures of its update');
   win.close();
 }
 

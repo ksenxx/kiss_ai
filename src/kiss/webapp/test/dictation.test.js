@@ -7,8 +7,9 @@
 
 // End-to-end page tests for dictation, the composer's mic (#dictate-btn,
 // media/voice.js): while it is on, what the user says is sent to the
-// daemon for its English transcript, with no wake word, and the
-// transcript is typed at the cursor of the text box.  The audio also
+// daemon for its transcript, with no wake word, and the transcript
+// (the words in the language they were said in) is typed at the cursor
+// of the text box.  The audio also
 // goes to the daemon piece by piece while it is recorded, and the words
 // the daemon has made out so far are shown dimmed in the box until the
 // transcript replaces them.
@@ -28,7 +29,13 @@
 // transcript that never comes, audio that will not start.
 
 const assert = require('assert');
-const {send, twoTabs, clickTab} = require('./simplify2_harness');
+const {
+  send,
+  twoTabs,
+  clickTab,
+  stubRaf,
+  stubMonaco,
+} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {submits} = require('./attachment_helpers');
 const {
@@ -79,10 +86,13 @@ function partial(page, round, text) {
 
 /**
  * The dimmed words shown in the text box, as [the text they follow, the
- * words]; null when none are shown.
+ * words]; null when none are shown.  The text box is the composer's,
+ * or the one whose `overlay` is given.
  */
-function shownPreview(win) {
-  const overlay = win.document.getElementById('dictation-preview');
+function shownPreview(
+  win,
+  overlay = win.document.getElementById('dictation-preview'),
+) {
   const words = overlay.querySelector('.dictation-words');
   assert.strictEqual(
     overlay.parentElement.classList.contains('dictating'),
@@ -141,10 +151,50 @@ function transcript(page, round, text) {
   send(page.win, {type: 'voiceSpeech', text, round});
 }
 
+/**
+ * A text box of the page's own with its mic button, as the page hands
+ * it to window.KissDictation: the words so far are shown in `preview`,
+ * which lies with the text box in an element of their own, and the
+ * text box may get 60px tall.  `showing` is what the box shows, which
+ * a test changes, and `painted` counts how often the page heard that
+ * the button was painted.
+ */
+function ownBox(win) {
+  const doc = win.document;
+  const wrap = doc.createElement('div');
+  const box = {
+    button: doc.createElement('button'),
+    input: doc.createElement('textarea'),
+    preview: doc.createElement('div'),
+    showing: 'one',
+    painted: 0,
+    maxHeight: () => 60,
+    owner: () => box.showing,
+    place: owner => owner,
+    stands: owner => owner === box.showing,
+    takes: owner => owner === box.showing,
+  };
+  wrap.append(box.input, box.preview);
+  doc.body.append(wrap, box.button);
+  doc.body.addEventListener('kiss-dictation', ev => {
+    if (ev.target === box.button) box.painted++;
+  });
+  return box;
+}
+
+/** Turn the mic of the text box `box` on and grant it the microphone. */
+async function boxMicOn(page, box) {
+  page.win.KissDictation.toggle(box);
+  await settle();
+  lastMicCall(page).grant();
+  await settle();
+  assert.strictEqual(classes(box.button), 'active');
+}
+
 async function main() {
   await test(
     'the mic needs no wake word: what is said goes to the daemon as plain ' +
-      'audio and its English transcript is typed at the cursor, unsent',
+      'audio and its transcript is typed at the cursor, unsent',
     async () => {
       const page = makePage();
       const {win} = page;
@@ -200,7 +250,7 @@ async function main() {
       assert.deepStrictEqual(
         Object.keys(request).sort(),
         ['audio', 'dictation', 'round', 'type'],
-        'no wake-word field: the daemon transcribes and translates it all',
+        'no wake-word field: the daemon writes it all down',
       );
       assert.strictEqual(
         request.dictation,
@@ -546,6 +596,9 @@ async function main() {
           });
         },
       });
+      // The page's own text boxes are told so before they offer a mic.
+      assert.strictEqual(win.KissDictation.available(), true);
+      assert.strictEqual(noMic.win.KissDictation.available(), false);
       const noMicBtn = dictateBtn(noMic.win);
       noMicBtn.click();
       await settle();
@@ -722,8 +775,400 @@ async function main() {
     // What is said to the chat on screen is typed there.
     transcript(page, say(page), 'typed here');
     assert.strictEqual(taskInput(win).value, 'typed here');
+    // A page that names no chat has none to tell apart: what is said
+    // there is typed into its text box.
+    delete win.kissVoiceOwner;
+    transcript(page, say(page), 'and here');
+    assert.strictEqual(taskInput(win).value, 'typed here and here');
     assert.strictEqual(submits(page.posted).length, 0);
   });
+
+  await test(
+    'the words made out while another chat is on screen are shown when ' +
+      'the chat they were said to is back; the mic tells of the ' +
+      'transcript it awaits whatever chat is on screen',
+    async () => {
+      const page = makePage();
+      const {win} = page;
+      const btn = dictateBtn(win);
+      const {first, second} = twoTabs(win);
+      clickTab(win, first);
+      await micOn(page);
+      const proc = lastProcessor(page);
+      feed(proc, true, 2);
+      const round = streamed(page).pop().round;
+      partial(page, round, 'early');
+      assert.deepStrictEqual(shownPreview(win), ['', 'early']);
+      // The user looks at the other chat while speaking on.
+      clickTab(win, second);
+      partial(page, round, 'early and latest');
+      assert.strictEqual(shownPreview(win), null, 'not shown in this chat');
+      fireTimer(page, 120);
+      assert.strictEqual(shownPreview(win), null);
+      clickTab(win, first);
+      assert.deepStrictEqual(shownPreview(win), ['', 'early and latest']);
+      feed(proc, false, 8);
+      transcript(page, round, 'early and latest words');
+      assert.strictEqual(taskInput(win).value, 'early and latest words');
+      // The first words of an utterance come while the user is away.
+      feed(proc, true, 2);
+      const next = streamed(page).pop().round;
+      clickTab(win, second);
+      partial(page, next, 'said while away');
+      assert.strictEqual(shownPreview(win), null);
+      feed(proc, false, 8);
+      assert.strictEqual(classes(btn), 'active dictate-transcribing toggle-btn');
+      clickTab(win, first);
+      assert.deepStrictEqual(shownPreview(win), [
+        'early and latest words ',
+        'said while away',
+      ]);
+      assert.strictEqual(classes(btn), 'active dictate-transcribing toggle-btn');
+    },
+  );
+
+  await test(
+    'while another text box is dictated into, what was said to the ' +
+      'composer is typed only if nothing on screen changes for it: a ' +
+      'file shown in place of the chat stays, and the other mic on',
+    async () => {
+      const page = makePage({
+        extraScripts: ['contentContextMenu.js'],
+        beforeScripts: w => {
+          stubRaf(w);
+          stubMonaco(w);
+        },
+      });
+      const {win} = page;
+      const api = win._testApi;
+      const box = ownBox(win);
+      const chat = api.getActiveTabId();
+      await micOn(page);
+      const first = say(page);
+      const second = say(page);
+      // A file of the chat is shown in its place, and the mic of a text
+      // box beside it takes the microphone.
+      send(win, {
+        type: 'fileContent',
+        tabId: chat,
+        path: '/w/a.txt',
+        name: 'a.txt',
+        content: 'text',
+        version: 'v1',
+      });
+      const file = api.openTabs().find(t => t.contentPath === '/w/a.txt');
+      api.switchToTab(file.id);
+      assert.ok(win.document.body.classList.contains('content-tab-open'));
+      await boxMicOn(page, box);
+      feed(lastProcessor(page), true, 2);
+      partial(page, streamed(page).pop().round, 'new words');
+      const stands = () => {
+        assert.strictEqual(api.getActiveTabId(), file.id, 'the file stays');
+        assert.strictEqual(taskInput(win).value, '');
+        assert.deepStrictEqual(shownPreview(win, box.preview), [
+          '',
+          'new words',
+        ]);
+        assert.strictEqual(classes(box.button), 'active dictate-hearing');
+      };
+      // What comes late for the composer: the words so far, and the
+      // transcript, which is dropped rather than typed over the file.
+      partial(page, first, 'late');
+      stands();
+      transcript(page, first, 'late words');
+      stands();
+      // No other text box is dictated into any more: the chat comes
+      // back for the words said to it, as ever.
+      win.KissDictation.toggle(box);
+      transcript(page, second, 'for the chat');
+      assert.strictEqual(api.getActiveTabId(), chat);
+      assert.strictEqual(taskInput(win).value, 'for the chat');
+    },
+  );
+
+  await test(
+    "a text box of the page's own is dictated into like the composer " +
+      '(window.KissDictation): its button shows the states, the words so ' +
+      'far are shown in it and the transcript is typed at its cursor',
+    async () => {
+      const page = makePage();
+      const {win} = page;
+      const box = ownBox(win);
+      const D = win.KissDictation;
+      let typed = 0;
+      box.input.addEventListener('input', () => typed++);
+      assert.strictEqual(D.on(box), false);
+      // The page has the button painted before it is ever pressed.
+      D.paint(box);
+      assert.strictEqual(classes(box.button), '');
+      assert.strictEqual(box.button.getAttribute('aria-pressed'), 'false');
+      assert.strictEqual(
+        box.button.getAttribute('data-tooltip'),
+        'Dictate: speak and your words are typed at the cursor, in the language you speak',
+      );
+      assert.strictEqual(box.painted, 0, 'the page that paints is told nothing');
+
+      D.toggle(box);
+      assert.strictEqual(classes(box.button), 'dictate-loading');
+      assert.strictEqual(box.button.getAttribute('aria-pressed'), 'true');
+      assert.strictEqual(
+        box.button.getAttribute('data-tooltip'),
+        'Dictation: starting ...',
+      );
+      assert.strictEqual(D.on(box), true);
+      await settle();
+      lastMicCall(page).grant();
+      await settle();
+      assert.strictEqual(classes(box.button), 'active');
+      assert.strictEqual(classes(dictateBtn(win)), 'toggle-btn');
+      assert.strictEqual(dictateBtn(win).getAttribute('aria-pressed'), 'false');
+
+      box.input.value = 'Hello world';
+      box.input.setSelectionRange(11, 11);
+      const proc = lastProcessor(page);
+      feed(proc, true, 2);
+      assert.strictEqual(classes(box.button), 'active dictate-hearing');
+      const round = streamed(page)[0].round;
+      // The words need more room than the text box may have.
+      Object.defineProperty(box.preview, 'scrollHeight', {value: 90});
+      partial(page, round, 'out');
+      assert.deepStrictEqual(shownPreview(win, box.preview), [
+        'Hello world ',
+        'out',
+      ]);
+      assert.strictEqual(box.preview.parentElement.style.minHeight, '60px');
+      assert.strictEqual(shownPreview(win), null, 'not in the composer');
+      feed(proc, false, 8);
+      assert.strictEqual(classes(box.button), 'active dictate-transcribing');
+      assert.strictEqual(sent(page)[0].round, round);
+      assert.strictEqual(sent(page)[0].dictation, true);
+      const painted = box.painted;
+      transcript(page, round, 'out there');
+      assert.strictEqual(box.input.value, 'Hello world out there');
+      assert.strictEqual(box.input.selectionStart, 21);
+      assert.strictEqual(typed, 1, 'the box hears of it as of typing');
+      assert.strictEqual(shownPreview(win, box.preview), null);
+      assert.strictEqual(taskInput(win).value, '', 'not into the composer');
+      assert.strictEqual(submits(page.posted).length, 0, 'nothing is sent');
+      assert.strictEqual(classes(box.button), 'active');
+      assert.ok(box.painted > painted, 'the page hears of each change');
+
+      D.toggle(box);
+      assert.strictEqual(classes(box.button), '');
+      assert.strictEqual(box.button.getAttribute('aria-pressed'), 'false');
+      assert.strictEqual(D.on(box), false);
+      assert.deepStrictEqual(page.log, [
+        'ctx-open',
+        'track-stopped',
+        'ctx-closed',
+      ]);
+    },
+  );
+
+  await test(
+    'one text box is dictated into at a time: the mic of another takes ' +
+      'the microphone, what was said before is still typed where it was ' +
+      'said, and a box turns off no mic but its own',
+    async () => {
+      const page = makePage();
+      const {win} = page;
+      const btn = dictateBtn(win);
+      const box = ownBox(win);
+      const D = win.KissDictation;
+      await micOn(page);
+      const first = say(page);
+      D.stop(box);
+      assert.ok(btn.classList.contains('active'), "not that box's mic");
+
+      D.toggle(box);
+      assert.strictEqual(classes(btn), 'dictate-transcribing toggle-btn');
+      assert.strictEqual(btn.getAttribute('aria-pressed'), 'false');
+      assert.deepStrictEqual(page.log, [
+        'ctx-open',
+        'track-stopped',
+        'ctx-closed',
+      ]);
+      await settle();
+      lastMicCall(page).grant();
+      await settle();
+      assert.strictEqual(classes(box.button), 'active');
+      const second = say(page);
+      assert.strictEqual(classes(box.button), 'active dictate-transcribing');
+      // The words so far are shown where they were said: each text box
+      // has its own, and what comes late for the one that lost the
+      // microphone changes nothing in the one that has it.
+      partial(page, first, 'to the');
+      assert.deepStrictEqual(shownPreview(win), ['', 'to the']);
+      partial(page, second, 'to the box');
+      partial(page, first, 'to the composer');
+      assert.deepStrictEqual(shownPreview(win), ['', 'to the composer']);
+      assert.deepStrictEqual(shownPreview(win, box.preview), [
+        '',
+        'to the box',
+      ]);
+      // Nor do the words that are typed late take the focus from where
+      // the user is: the caret alone is put after them.
+      box.button.focus();
+      transcript(page, first, 'to the composer');
+      assert.strictEqual(win.document.activeElement, box.button);
+      assert.strictEqual(taskInput(win).selectionStart, 15);
+      fireTimer(page, 120);
+      assert.strictEqual(shownPreview(win), null);
+      assert.deepStrictEqual(shownPreview(win, box.preview), [
+        '',
+        'to the box',
+      ]);
+      // The box that is dictated into has the focus with its words.
+      transcript(page, second, 'to the box');
+      assert.strictEqual(win.document.activeElement, box.input);
+      assert.strictEqual(taskInput(win).value, 'to the composer');
+      assert.strictEqual(box.input.value, 'to the box');
+      assert.strictEqual(classes(btn), 'toggle-btn');
+
+      // The composer's mic takes the microphone back; the box turns its
+      // own mic off.
+      btn.click();
+      assert.strictEqual(classes(box.button), '');
+      assert.strictEqual(D.on(box), false);
+      await settle();
+      lastMicCall(page).grant();
+      await settle();
+      assert.strictEqual(classes(btn), 'active toggle-btn');
+      await boxMicOn(page, box);
+      assert.strictEqual(classes(btn), 'toggle-btn');
+      D.stop(box);
+      assert.strictEqual(classes(box.button), '');
+      assert.strictEqual(page.mic.calls.length, 4);
+    },
+  );
+
+  await test(
+    "words said to a text box of the page's own are not typed once it " +
+      'shows something else, nor shown meanwhile, from the moment the ' +
+      'page says so; what comes late for them changes no other text box',
+    async () => {
+      const page = makePage();
+      const {win} = page;
+      const box = ownBox(win);
+      await boxMicOn(page, box);
+      const round = say(page);
+      partial(page, round, 'for one');
+      assert.deepStrictEqual(shownPreview(win, box.preview), ['', 'for one']);
+      box.showing = 'two';
+      fireTimer(page, 120);
+      assert.strictEqual(shownPreview(win, box.preview), null);
+      box.showing = 'one';
+      fireTimer(page, 120);
+      assert.deepStrictEqual(shownPreview(win, box.preview), ['', 'for one']);
+      // The page says that the box shows something else: no look is
+      // waited for, and its mic tells of no transcript that is not for
+      // what it shows.  Both are back with what the words were said to.
+      assert.strictEqual(classes(box.button), 'active dictate-transcribing');
+      const told = box.painted;
+      box.showing = 'two';
+      win.KissDictation.paint(box);
+      assert.strictEqual(shownPreview(win, box.preview), null);
+      assert.strictEqual(classes(box.button), 'active');
+      box.showing = 'one';
+      win.KissDictation.paint(box);
+      assert.deepStrictEqual(shownPreview(win, box.preview), ['', 'for one']);
+      assert.strictEqual(classes(box.button), 'active dictate-transcribing');
+      box.showing = 'two';
+      win.KissDictation.paint(box);
+      assert.strictEqual(box.painted, told, 'the page that paints is told nothing');
+      transcript(page, round, 'for one only');
+      assert.strictEqual(classes(box.button), 'active');
+      assert.strictEqual(box.input.value, '', 'the words are dropped');
+      // What is said to what the box shows now is typed.
+      transcript(page, say(page), 'for two');
+      assert.strictEqual(box.input.value, 'for two');
+      // The box shows something else and is dictated into on.  What
+      // comes late for what it showed before takes nothing from the
+      // words shown now, and is back with what it was said to.
+      const old = say(page);
+      partial(page, old, 'old words');
+      box.showing = 'three';
+      win.KissDictation.paint(box);
+      feed(lastProcessor(page), true, 2);
+      const live = streamed(page).pop().round;
+      partial(page, live, 'live words');
+      partial(page, old, 'old words, late');
+      const liveWords = ['for two ', 'live words'];
+      assert.deepStrictEqual(shownPreview(win, box.preview), liveWords);
+      box.showing = 'two';
+      win.KissDictation.paint(box);
+      assert.deepStrictEqual(shownPreview(win, box.preview), [
+        'for two ',
+        'old words, late',
+      ]);
+      box.showing = 'three';
+      win.KissDictation.paint(box);
+      transcript(page, old, 'for two again');
+      assert.deepStrictEqual(shownPreview(win, box.preview), liveWords);
+      assert.strictEqual(classes(box.button), 'active dictate-hearing');
+      feed(lastProcessor(page), false, 8);
+      transcript(page, live, 'for three');
+      assert.strictEqual(box.input.value, 'for two for three');
+      // The composer is dictated into by now.  What comes late for the
+      // box, which shows something else again, takes nothing from the
+      // words shown there: neither the words so far nor their transcript.
+      const late = say(page);
+      box.showing = 'four';
+      await micOn(page);
+      feed(lastProcessor(page), true, 2);
+      partial(page, streamed(page).pop().round, 'current words');
+      partial(page, late, 'late words');
+      assert.deepStrictEqual(shownPreview(win), ['', 'current words']);
+      transcript(page, late, 'late words');
+      fireTimer(page, 120);
+      assert.deepStrictEqual(shownPreview(win), ['', 'current words']);
+      assert.strictEqual(box.input.value, 'for two for three');
+    },
+  );
+
+  await test(
+    "a microphone refused to a text box of the page's own is told at its " +
+      'button until dictation is turned on again, wherever; the box that ' +
+      'dictates is the one that starts over on another microphone',
+    async () => {
+      const page = makePage();
+      const {win} = page;
+      const btn = dictateBtn(win);
+      const box = ownBox(win);
+      win.KissDictation.toggle(box);
+      await settle();
+      lastMicCall(page).refuse('Permission denied');
+      await settle();
+      assert.strictEqual(classes(box.button), 'dictate-error');
+      assert.ok(
+        /^Dictation error: Microphone access was denied\./.test(
+          box.button.getAttribute('data-tooltip'),
+        ),
+      );
+      assert.strictEqual(win.KissDictation.on(box), false);
+      assert.strictEqual(classes(btn), 'toggle-btn', 'not at the composer');
+      assert.ok(errorToast(win), 'the reason is shown');
+
+      await micOn(page);
+      assert.strictEqual(classes(box.button), '');
+      assert.strictEqual(
+        box.button.getAttribute('data-tooltip'),
+        'Dictate: speak and your words are typed at the cursor, in the language you speak',
+      );
+      assert.strictEqual(errorToast(win), null);
+
+      // The user chooses another microphone in Settings (audioPrefs.js).
+      await boxMicOn(page, box);
+      win.dispatchEvent(new win.Event('kiss-audio-mic'));
+      assert.strictEqual(classes(box.button), 'dictate-loading');
+      assert.strictEqual(classes(btn), 'toggle-btn');
+      await settle();
+      lastMicCall(page).grant();
+      await settle();
+      assert.strictEqual(classes(box.button), 'active');
+      assert.strictEqual(page.mic.calls.length, 4);
+    },
+  );
 
   report('dictation');
 }

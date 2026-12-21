@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -29,6 +31,7 @@ from kiss.agents.seas.machine import machine_sea as sea
 from kiss.agents.seas.machine.machine_sea import MachineSea
 from kiss.agents.sorcar import machine_channel, sea_commands
 from kiss.agents.sorcar import machines as mach
+from kiss.server import machine_specs
 from kiss.server.web_server import _get_local_ips
 from kiss.tests.agents.seas.conftest import run_sea
 from kiss.tests.agents.seas.sea_contract import (
@@ -38,11 +41,15 @@ from kiss.tests.agents.seas.sea_contract import (
     tool_results,
 )
 from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
+from kiss.tests.link_stand_in import stand_in
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.ssh_server import SSHD, SshServer, start_sshd
 
 # Every test starts with no registered machine (conftest ``empty_machines``).
 pytestmark = pytest.mark.usefixtures("empty_machines")
+
+REMOTE_CORES = 3
+"""The cores the remote daemon counts: its process is told so, this one is not."""
 
 
 @pytest.fixture(scope="module")
@@ -50,6 +57,7 @@ def remote(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RemoteDaemon]:
     daemon = start_remote_daemon(
         tmp_path_factory.mktemp("sea-remote"), password="pw",
         seed=[{"chat_id": "chat-1", "task": "remote work"}],
+        env={"PYTHON_CPU_COUNT": str(REMOTE_CORES)},
     )
     yield daemon
     daemon.stop()
@@ -78,8 +86,29 @@ def _key(daemon: RemoteDaemon) -> str:
 
 
 def _own_line() -> str:
-    """The line ``machine_list`` starts with: this machine's name and its key's fingerprint."""
-    return f"This machine: {mach.local_machine_name()}  key {mach.own_fingerprint()}"
+    """The line ``machine_list`` starts with: this machine's name, key fingerprint and specs."""
+    return (
+        f"This machine: {mach.local_machine_name()}  key {mach.own_fingerprint()}"
+        f"  {machine_specs.specs_text(machine_specs.specs())}"
+    )
+
+
+def _remote_specs() -> dict[str, int]:
+    """What the remote daemon says of itself: this host, with the cores its process counts."""
+    return {**machine_specs.specs(), "cores": REMOTE_CORES}
+
+
+def _reachable() -> str:
+    """How ``machine_list`` ends the remote daemon's line."""
+    return f"reachable  {machine_specs.specs_text(_remote_specs())}"
+
+
+def _scripted_pong(
+    fields: dict[str, Any], asked: list[dict[str, Any]], cmd: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """A stand-in's script: note each command in *asked*, answer a ``pong`` with *fields*."""
+    asked.append(cmd)
+    return [{"type": "pong", "generation": cmd["generation"], **fields}]
 
 
 def test_sea_methods_follow_the_contract() -> None:
@@ -108,10 +137,17 @@ def test_tools_add_list_and_remove_against_a_real_daemon(remote: RemoteDaemon) -
     added = sea.machine_add("box", f"127.0.0.1:{remote.port}", "pw")
     fingerprint = mach.key_fingerprint(_key(remote))
     assert added == f"Added box: dialled at {remote.url}, key {fingerprint}."
-    assert mach.load_machines() == [mach.Machine("box", remote.url, key=_key(remote))]
-    assert sea.machine_list() == (
-        f"{_own_line()}\nbox  {remote.url}  key {fingerprint}  reachable"
-    )
+    box = mach.Machine("box", remote.url, key=_key(remote))
+    assert mach.load_machines() == [box]
+    # The specs are the remote daemon's own, and a daemon tells them only when asked.
+    listed = sea.machine_list()
+    assert listed == f"{_own_line()}\nbox  {remote.url}  key {fingerprint}  {_reachable()}"
+    assert re.search(
+        rf"  reachable  {REMOTE_CORES} cores, [\d.]+ [KMGTP]iB RAM, [\d.]+ [KMGTP]iB disk$", listed,
+    ), listed
+    assert mach.ping_machine(box, specs=True)["specs"] == _remote_specs()
+    assert "specs" not in mach.ping_machine(box)
+    assert mach.machine_status(box) == "reachable"
     # A rename is this machine's alone: the entry keeps its address and its key.
     assert sea.machine_rename("other", "lab") == (
         "Not renamed: No machine named 'other' is registered"
@@ -124,7 +160,7 @@ def test_tools_add_list_and_remove_against_a_real_daemon(remote: RemoteDaemon) -
     assert sea.machine_rename("box", "lab") == "Machine 'box' is now called 'lab'."
     assert mach.load_machines() == [mach.Machine("lab", remote.url, key=_key(remote))]
     assert sea.machine_list() == (
-        f"{_own_line()}\nlab  {remote.url}  key {fingerprint}  reachable"
+        f"{_own_line()}\nlab  {remote.url}  key {fingerprint}  {_reachable()}"
     )
     assert sea.machine_remove("other") == "No machine named 'other' is registered."
     assert sea.machine_remove("lab") == "Removed machine 'lab'."
@@ -143,7 +179,7 @@ def test_tools_add_an_ssh_machine_without_a_password(
     ]
     assert sea.machine_list() == (
         f"{_own_line()}\n"
-        f"127.0.0.1  ssh {sshd.login} ({remote.url})  key {fingerprint}  reachable"
+        f"127.0.0.1  ssh {sshd.login} ({remote.url})  key {fingerprint}  {_reachable()}"
     )
     rows = mach.fetch_history(mach.load_machines()[0], "", "", 10).rows
     assert [r["title"] for r in rows] == ["remote work"]
@@ -186,6 +222,33 @@ def test_a_machine_that_is_added_and_cannot_be_dialled_is_not_called_unregistere
     ), removed
 
 
+def test_list_reads_the_specs_a_daemon_answers_or_says_why_not(tmp_path: Path) -> None:
+    """An older daemon tells no specs, a part a daemon could not read is left out."""
+    fields: dict[str, Any] = {}
+    asked: list[dict[str, Any]] = []
+    server, machine, ca_file = stand_in(tmp_path, partial(_scripted_pong, fields, asked))
+    machine.cert_file().parent.mkdir(parents=True, exist_ok=True)
+    machine.cert_file().write_bytes(ca_file.read_bytes())
+    mach.save_machines([machine])
+    line = f"{_own_line()}\nstand-in  {machine.url}  key {machine.fingerprint()}  "
+    try:
+        # A daemon from before the question answers the ping it knows.
+        assert sea.machine_list() == line + "reachable  specs unknown (its daemon is older)"
+        assert [(cmd["type"], cmd["specs"]) for cmd in asked] == [("ping", True)]
+        fields["specs"] = {"cores": 4, "ram": 0, "disk": 3 * 2**40}
+        assert sea.machine_list() == line + "reachable  4 cores, 3 TiB disk"
+        fields["specs"] = "not specs"
+        assert sea.machine_list() == line + "reachable"
+    finally:
+        server.shutdown()
+    # A daemon that is gone is listed with the reason, as before.
+    try:
+        gone, reason = sea.machine_list(), mach.machine_status(machine)
+    finally:
+        machine.cert_file().unlink()
+    assert gone == line + reason and reason != "reachable", gone
+
+
 def test_agent_lists_the_machines_and_finishes_with_the_text(
     remote: RemoteDaemon, tmp_path: Path,
 ) -> None:
@@ -193,7 +256,7 @@ def test_agent_lists_the_machines_and_finishes_with_the_text(
     mach.add_and_introduce("box", remote.url, "pw")
     listed = (
         f"{_own_line()}\n"
-        f"box  {remote.url}  key {mach.key_fingerprint(_key(remote))}  reachable"
+        f"box  {remote.url}  key {mach.key_fingerprint(_key(remote))}  {_reachable()}"
     )
     expected = f"<p>{listed}</p>"
     script = [

@@ -27,11 +27,20 @@ own popup has connected or not.  While one popup of a browser is still
 being looked up, the windows found for the others are not all it has:
 nothing is made of their being closed.
 
+The popup also asks the daemon where the window server has its window
+(``GET /api/app-window-position``), to move there when the browser has
+lost it.  The daemon tells a page on this machine alone, from the same
+stub list, with whether a window larger than its display is to be
+fitted (AppKit's word on the displays' desktops, the stub's again).
+
 Not exercised: a thread the daemon cannot start for the lookup or the
 quit (``standalone_app._start``).  Only macOS starts them, and there
 ``RLIMIT_NPROC`` does not starve ``Thread.start``
 (``thread_start_can_be_starved``), so no test could bring it about
-without a test double.
+without a test double.  Nor a requester on another machine that
+reaches the daemon directly: the tests have one machine, whose
+requests all come over loopback; the visitor a tunnel relays is
+refused by the same rule (``RemoteAccessServer._on_this_machine``).
 """
 
 from __future__ import annotations
@@ -49,6 +58,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -349,6 +360,60 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
         await popup.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
         self.assertEqual(await self._quit(third, grace + 5), -signal.SIGTERM)
 
+    @posix_only("a stub osascript under sh, and the profile's SingletonLock link")
+    async def test_only_a_page_on_this_machine_is_told_where_its_window_is(self) -> None:
+        """``/api/app-window-position`` answers the app's own page, from the window server.
+
+        The page asks at the daemon's loopback URL, the origin it was
+        loaded from; this test's process holds the app's profile, as
+        the browser does.  A page of another site in a browser here
+        (its ``Origin``; after a DNS rebinding its ``Host``) and a
+        visitor a tunnel relays are refused before the window server
+        is asked: the listing held back for them is still to be taken.
+        The window server is asked off the daemon's event loop: while
+        a listing is held back the daemon answers another request.
+        """
+        listing = _stub_window_server(Path(self.tmpdir))
+        self.addCleanup(os.environ.__setitem__, "PATH", os.environ["PATH"])
+        os.environ["PATH"] = f"{self.tmpdir}{os.pathsep}{os.environ['PATH']}"
+        told = standalone_app._separate_spaces
+        self.addCleanup(setattr, standalone_app, "_separate_spaces", told)
+        standalone_app._separate_spaces = None
+        self.addCleanup(_hold_profile(os.getpid()).unlink, missing_ok=True)
+        (Path(self.tmpdir) / "spaces").write_text("true")
+        listing.write_text(json.dumps({"12": [2414, 235, 640, 480, 1]}))
+        url = str(standalone_app.read_loopback_url(Path(self.tmpdir) / "remote-url.json"))
+        page = {"Origin": url, "Sec-Fetch-Site": "same-origin"}
+        there = {"position": [2414, 235], "fit": True}
+        for query in ("?bounds=1447,188,640,480", "?bounds=2414,235,640,480"):
+            self.assertEqual(await self._position(url, query, page), (200, there), query)
+        nowhere = (200, {"position": None, "fit": False})
+        self.assertEqual(await self._position(url, "", page), nowhere, "no bounds named")
+        hold = Path(self.tmpdir) / f"hold-{os.getpid()}"
+        hold.touch()
+        asking = asyncio.create_task(self._position(url, "?bounds=1447,188,640,480", page))
+        held = await asyncio.to_thread(_held, Path(self.tmpdir))
+        state = urllib.request.Request(f"{url}{standalone_app.APP_WINDOW_API}")
+        self.assertEqual((await asyncio.to_thread(_json_answer, state))[0], 200)
+        held.unlink()
+        self.assertEqual(await asking, (200, there))
+        hold.touch()
+        for headers in (
+            {"Origin": "https://evil.example"},
+            {"Host": "evil.example"},
+            {"X-Forwarded-For": "203.0.113.9"},
+        ):
+            status, body = await self._position(url, "?bounds=1447,188,640,480", headers)
+            self.assertEqual((status, "position" in body), (403, False), headers)
+        self.assertTrue(hold.exists(), "a refused request had the window server asked")
+
+    async def _position(self, url: str, query: str, headers: dict[str, str]) -> tuple[int, Any]:
+        """Ask the daemon at *url* where the popup's window is; the status and the JSON answer."""
+        request = urllib.request.Request(
+            f"{url}{standalone_app.APP_WINDOW_POSITION_API}{query}", headers=headers
+        )
+        return await asyncio.to_thread(_json_answer, request)
+
     async def _found(self, pid: int, *numbers: int) -> None:
         """Wait, at most ten seconds, until the daemon found the popups of *pid* in *numbers*."""
         known = (pid, frozenset(numbers), 0)
@@ -408,6 +473,17 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
         )
 
 
+def _json_answer(request: urllib.request.Request) -> tuple[int, Any]:
+    """Send *request* past any proxy; return the status and the JSON body of the answer."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=10) as answer:
+            return answer.status, json.loads(answer.read())
+    except urllib.error.HTTPError as refusal:
+        with refusal:
+            return refusal.code, json.loads(refusal.read())
+
+
 def _end(browser: subprocess.Popen[bytes]) -> None:
     """Kill *browser* if it still runs, and reap it."""
     if browser.poll() is None:
@@ -450,14 +526,20 @@ def _stub_window_server(bin_dir: Path) -> Path:
     screen with 0.  A file ``hold-<pid>`` there holds back one listing
     alone, the next of that browser's windows (not one still under
     way for another browser): that one renames the file ``held`` and
-    answers once it is gone (:func:`_held`).
+    answers once it is gone (:func:`_held`).  Whether each display has
+    its own desktops (:func:`standalone_app.macos_separate_spaces`) it
+    answers with the content of the file ``spaces`` there, and fails
+    without one.
     """
     listing = bin_dir / "windows.json"
-    hold, held = (shlex.quote(str(bin_dir / name)) for name in ("hold", "held"))
+    hold, held, spaces = (
+        shlex.quote(str(bin_dir / name)) for name in ("hold", "held", "spaces")
+    )
     answer = (
         f'case "$4" in *OptionAll*) while [ -e {hold} ]; do sleep 0.05; done; '
         f'if mv {hold}-"$5" {held} 2>/dev/null; then while [ -e {held} ]; do sleep 0.05; done; fi; '
-        f"cat {shlex.quote(str(listing))} ;; *) echo 0 ;; esac\n"
+        f"cat {shlex.quote(str(listing))} ;; "
+        f"*SeparateSpaces*) cat {spaces} ;; *) echo 0 ;; esac\n"
     )
     write_sh_stub(bin_dir / "osascript", answer)
     return listing
@@ -709,3 +791,68 @@ def test_the_windows_found_for_the_popups_keep_the_browser_until_they_are_closed
     assert standalone_app.sweep_windowless_app(bundle)
     browser.wait(10)
     assert browser.returncode == -signal.SIGTERM
+
+
+@_WINDOWLESS_QUIT
+def test_the_popup_is_told_where_the_window_server_has_its_window(
+    windowless_browser: tuple[Path, subprocess.Popen[bytes]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The popup's place is that of the one window on screen with the size its page reads.
+
+    The window server (a stub) lists one of Chromium's helper windows
+    and what the test writes.  A window where the page reads it is not
+    lost: the answer is the page's own position, whatever else has the
+    size.  A window off screen (minimized, on another desktop), one
+    shown smaller (Mission Control) and one of two of the size tell
+    nothing; nor does a window server that gives no list, or a profile
+    no browser holds.  With the position goes whether a window larger
+    than its display is to be fitted into it: where each display has
+    its own desktops, which AppKit (the stub's file ``spaces``) is
+    asked until it has told once.  A query that names no bounds, or
+    bounds no window has, gets no position and nothing to fit.
+    """
+    _bundle, browser = windowless_browser
+    listing = _stub_window_server(tmp_path / "bin")
+    monkeypatch.setattr(standalone_app, "_separate_spaces", None)
+    helper: dict[str, list[float]] = {"11": [0, 0, 1920, 38, 0]}
+    read = (1447, 188, 640, 480)
+    there: list[float] = [2414, 235, 640, 480, 1]
+    places: list[tuple[dict[str, list[float]], tuple[int, int] | None]] = [
+        ({"12": there}, (2414, 235)),
+        ({"12": [2414.5, 235, 641, 479, 1]}, (2414, 235)),  # each edge within a point
+        ({"12": [1446.5, 187, 640, 480, 1]}, (1447, 188)),  # where the page reads it
+        ({"12": [*read, 1], "13": there}, (1447, 188)),
+        ({}, None),
+        ({"12": [2414, 235, 640, 480, 0]}, None),
+        ({"12": [2414, 235, 480, 360, 1]}, None),
+        ({"12": [2414, 235, 642, 480, 1]}, None),
+        ({"12": there, "13": [300, 300, 640, 480, 1]}, None),
+    ]
+    for listed, place in places:
+        listing.write_text(json.dumps(helper | listed))
+        assert standalone_app.app_window_position(read) == place, listed
+    listing.write_text("")
+    assert standalone_app.app_window_position(read) is None, "the window server gives no list"
+    listing.write_text(json.dumps(helper | {"12": there}))
+    query = "bounds=1447,188,640,480"
+    spaces = tmp_path / "bin" / "spaces"
+    lost = {"position": (2414, 235), "fit": False}
+    assert standalone_app.app_window_position_answer(query) == lost, "AppKit does not tell"
+    spaces.write_text("neither")
+    assert not standalone_app.macos_separate_spaces()
+    spaces.write_text("true\n")
+    assert standalone_app.app_window_position_answer(query) == lost | {"fit": True}
+    spaces.write_text("false\n")
+    assert standalone_app.macos_separate_spaces(), "told once: the setting changes at a login"
+    monkeypatch.setattr(standalone_app, "_separate_spaces", None)
+    assert standalone_app.app_window_position_answer(query) == lost, "shared desktops"
+    spaces.write_text("true\n")
+    assert not standalone_app.macos_separate_spaces(), "told once"
+    monkeypatch.setattr(standalone_app, "_separate_spaces", True)
+    for unknown in ("", "bounds=1447,188,640", "bounds=a,b,c,d", "bounds=9,9,9,9"):
+        told = standalone_app.app_window_position_answer(unknown)
+        assert told == {"position": None, "fit": False}, unknown
+    _hold_profile(browser.pid).unlink()
+    assert standalone_app.app_window_position(read) is None, "no browser holds the profile"

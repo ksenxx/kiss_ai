@@ -5,7 +5,8 @@
 
 // When a task ends, the chat page folds every event panel of the
 // task into one collapsible panel called "Trajectory": the transcript
-// then reads as the task's text, the Trajectory and the result.  The
+// then reads as the task's text, the Trajectory, the task's Task Info
+// line (a line of the chat, no event panel) and the result.  The
 // terminal events (task_done, task_error, task_stopped,
 // task_interrupted) fold the tab the event names, a status-only end
 // folds too, and a transcript REBUILT from stored events (a reload or
@@ -39,7 +40,9 @@ function eventPanels(root) {
 /**
  * Check that *root* holds exactly one Trajectory panel standing
  * between the task's text and its result, collapsed, with every other
- * event panel of the task nested in it.  Returns the panel.
+ * event panel of the task nested in it, and that the task's one Task
+ * Info line stands right after it, before the result.  Returns the
+ * panel.
  */
 function assertFolded(root, why) {
   const trajectories = Array.from(root.children).filter(el =>
@@ -82,15 +85,37 @@ function assertFolded(root, why) {
       why + ': neither the result nor the task text is folded',
     );
   }
+  // The Task Info line is no event panel, so the fold leaves it out:
+  // the page's one line (#task-info) for the tab's own task, a line
+  // of its own for a neighbouring task.
+  const lines = Array.from(root.children).filter(el =>
+    el.classList.contains('task-info'),
+  );
+  assert.strictEqual(lines.length, 1, why + ': one Task Info line');
+  const info = lines[0];
+  assert.ok(
+    info.matches('.chat-line:not(.ev):not(.llm-panel)'),
+    why + ': a line of the chat, not an event panel',
+  );
+  assert.strictEqual(
+    traj.nextElementSibling,
+    info,
+    why + ': the Task Info line follows the Trajectory',
+  );
+  assert.strictEqual(
+    info.id,
+    root.id === 'output' ? 'task-info' : '',
+    why + ": the tab's own line on its transcript, a neighbour's on its own",
+  );
   const after = [];
-  for (let el = traj.nextElementSibling; el; el = el.nextElementSibling) {
+  for (let el = info.nextElementSibling; el; el = el.nextElementSibling) {
     after.push(el);
   }
   assert.ok(
     after.every(
       el => !el.classList.contains('ev') || el.classList.contains('rc'),
     ),
-    why + ': the result follows the Trajectory',
+    why + ': the result follows the Task Info line',
   );
   return traj;
 }
@@ -173,9 +198,20 @@ function testVisibleFinishFoldsTrajectory() {
       O.querySelector(':scope > .task-panel').nextElementSibling === traj,
     'the Trajectory follows the task text',
   );
+  const info = win.document.getElementById('task-info');
+  assert.strictEqual(
+    traj.nextElementSibling,
+    info,
+    'the Task Info line follows the Trajectory',
+  );
+  const timeline = info.nextElementSibling;
   assert.ok(
-    traj.nextElementSibling && traj.nextElementSibling.classList.contains('rc'),
-    'the result follows the Trajectory',
+    timeline.matches('.chat-line.compact-timeline.collapsed'),
+    'the Timeline line of the task that is over follows it, folded',
+  );
+  assert.ok(
+    timeline.nextElementSibling.classList.contains('rc'),
+    'the result follows the lines of the chat',
   );
   const bash = sub.querySelector('.tc-bash');
   assert.ok(!isDisplayed(win, bash), 'a folded Trajectory hides its panels');

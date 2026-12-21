@@ -22,8 +22,14 @@
 // * While an edit holds the boxes, a `configData` repaint must not
 //   clobber them, and closing the panel mid-edit must flush the USER's
 //   values (not the edited model's) into `saveConfig`.
+// * A typed edit is never thrown away unasked: closing the sheet or
+//   editing another model asks in the edit itself, right after its
+//   Save / Cancel row with the subpanel unfolded, never in the
+//   notification area.
 
 'use strict';
+
+/* global require, console */
 
 const assert = require('assert');
 const {
@@ -34,7 +40,34 @@ const {
   click,
 } = require('./simplify2_harness');
 const {openSettings, closeSettings, typeInto} = require('./settings_helpers');
-const {toast, toastButton} = require('./ui_antipattern_harness');
+const {
+  toast,
+  question,
+  questionButton,
+  key,
+} = require('./ui_antipattern_harness');
+
+/**
+ * The open discard question of a custom-model edit, or null.  It is
+ * asked in the Settings sheet, right after the edit's Save / Cancel
+ * row, with the Custom Models subpanel unfolded, and never in the
+ * notification area.
+ */
+function discardQuestion(win) {
+  assert.strictEqual(toast(win, 'settings-discard-model-edit'), null);
+  const asked = question(win, 'settings-discard-model-edit');
+  if (!asked) return null;
+  assert.ok(
+    asked.previousElementSibling.classList.contains('custom-model-actions'),
+    "the question sits right after the edit's Save / Cancel row",
+  );
+  assert.deepStrictEqual(
+    subpanelState(win, 'custom-models-toggle', 'custom-models-body'),
+    {expanded: true, hidden: false},
+    'the Custom Models subpanel is unfolded for the question',
+  );
+  return asked;
+}
 
 function boxValues(win) {
   const el = id => win.document.getElementById(id);
@@ -131,7 +164,9 @@ function testSettingsPanelOpensInTheFlowNotSlidIn() {
     'the settings panel no longer slides in from the right',
   );
   win.close();
-  console.log('  ok - settings panel opens in the flow without entry animation');
+  console.log(
+    '  ok - settings panel opens in the flow without entry animation',
+  );
 }
 
 function testMyModelsListRenderAndAdd() {
@@ -146,10 +181,7 @@ function testMyModelsListRenderAndAdd() {
     'my-org/model-a',
   );
   assert.ok(rows[0].querySelector('.custom-model-edit-btn'), 'edit button');
-  assert.ok(
-    rows[0].querySelector('.custom-model-delete-btn'),
-    'delete button',
-  );
+  assert.ok(rows[0].querySelector('.custom-model-delete-btn'), 'delete button');
 
   // Empty list paints the placeholder.
   send(win, {type: 'myModelsData', models: []});
@@ -284,9 +316,9 @@ function testDeletePostsAndAbandonsEdit() {
   click(win, win.document.querySelectorAll('.custom-model-delete-btn')[1]);
   click(
     win,
-    win.document.querySelectorAll('.custom-model-row')[1].querySelector(
-      '.sidebar-confirm-yes',
-    ),
+    win.document
+      .querySelectorAll('.custom-model-row')[1]
+      .querySelector('.sidebar-confirm-yes'),
   );
   const msg = lastMsg(posted, 'deleteMyModel');
   assert.ok(msg, 'Delete posts deleteMyModel');
@@ -316,7 +348,7 @@ function testAPencilNeverReplacesATypedDraftUnasked() {
   openSettings(win);
   send(win, {type: 'myModelsData', models: MODELS});
   const pencils = () => win.document.querySelectorAll('.custom-model-edit-btn');
-  const asked = () => toast(win, 'settings-discard-model-edit');
+  const asked = () => discardQuestion(win);
 
   // The pencil of the model already in the editor keeps its draft.
   click(win, pencils()[0]);
@@ -333,10 +365,10 @@ function testAPencilNeverReplacesATypedDraftUnasked() {
   // Another model's pencil asks first; Keep editing changes nothing.
   click(win, pencils()[1]);
   assert.strictEqual(
-    asked().querySelector('.kiss-notification-message').textContent,
+    asked().querySelector('.inline-question-text').textContent,
     'The custom model "my-org/model-a" has unsaved changes.',
   );
-  click(win, toastButton(asked(), 'Keep editing'));
+  click(win, questionButton(asked(), 'Keep editing'));
   assert.deepStrictEqual(
     [boxValues(win).name, boxValues(win).endpoint],
     ['my-org/model-a', 'http://new-a/v1'],
@@ -349,7 +381,7 @@ function testAPencilNeverReplacesATypedDraftUnasked() {
     type: 'myModelsData',
     models: [MODELS[0], {...MODELS[1], endpoint: 'http://b-now/v1'}],
   });
-  click(win, toastButton(asked(), 'Discard changes'));
+  click(win, questionButton(asked(), 'Discard changes'));
   assert.deepStrictEqual(
     [boxValues(win).name, boxValues(win).endpoint],
     ['model-b', 'http://b-now/v1'],
@@ -366,7 +398,7 @@ function testAPencilNeverReplacesATypedDraftUnasked() {
   typeInto(win, 'cfg-custom-endpoint', 'http://newer-a/v1');
   click(win, pencils()[1]);
   send(win, {type: 'myModelsData', models: [MODELS[0]]});
-  click(win, toastButton(asked(), 'Discard changes'));
+  click(win, questionButton(asked(), 'Discard changes'));
   assert.strictEqual(
     win.document.getElementById('custom-model-save-btn').style.display,
     'none',
@@ -375,6 +407,68 @@ function testAPencilNeverReplacesATypedDraftUnasked() {
 
   win.close();
   console.log('  ok - a pencil never replaces a typed draft unasked');
+}
+
+function testTheDiscardQuestionIsAskedInTheEdit() {
+  const {win, posted} = makePage();
+  openSettings(win);
+  send(win, {type: 'myModelsData', models: MODELS});
+  const byId = id => win.document.getElementById(id);
+  const panel = byId('settings-panel');
+  const pencil = () => win.document.querySelector('.custom-model-edit-btn');
+
+  // A typed edit, and the subpanel folded over it.
+  click(win, byId('custom-models-toggle'));
+  click(win, pencil());
+  typeInto(win, 'cfg-custom-endpoint', 'http://new-a/v1');
+  click(win, byId('custom-models-toggle'));
+  assert.deepStrictEqual(
+    subpanelState(win, 'custom-models-toggle', 'custom-models-body'),
+    {expanded: false, hidden: true},
+  );
+
+  // Closing the sheet asks in the edit, unfolded for the question
+  // (discardQuestion checks the place), with the safe answer focused.
+  closeSettings(win);
+  const asked = discardQuestion(win);
+  assert.ok(asked, 'closing the sheet asks first');
+  assert.strictEqual(
+    win.document.activeElement,
+    questionButton(asked, 'Keep editing'),
+  );
+
+  // Escape pressed elsewhere in the sheet cancels the question, not the
+  // sheet, and the draft stays.
+  const endpoint = byId('cfg-custom-endpoint');
+  endpoint.focus();
+  key(win, endpoint, 'Escape');
+  assert.ok(!discardQuestion(win), 'Escape cancels the question');
+  assert.ok(panel.classList.contains('open'), 'and leaves the sheet open');
+  assert.deepStrictEqual(
+    [boxValues(win).name, boxValues(win).endpoint],
+    ['my-org/model-a', 'http://new-a/v1'],
+  );
+
+  // The Cancel button of the edit ends the edit: its question goes too.
+  closeSettings(win);
+  assert.ok(discardQuestion(win), 'asked again');
+  click(win, byId('custom-model-cancel-btn'));
+  assert.ok(!discardQuestion(win), 'the question left with its edit');
+  assert.strictEqual(byId('custom-model-save-btn').style.display, 'none');
+  assert.ok(panel.classList.contains('open'), 'the sheet stays open');
+
+  // Discard changes carries on with what was asked: the sheet closes.
+  click(win, pencil());
+  typeInto(win, 'cfg-custom-endpoint', 'http://newer-a/v1');
+  closeSettings(win);
+  click(win, questionButton(discardQuestion(win), 'Discard changes'));
+  assert.ok(!panel.classList.contains('open'), 'Discard closes the sheet');
+  assert.ok(!discardQuestion(win));
+  assert.strictEqual(byId('custom-model-save-btn').style.display, 'none');
+  assert.strictEqual(lastMsg(posted, 'saveMyModel'), null, 'nothing was saved');
+
+  win.close();
+  console.log('  ok - the discard question is asked in the edit');
 }
 
 function testCollisionAndReservedNamesAreRejectedLocally() {
@@ -552,7 +646,11 @@ function testOutageEndsThePendingSaves() {
     assert.strictEqual(boxValues(win).name, '', 'setup: Add empties the name');
     const sent = saves(posted).pop();
     outage(win);
-    assert.strictEqual(boxValues(win).name, '', 'nothing moves before the list');
+    assert.strictEqual(
+      boxValues(win).name,
+      '',
+      'nothing moves before the list',
+    );
     send(win, {
       type: 'myModelsData',
       models: landed
@@ -584,6 +682,7 @@ function main() {
   testEditSaveCancelRestoreBoxes();
   testDeletePostsAndAbandonsEdit();
   testAPencilNeverReplacesATypedDraftUnasked();
+  testTheDiscardQuestionIsAskedInTheEdit();
   testCollisionAndReservedNamesAreRejectedLocally();
   testCancelRestoresAuthoritativeConfigValues();
   testCloseMidEditFlushesUserValues();

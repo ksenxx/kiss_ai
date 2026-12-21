@@ -51,9 +51,12 @@ from kiss.agents.third_party_agents._google_workspace_utils import (
     make_google_auth_tools,
 )
 from kiss.core import guest
+from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
 
 _SERVICE = "googlechat"
+# Where the Chat app of the OAuth client's project is configured.
+_CHAT_APP_PAGE = "https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat"
 # The ``opener`` of a key file the agent names: ``os.open`` for the owner; a
 # guest's file (:mod:`kiss.core.guest`) is one the guest may read.
 _open_for_user = partial(guest.open_file, work_dir="")
@@ -108,6 +111,29 @@ class GooglechatSea(ChannelSea):
     def system_prompt(self, system_prompt: str) -> str:
         """Return the channel guidance appended to the run's system prompt."""
         return system_prompt + "\n\n" + GoogleChatAgent.channel_system_prompt
+
+
+def _write_failed(error: Exception) -> str:
+    """Answer a create, update or delete that Google Chat refused.
+
+    Chat refuses every write of a project without a configured Chat app
+    ("Google Chat app not found"): its configuration page is then opened
+    for the user (:func:`~kiss.core.browser_handoff.portal_handoff`).
+
+    Args:
+        error: What the call raised.
+
+    Returns:
+        JSON with ``ok`` false and the error; for a missing Chat app
+        also the ``instructions`` for its opened configuration page.
+    """
+    answer: dict[str, Any] = {"ok": False, "error": str(error)}
+    if "Chat app not found" in answer["error"]:
+        answer["instructions"] = (
+            "Configure the Chat app on its page (a name, an avatar URL and a "
+            "description), then repeat the call. " + portal_handoff(_CHAT_APP_PAGE)
+        )
+    return json.dumps(answer)
 
 
 def _gchat_dir() -> Path:
@@ -674,7 +700,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
                 }
             )
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
+            return _write_failed(e)
 
     def update_message(self, message_name: str, text: str) -> str:
         """Update an existing Google Chat message.
@@ -695,7 +721,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
             ).execute()
             return json.dumps({"ok": True})
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
+            return _write_failed(e)
 
     def delete_message(self, message_name: str) -> str:
         """Delete a Google Chat message.
@@ -711,7 +737,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
             self._service.spaces().messages().delete(name=message_name).execute()
             return json.dumps({"ok": True})
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
+            return _write_failed(e)
 
     def create_space(self, display_name: str, space_type: str = "SPACE") -> str:
         """Create a new Google Chat space.
@@ -743,7 +769,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
                 }
             )
         except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
+            return _write_failed(e)
 
 
 class GoogleChatAgent(BaseChannelAgent):
@@ -760,8 +786,8 @@ class GoogleChatAgent(BaseChannelAgent):
         "Gmail account is refused). Reading needs nothing more; a call that creates, "
         "updates or deletes (sending a message is one) also needs a Chat app "
         "configured in the project of the OAuth client: give the app a name, an "
-        "avatar URL and a description at "
-        "https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat. "
+        f"avatar URL and a description at {_CHAT_APP_PAGE} (a write refused for a "
+        "missing Chat app opens that page for you). "
         "To act as a Chat bot instead, call authenticate_googlechat_service_account() "
         "with the path of the bot's service account JSON key."
     )

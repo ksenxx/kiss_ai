@@ -13,11 +13,16 @@ steps it recounts.  A lazily loaded transcript is sent in the pieces
 the reader opens:
 
 * a **finished task** is its settings, a ``trajectory`` stub saying
-  how many panels the Trajectory panel holds, its result and its
-  final usage (:meth:`Plan.finished`);
+  how many panels the Trajectory panel holds and how many of them
+  show a picture, its result and its final usage
+  (:meth:`Plan.finished`);
 * the **outline** is what the Trajectory panel shows when opened: the
   summary calls and every panel no summary hides
   (:meth:`Plan.outline`).  A running task is sent its outline at once;
+  a page in compact mode is sent it without the panels that mode
+  folds away (``compact``: see :meth:`_Layout.fold_compact`), puts
+  an empty panel where each of them stood, and asks for the task
+  again in full when the reader opens its Trajectory line;
 * a **segment** is the panels one summary hides, asked for when the
   reader opens that summary (:meth:`Plan.segment`).
 
@@ -29,11 +34,12 @@ transcript out (``webapp/media/main.js``: ``streamBegin`` /
 (``persistence._scan_task_events``), so that no body leaves the
 database before its panel is opened.
 
-A piece is a list of event positions with three kinds of event of its
+A piece is a list of event positions with four kinds of event of its
 own in between, which the page understands: ``trajectory`` (the stub),
 ``lazy_steps`` (the task's step count, which the page cannot count
-from a piece) and ``lazy_gap`` (what an event left out here did to
-the stream: see :meth:`Plan._piece`).
+from a piece), ``lazy_gap`` (what an event left out here did to
+the stream) and ``lazy_gone`` (the panels a compact outline left out
+here: see :meth:`Plan._piece`).
 
 Laying a transcript out reads a record of every event of it, which
 costs the database what reading the events does.  What a finished
@@ -60,16 +66,20 @@ OUTLINE = -1
 #: Part of what a finished task shows beside its Trajectory panel: its
 #: result cards and suggested follow-up.
 RESULT = -2
-#: Part of the events behind the status row, the Task Info panel and
+#: Part of the events behind the status row, the Task Info line and
 #: the task's own panel: the task's settings, its last usage report
 #: and the files its prompt was sent with (``attachments``).
 STATUS = -3
 #: Part of the events that show nothing: never sent lazily.
 DROPPED = -4
+#: Part of the panels of a running task that compact mode's Trajectory
+#: line stands for (:meth:`_Layout.fold_compact`): left out of its
+#: compact outline, where a ``lazy_gone`` says each of them was made.
+FOLDED = -5
 #: The version of the layout: a first piece kept by another one is laid
 #: out again (:func:`first_piece`).  Raised with every change to what
 #: :func:`plan_transcript` or :meth:`Plan.finished` make of a transcript.
-LAYOUT = 4
+LAYOUT = 5
 
 _STREAM_TYPES = frozenset(persistence.STREAM_EVENT_TYPES)
 #: The banners: one plain panel each.
@@ -230,14 +240,56 @@ _STOP = 2  # ends the reach (a summary, a panel a summary moved, a result card)
 class _Panel:
     """One top-level element of the laid-out transcript."""
 
-    __slots__ = ("events", "kind", "part")
+    __slots__ = ("aside", "events", "kind", "made", "mark", "mover", "part", "pictured", "said")
 
-    def __init__(self, kind: int, part: int) -> None:
+    def __init__(self, kind: int, part: int, made: int) -> None:
         self.kind = kind
         #: The piece its events are sent with.
         self.part = part
+        #: Position of the event that put it on the page.
+        self.made = made
         #: Positions of the events rendered into it.
         self.events: list[int] = []
+        #: Never the current event of compact mode's view (``compactEventAt``
+        #: in main.js): an ``/ask`` answer, a panel a summary moved.
+        self.aside = False
+        #: A typed message: the position of the event its text is read
+        #: from (the prompt, or the last ``steer_edited``); else -1.
+        self.said = -1
+        #: The panel of the ``summary`` call that moved it below itself.
+        self.mover: _Panel | None = None
+        #: What the page tells the panel by where it does not show it:
+        #: ``a`` the answer to an ``/ask`` question, ``q`` the panel of
+        #: an ``ask_user_question`` call; else empty.
+        self.mark = ""
+        #: It shows a picture of a tool result (``appendResultImages`` in
+        #: main.js): one of those the Artifacts line of the page shows.
+        self.pictured = False
+
+    def letter(self) -> str:
+        """What a ``lazy_gone`` calls the panel: all the page asks of a panel it does not hold.
+
+        By what the next ``summary`` call does with it: ``p`` is a
+        panel the summary folds, ``k`` one it leaves out and moves
+        below itself, as it does ``u`` a typed message, ``a`` the
+        answer to an ``/ask`` question (never the current event of
+        compact mode's view) and ``q`` the panel of an answered
+        ``ask_user_question`` call (the last question of a transcript
+        says whether the tab still answers one).  The others end its
+        reach: ``s`` the panel of a ``summary`` call, and ``m``,
+        ``U``, ``A`` and ``Q`` a panel of each kind that a summary
+        moved.  One moved by a summary that is sent is named as made:
+        the page moves it when it lays that summary out.
+        """
+        moved = self.mover is not None and self.mover.part == FOLDED
+        kept = "u" if self.said >= 0 else self.mark
+        if kept:
+            return kept.upper() if moved else kept
+        if moved:
+            return "m"
+        if self.mover is not None or self.kind == _KEPT:
+            return "k"
+        return "s" if self.kind == _STOP else "p"
 
 
 class _Layout:
@@ -268,29 +320,40 @@ class _Layout:
         self.early: dict[str, list[_Panel]] = {"prompt": [], "system_prompt": []}
         #: The panel of each message typed into the run, by the ids it was sent under.
         self.typed: dict[str, _Panel] = {}
+        #: The panels of the typed messages no ``steer_settled`` has named yet.
+        self.waiting: list[_Panel] = []
+        #: Each event that settled or edited several messages at once: its
+        #: position and their panels.
+        self.grouped: list[tuple[int, list[_Panel]]] = []
+        #: Each answered ``ask_user_question``: its panel and the panel of the answer.
+        self.asked: list[tuple[_Panel, _Panel]] = []
+        #: The panels of the ``ask_user_question`` calls no result has answered.
+        self.unanswered: list[_Panel] = []
         #: Each ``summary`` call, in order: its position and whether it folded a panel.
         self.summary_at: list[int] = []
         self.folded: list[bool] = []
         #: Position of each tool result that opened a Thinking panel, and the panel.
         self.births: dict[int, _Panel] = {}
-        #: Positions of the tool results that found words in the Thinking panel.
-        self.sealed: set[int] = set()
+        #: Position of each tool result that found words in the Thinking panel, and the panel.
+        self.sealed: dict[int, _Panel] = {}
         #: Positions of the ``task_settings`` and ``attachments`` events and of the
         #: last ``usage_info``.
         self.settings: list[int] = []
         self.usage = -1
+        #: The panel of the newest answer to an ``/ask`` question.
+        self.answer: _Panel | None = None
 
     def add(self, position: int, kind: int = _PLAIN, part: int = OUTLINE) -> _Panel:
         """Append a top-level panel made by the event at *position*."""
-        panel = _Panel(kind, part)
+        panel = _Panel(kind, part, position)
         panel.events.append(position)
         self.panels.append(panel)
         self.top.append(panel)
         return panel
 
-    def open_thoughts(self, provisional: bool) -> _Panel:
-        """``streamOpenThoughts``: a Thinking panel takes the stream's words from here on."""
-        panel = _Panel(_PLAIN, OUTLINE)
+    def open_thoughts(self, position: int, provisional: bool) -> _Panel:
+        """``streamOpenThoughts``: the event at *position* opens a Thinking panel for the stream."""
+        panel = _Panel(_PLAIN, OUTLINE, position)
         self.panels.append(panel)
         self.top.append(panel)
         self.llm = panel
@@ -320,7 +383,7 @@ class _Layout:
                 self.pending = False
             elif self.pending or self.steps == 0:
                 self.steps += 1
-                self.open_thoughts(provisional=False)
+                self.open_thoughts(position, provisional=False)
         if self.llm is not None:
             self.llm.events.append(position)
 
@@ -333,8 +396,12 @@ class _Layout:
             self.tool = self.add(position, _STOP)
             self.summary_at.append(position)
             self.summarize()
+        elif light.name == "ask_user_question":
+            self.tool = self.add(position, _KEPT)
+            self.tool.mark = "q"
+            self.unanswered.append(self.tool)
         else:
-            self.tool = self.add(position, _KEPT if light.name == "ask_user_question" else _PLAIN)
+            self.tool = self.add(position)
 
     def summarize(self) -> None:
         """Fold the panels above the summary just added, back to where its reach ends."""
@@ -346,6 +413,8 @@ class _Layout:
             panel = self.top[reach]
             if panel.kind == _KEPT:
                 panel.kind = _STOP
+                panel.aside = True
+                panel.mover = self.top[-1]
                 kept.append(panel)
             else:
                 panel.part = seg
@@ -361,7 +430,7 @@ class _Layout:
         if thinking:
             if self.llm is not None and not self.provisional:
                 # The words end here as at a tool call (``streamBegin``).
-                self.sealed.add(position)
+                self.sealed[position] = self.llm
                 self.llm = None
             self.pending = True
         had_bash, self.bash = self.bash, False
@@ -373,13 +442,18 @@ class _Layout:
             if light.is_error:
                 pass
             elif self.tool_name == "ask_user_question" and not had_bash:
-                answer = _Panel(_KEPT, OUTLINE)
+                answer = _Panel(_KEPT, OUTLINE, position)
                 self.panels.append(answer)
                 self.top.append(answer)
-            elif light.media and self.tool.kind == _PLAIN:
-                self.tool.kind = _KEPT
+                self.asked.append((self.tool, answer))
+                if self.tool in self.unanswered:
+                    self.unanswered.remove(self.tool)
+            elif light.media:
+                self.tool.pictured = True
+                if self.tool.kind == _PLAIN:
+                    self.tool.kind = _KEPT
         if thinking and self.llm is None:
-            self.births[position] = self.open_thoughts(provisional=True)
+            self.births[position] = self.open_thoughts(position, provisional=True)
 
     def system_output(self, position: int, light: Light) -> None:
         """Tool output: into the running command's panel, else a line of its own."""
@@ -398,7 +472,10 @@ class _Layout:
         """A prompt: a user message when typed into the run, else a Prompt panel."""
         pending = self.early[light.type]
         if light.steer:
-            self.typed.update(dict.fromkeys(light.ids, self.add(position, _KEPT)))
+            panel = self.add(position, _KEPT)
+            panel.said = position
+            self.typed.update(dict.fromkeys(light.ids, panel))
+            self.waiting.append(panel)
         elif not light.early and pending:
             pending.pop().events.append(position)
         else:
@@ -414,12 +491,22 @@ class _Layout:
         deleted leaves the page: neither it nor the event is sent.
 
         A ``steer_edited`` is sent the same way, with the panel of the
-        message it gives a new text (``editSteerText``).
+        message it gives a new text (``editSteerText``).  An event
+        that names several messages is sent with the first of them;
+        a compact outline that leaves that one out sends it with
+        another (:meth:`fold_compact`).
         """
         named = [self.typed[name] for name in light.ids if name in self.typed]
+        if light.type == "steer_settled":
+            self.waiting = [panel for panel in self.waiting if panel not in named]
+        else:
+            for panel in named:
+                panel.said = position
         if not light.deleted:
             if named:
                 named[0].events.append(position)
+            if len(named) > 1:
+                self.grouped.append((position, named))
             return
         for panel in named:
             if panel.part != DROPPED:
@@ -461,11 +548,74 @@ class _Layout:
         elif kind == "followup_suggestion":
             self.add(position, _STOP, RESULT)
         elif kind == "ask_answer":
-            self.add(position, _KEPT)
+            self.answer = self.add(position, _KEPT)
+            self.answer.aside = True
+            self.answer.mark = "a"
         elif kind in ("steer_settled", "steer_edited"):
             self.settle(position, light)
         elif kind in _BANNER_TYPES or (kind == "autocommit_done" and not light.quiet):
             self.add(position)
+
+    def fold_compact(self) -> dict[int, tuple[str, tuple[int, ...]]]:
+        """Fold the panels of the running task that compact mode's Trajectory line stands for.
+
+        Of a running task the page in compact mode shows the current
+        event and the one before it (``compactEventAt`` in main.js:
+        no ``/ask`` answer, waiting message or panel a summary
+        moved), the panels the stream still writes into, the newest
+        answer, the messages that wait for the agent and the
+        questions no result has answered, which the daemon may ask
+        again after the replay (``compactKeeps``, ``compactEmpty``).
+        A panel that shows a picture of a tool result is sent too,
+        though the page folds it: the Artifacts line of the page shows
+        the pictures its transcript holds (``taskPictures``), each
+        fetched only when it comes into view (``_lazy_replay_images``
+        in server.py).
+        Every other panel of the outline becomes
+        part of :data:`FOLDED` and is not sent: the page puts an
+        empty panel where it was made, which counts as the panel did
+        and which the next ``summary`` call folds or moves as it
+        would the panel (:meth:`_Panel.letter`).  Sending one panel
+        more than the page shows costs nothing, since the page folds
+        it itself: a question is sent with the panel of its answer,
+        which the page makes of the question's result, and so is a
+        Thinking panel that a tool result ended, which the page ends
+        there only when it holds the panel's words.
+
+        A settlement or an edit of several messages is sent with one
+        of them that is sent (:meth:`settle`).
+
+        Returns:
+            Position of each event that made panels now folded ->
+            their letters in the order made, and where the text of
+            each typed message among them is read (:attr:`Plan.gone`).
+        """
+        events = [
+            panel for panel in self.top
+            if panel.part == OUTLINE and not panel.aside and panel not in self.waiting
+        ]
+        shown = [*events[-2:], *self.waiting, *self.early["prompt"], *self.early["system_prompt"]]
+        shown += [panel for panel in (self.llm, self.tool, self.answer) if panel is not None]
+        shown += self.unanswered
+        shown += [question for question, answer in self.asked if answer in shown]
+        shown += [answer for question, answer in self.asked if question in shown]
+        shown += self.sealed.values()
+        shown += [panel for panel in self.top if panel.pictured]
+        for panel in self.top:
+            if panel.part == OUTLINE and panel not in shown:
+                panel.part = FOLDED
+        for position, named in self.grouped:
+            sent = [panel for panel in named if panel.part == OUTLINE]
+            if named[0].part == FOLDED and sent:
+                named[0].events.remove(position)
+                sent[0].events.append(position)
+        gone: dict[int, tuple[str, tuple[int, ...]]] = {}
+        for panel in self.panels:
+            if panel.part == FOLDED:
+                kinds, steers = gone.get(panel.made, ("", ()))
+                said = (panel.said,) if panel.said >= 0 else ()
+                gone[panel.made] = (kinds + panel.letter(), steers + said)
+        return gone
 
 
 #: A piece of a transcript: event positions, and the piece's own events between them.
@@ -476,14 +626,32 @@ def _leave_out(run: list[dict[str, Any]], of: str, ts: object = None) -> None:
     """Add to *run* the stand-in of a left-out event of type *of* (at *ts*, when it has a time).
 
     Two of a kind in a row do to the page what the first does, so the
-    second is not added.
+    second is not added; a ``lazy_gone`` between them changes nothing,
+    its panels being no part of the stream.
     """
-    if run and run[-1]["of"] == of:
+    last = next((item for item in reversed(run) if item["type"] == "lazy_gap"), None)
+    if last is not None and last["of"] == of:
         return
     gap: dict[str, Any] = {"type": "lazy_gap", "of": of}
     if ts is not None:
         gap["ts"] = ts
     run.append(gap)
+
+
+def _gone(run: list[dict[str, Any]], kinds: str, steers: tuple[int, ...]) -> None:
+    """Add to *run* the stand-in of the panels a compact outline left out, made here.
+
+    Args:
+        run: The stand-ins since the last event sent.  Panels made
+            with nothing of the stream in between share the
+            ``lazy_gone`` that ends it.
+        kinds: A letter for each panel, in the order made (:meth:`_Panel.letter`).
+        steers: Where the text of each typed message among them is read.
+    """
+    if not (run and run[-1]["type"] == "lazy_gone"):
+        run.append({"type": "lazy_gone", "kinds": "", "steers": []})
+    run[-1]["kinds"] += kinds
+    run[-1]["steers"] += steers
 
 
 class Plan(NamedTuple):
@@ -500,10 +668,16 @@ class Plan(NamedTuple):
     summaries: dict[int, int]
     #: How many panels the Trajectory panel of the finished task holds.
     panels: int
+    #: How many of them show a picture of a tool result (``_Panel.pictured``).
+    pictured: int
     #: The task's step count, as the page counts it over the whole transcript.
     steps: int
     #: The Trajectory panel stands below the result cards made up to this position.
     stub_after: int
+    #: Position of each event that made panels a compact outline leaves out -> their
+    #: letters, and where the text of each typed message among them is read
+    #: (:meth:`_Layout.fold_compact`).  Empty for a plan that is not compact.
+    gone: dict[int, tuple[str, tuple[int, ...]]]
 
     def messages(self) -> list[int]:
         """The messages the user typed into the task while it ran, but for those deleted."""
@@ -529,6 +703,10 @@ class Plan(NamedTuple):
                 "count": self.panels,
                 "lazy": {"taskId": task_id, "upto": upto},
             }
+            if self.pictured:
+                # The page's Artifacts line stands for the pictures of a
+                # panel not opened yet (``heldPictures`` in main.js).
+                stub["pictured"] = self.pictured
             below = (
                 i
                 for i, at in enumerate(piece)
@@ -540,6 +718,10 @@ class Plan(NamedTuple):
 
     def outline(self, live: bool) -> Piece:
         """The panels no summary folded.
+
+        A compact plan's outline leaves out the panels that plan
+        folded too, and says where each was made (``lazy_gone``: see
+        :meth:`_piece`).
 
         Args:
             live: The task is running: its outline is its whole replay,
@@ -576,12 +758,22 @@ class Plan(NamedTuple):
         outline's).  The page withdraws the panel at the next tool
         call or result card, sent or stood in for; when the piece ends
         first, a tool call's stand-in ends it.
+
+        The outline of a compact plan leaves out the panels that plan
+        folded too (:data:`FOLDED`), and the page puts an empty panel
+        where each was made.  A ``lazy_gone`` stands there for them:
+        ``kinds`` has a letter for each (:meth:`_Panel.letter`) and
+        ``steers`` the position of the event each typed message among
+        them reads its text from.  It is one of the stand-ins, in
+        their order: a tool result's stand-in opens a Thinking panel,
+        and a panel made after that result stands below it.
         """
         piece: Piece = []
         # The stand-ins of the events left out since the last one sent.
         run: list[dict[str, Any]] = []
         # A Thinking panel of another piece is open on the page.
         stray = False
+        gone = self.gone if part == OUTLINE else {}
         for position, light in enumerate(self.lights):
             if light.type in ("tool_call", "result"):
                 stray = False
@@ -591,11 +783,15 @@ class Plan(NamedTuple):
                 piece.append(position)
                 born = self.births.get(position)
                 stray = stray or (born is not None and born not in wanted)
+                if position in gone:  # the Thinking panel this result opened
+                    _gone(run, *gone[position])
                 continue
             if light.type == "tool_call" or position in self.sealed:
                 _leave_out(run, "tool_call", light.ts)
             if self.parts[position] == RESULT:
                 _leave_out(run, "result" if light.type == "result" else "stop")
+            if position in gone:
+                _gone(run, *gone[position])
             if self.births.get(position) == part:
                 _leave_out(run, "tool_result", light.ts)
         if stray:
@@ -610,11 +806,18 @@ class Plan(NamedTuple):
         return counts
 
 
-def plan_transcript(lights: list[Light]) -> Plan:
-    """Lay *lights* out as the chat page does and say which piece each event is sent with."""
+def plan_transcript(lights: list[Light], compact: bool = False) -> Plan:
+    """Lay *lights* out as the chat page does and say which piece each event is sent with.
+
+    Args:
+        lights: The transcript's events.
+        compact: Lay out a running task as compact mode shows it: the
+            panels its Trajectory line stands for are :data:`FOLDED`.
+    """
     layout = _Layout()
     for position, light in enumerate(lights):
         layout.feed(position, light)
+    gone = layout.fold_compact() if compact else {}
     parts = [DROPPED] * len(lights)
     for panel in layout.panels:
         for position in panel.events:
@@ -631,20 +834,22 @@ def plan_transcript(lights: list[Light]) -> Plan:
         lights=lights,
         parts=parts,
         births={at: panel.part for at, panel in layout.births.items() if panel.part != DROPPED},
-        sealed=layout.sealed,
+        sealed=set(layout.sealed),
         summaries={at: seg for seg, at in enumerate(layout.summary_at) if layout.folded[seg]},
         panels=len(held),
+        pictured=sum(layout.top[i].pictured for i in held),
         steps=layout.steps,
         stub_after=max((at for panel in above for at in panel.events), default=-1),
+        gone=gone,
     )
 
 
 class Recorded:
     """A running task's transcript: the display events of the printer's recording."""
 
-    def __init__(self, events: list[dict[str, Any]]) -> None:
+    def __init__(self, events: list[dict[str, Any]], compact: bool = False) -> None:
         self.events = events
-        self.plan = plan_transcript([light_from_event(ev) for ev in events])
+        self.plan = plan_transcript([light_from_event(ev) for ev in events], compact)
 
     def load(self, positions: list[int]) -> dict[int, dict[str, Any]]:
         """The events at *positions*."""
@@ -724,7 +929,7 @@ def _keep_scanned(stored: Stored) -> None:
 
 
 def transcript(
-    task_id: str, recorded: list[dict[str, Any]], upto: int | None = None,
+    task_id: str, recorded: list[dict[str, Any]], upto: int | None = None, compact: bool = False,
 ) -> Recorded | Stored:
     """Where *task_id*'s transcript is read, with its layout (``plan``).
 
@@ -742,9 +947,11 @@ def transcript(
             task; empty when the printer keeps none.
         upto: The ``seq`` of the last stored event to read; ``None``
             for the transcript as it is now.
+        compact: Lay a recording out as compact mode shows it
+            (:func:`plan_transcript`).
     """
     if recorded and upto is None:
-        return Recorded(recorded)
+        return Recorded(recorded, compact)
     return _stored(task_id, persistence._task_events_stamp(task_id, upto))
 
 

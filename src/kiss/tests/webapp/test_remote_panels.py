@@ -19,7 +19,9 @@ rows, settings, modals), never the panels.
   Chromium, on a desktop and a phone-sized viewport; every probed panel
   must be present, the task panel must stay the user's bubble against
   the chat column's right edge (as wide as its text, at most 85% of the
-  column) and the event panels must run the column's full width.  An
+  column) and the event panels must run the column's full width.  The
+  bubble and its copy held at the chat's top edge (``.sticky-task``)
+  draw one hairline, 1px of the panel border colour.  An
   open panel's card starts under its header, also under one that wraps
   (a long tool name, the question of an /ask answer).  The
   phone page is a touch screen: a panel's Copy button, hidden until
@@ -350,12 +352,15 @@ _PROBE_STYLES_JS = (
   const padLeft = parseFloat(getComputedStyle(out).paddingLeft);
   const padRight = parseFloat(getComputedStyle(out).paddingRight);
   const contentWidth = outRect.width - padLeft - padRight;
-  // The width the task's text takes on one line, with its own padding.
+  // The width the task's text takes on one line, with its own padding
+  // and the bubble's hairline border on both sides.
   const textRange = document.createRange();
   textRange.selectNodeContents(tpTextEl);
   tpTextEl.style.whiteSpace = 'pre';
+  const tpStyle = getComputedStyle(tp);
   const textWidth = textRange.getBoundingClientRect().width +
-    parseFloat(tpText.paddingLeft) + parseFloat(tpText.paddingRight);
+    parseFloat(tpText.paddingLeft) + parseFloat(tpText.paddingRight) +
+    parseFloat(tpStyle.borderLeftWidth) + parseFloat(tpStyle.borderRightWidth);
   tpTextEl.style.whiteSpace = '';
   // Folded state: toggle, measure, restore (probes run after the
   // screenshot, so the toggle never shows up in it).
@@ -380,9 +385,25 @@ _PROBE_STYLES_JS = (
       wrapped: headerRect.height > 1.5 * parseFloat(headerStyle.lineHeight),
     };
   });
+  // The hairline round the user's bubble and round its copy held at
+  // the chat's top edge (.sticky-task, on screen: the transcript is
+  // scrolled past the panel), beside a box with a line of the panel
+  // border colour on its four sides.
+  const border = el => {
+    const cs = getComputedStyle(el);
+    return [cs.borderWidth, cs.borderStyle, cs.borderColor, cs.outlineStyle];
+  };
+  const line = document.createElement('div');
+  line.style.border = '1px solid var(--border)';
+  document.body.appendChild(line);
+  const hairline = border(line);
+  line.remove();
   return {
     styles,
     cards,
+    hairline,
+    taskPanelBorder: border(tp),
+    stickyTaskBorder: border(document.querySelector('.sticky-task')),
     taskPanelCollapsedTextDisplay: collapsedTextDisplay,
     taskPanelTextMaxHeight: tpText.maxHeight,
     taskPanelCopyOpacity: getComputedStyle(tp.querySelector('.panel-copy-btn')).opacity,
@@ -529,6 +550,9 @@ def _capture_page(
     count = page.evaluate(_INJECT_PAGE_JS)
     assert count >= 16, "transcript injection failed"
     page.wait_for_selector(".rc", state="attached")
+    # The chat followed the transcript past its task panel: the panel's
+    # copy stands at the chat's top edge.
+    page.wait_for_selector(".sticky-task", state="visible")
     page.screenshot(path=str(screenshot), full_page=False)
     probes: dict[str, Any] = page.evaluate(_PROBE_STYLES_JS)
     return probes
@@ -578,6 +602,12 @@ def _assert_probes(probes: dict[str, Any], label: str) -> None:
     assert abs(float(probes["taskPanelGapRight"])) <= 1, (
         f"[{label}] the task panel sits against the chat column's right edge "
         f"({probes['taskPanelGapRight']:.1f}px off)"
+    )
+    # main.css: the bubble and its copy at the chat's top edge draw one
+    # hairline, 1px of the panel border colour, and no outline.
+    assert probes["taskPanelBorder"] == probes["stickyTaskBorder"] == probes["hairline"], (
+        f"[{label}] the task panel and its sticky copy draw the 1px hairline: "
+        f"{probes['taskPanelBorder']}, {probes['stickyTaskBorder']}, {probes['hairline']}"
     )
     # Every other event runs the column's full width from its left edge.
     assert abs(float(probes["eventWidthShare"]) - 1) <= 0.01, (

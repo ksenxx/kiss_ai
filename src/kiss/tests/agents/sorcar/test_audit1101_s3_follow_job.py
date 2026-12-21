@@ -354,3 +354,23 @@ def test_a_command_that_deletes_its_log_before_the_wait_reads_it_is_reported(
     assert hook.deleted_first, "the wait began before the command had deleted its log"
     assert out == "deleted\n", out
     assert after.exists() and not tools._jobs
+
+
+# --- Audit 2026-12-19: the wait sees the command's exit as it happens -----------
+
+
+def test_a_command_that_ends_at_once_does_not_wait_out_a_poll(tmp_path: Path) -> None:
+    """A foreground call returns when its command has ended, not at the wait's next look.
+
+    The wait slept 0.2 s whenever the log had nothing new, so every call took a multiple
+    of that: ``true`` 0.2 s, a command of 0.25 s 0.4 s (six in ten Bash calls of the
+    trajectories of 2026-12-05..19 lasted between 0.20 and 0.25 s).  The fastest of five
+    calls is rated: a busy machine makes a call slower, never faster than the poll was.
+    """
+    tools = UsefulTools(work_dir=str(tmp_path))
+    took = []
+    for _ in range(5):
+        before = time.monotonic()
+        assert tools.Bash("echo done", "an instant command") == "done\n"
+        took.append(time.monotonic() - before)
+    assert min(took) < 0.15, took

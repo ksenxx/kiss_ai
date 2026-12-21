@@ -804,6 +804,37 @@ def _partial_result_html(
     return "".join(parts)
 
 
+class _SessionAgent(KISSAgent):
+    """The agent of one session of a task: a session's executor, or the summarizer.
+
+    Its budget is what the task's budget leaves it, worked out at every
+    limit check from the task's budget as it is then
+    (:meth:`RelentlessAgent.set_max_budget` may have changed it since
+    the session started).  The ``max_budget`` its run is given is that
+    allowance at the start, which its trajectory file and step log show.
+    """
+
+    def __init__(
+        self, name: str, task: RelentlessAgent, banked: float, floor: float = 0.0,
+    ) -> None:
+        """Initialize the agent of a session of *task*.
+
+        Args:
+            name: The name identifier for the agent.
+            task: The agent whose task the session belongs to.
+            banked: What the task had spent (USD) when the session started.
+            floor: The least budget (USD) the session gets.
+        """
+        super().__init__(name)
+        self._task = task
+        self._banked = banked
+        self._floor = floor
+
+    def _budget_cap(self) -> float:
+        """Return what the task's budget leaves this session now (USD)."""
+        return max(self._floor, self._task.max_budget - self._banked)
+
+
 class RelentlessAgent(Base):
     """Base agent with auto-continuation for long tasks."""
 
@@ -891,7 +922,7 @@ class RelentlessAgent(Base):
 
         self.max_sub_sessions = max_sub_sessions if max_sub_sessions is not None else 10000
         self.max_steps = max_steps if max_steps is not None else 10000
-        self.max_budget = max_budget if max_budget is not None else DEFAULT_MAX_BUDGET
+        self._begin_run_budget(max_budget)
         self.model_name = model_name if model_name is not None else DEFAULT_MODEL_NAME
         self.verbose = verbose
         # One atomic ledger swap resets the three counters AND the
@@ -1115,6 +1146,48 @@ class RelentlessAgent(Base):
         which could otherwise interleave with a racing attribution.
         """
         self._usage_ledger = _UsageLedger()
+
+    def _begin_run_budget(self, max_budget: float | None) -> None:
+        """Take the run's budget (USD); called by :meth:`_reset` at run start.
+
+        ``ChatSorcarAgent`` keeps the budget instead when its ``run``
+        made the call: that ``run`` takes the budget earlier, before the
+        task's row exists, :meth:`set_max_budget` may have changed it
+        since, and a second assignment here would undo the change.
+
+        Args:
+            max_budget: The run's ``max_budget`` argument; ``None`` is
+                :data:`DEFAULT_MAX_BUDGET`.
+        """
+        self.max_budget = max_budget if max_budget is not None else DEFAULT_MAX_BUDGET
+
+    def set_max_budget(self, max_budget: float) -> bool:
+        """Make *max_budget* (USD) the budget of the task this agent is running.
+
+        Called from another thread than the agent's while the task runs
+        (the daemon's ``setTaskBudget`` command).  The budget is this one
+        attribute and nothing copies it: the task's limit check
+        (:meth:`_check_total_budget`), the ``Budget:`` line
+        (:meth:`_budget_status`), the running session's own cap and the
+        summarizer's (:class:`_SessionAgent`), the next session's
+        allowance (:meth:`perform_task`) and a later sub-agent's share
+        each read it when they need it.  So the change holds from the
+        next limit check to the end of the task, whichever session is
+        starting or running when it lands, and a budget below what the
+        task has spent ends the task at that check as any exhausted
+        budget does.
+
+        Args:
+            max_budget: The new budget, a positive finite number.
+
+        Returns:
+            Whether the budget was changed.  Always ``True`` here; a
+            subclass that knows whether its task runs
+            (``ChatSorcarAgent``) returns ``False`` when none does, and
+            changes nothing.
+        """
+        self.max_budget = max_budget
+        return True
 
     def _begin_run_usage_epoch(self) -> None:
         """Start the run's usage epoch; called by :meth:`_reset` at run start.
@@ -1458,7 +1531,7 @@ class RelentlessAgent(Base):
             self.max_steps,
             self.max_budget,
             os.getpid(),
-            self.task_description[:200],
+            user_context.log_text(self.task_description),
         )
         # A ``finish`` among *tools* (a SEA's, taking more arguments)
         # replaces the built-in one, in its first slot.
@@ -1500,7 +1573,7 @@ class RelentlessAgent(Base):
                 tokens_banked,
                 steps_banked,
             )
-            executor = KISSAgent(f"{self.name} Session-{session}")
+            executor = _SessionAgent(f"{self.name} Session-{session}", self, budget_banked)
             executor.pre_step_hook = self.pre_step_hook
             executor.tool_call_guard = self.tool_call_guard
             executor.helper_charge_hook = self.helper_charge_hook
@@ -1777,13 +1850,14 @@ class RelentlessAgent(Base):
             # before calling here, so the remaining budget is a plain
             # subtraction — subtracting ``executor.budget_used`` again
             # would double-count it.
-            summarizer_budget = max(0.01, self.max_budget - self.budget_used)
+            banked = self.budget_used
+            summarizer_budget = max(0.01, self.max_budget - banked)
             # The summarizer prints through the task's printer, whose
             # offsets still exclude the failed session just banked; its
             # usage events would show the task's cost dropping by that
             # session's spend until the next session re-bases them.
             self._set_printer_offsets()
-            summarizer_agent = KISSAgent(f"{self.name} Summarizer")
+            summarizer_agent = _SessionAgent(f"{self.name} Summarizer", self, banked, 0.01)
             # The task's live session while it runs, like a session
             # executor: the task-wide budget check sees spend a
             # sub-agent attributes to the task meanwhile (not just the

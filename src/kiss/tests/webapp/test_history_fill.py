@@ -12,7 +12,11 @@ in more rows with no "Loading..." row in sight, a refresh asks once
 for every row the list holds, the rows of a refresh that come in two
 pages replace the list's when both are in, and a list the user scrolls
 asks for its next rows while less than a panel's height of tasks is left
-under the view.
+under the view.  The list also stays where the user scrolled it: a
+refresh, or the task on screen starting to run, does not bring it back
+to that task's row while the user is at the list.  Once the user is
+elsewhere it goes to the row of the task on screen, also when that row
+only arrives with the next refresh.
 """
 
 from __future__ import annotations
@@ -50,6 +54,31 @@ _SCROLL_JS = """async () => {
   list.scrollTop = list.scrollHeight - 1.5 * list.clientHeight;
   await heard;
 }"""
+
+
+# Where the list stands, and whether the chat of the task on screen has
+# its header in the list's box.
+_PLACE_JS = """() => {
+  const list = document.getElementById('history-list');
+  const box = list.getBoundingClientRect();
+  const chat = list.querySelector('.history-active-chat');
+  const head = chat && chat.querySelector('.history-chat-header').getBoundingClientRect();
+  return {
+    top: list.scrollTop,
+    chat: chat ? chat.querySelector('.history-chat-title').textContent : null,
+    running: !!chat && chat.classList.contains('history-active-running'),
+    inView: !!head && head.bottom > box.top && head.top < box.bottom,
+    titles: Array.from(list.querySelectorAll('.history-chat-title'), t => t.textContent),
+  };
+}"""
+
+# The tab on screen shows task *index* of the chat "chat-<index>".
+_SHOW_TASK_JS = """index => window.__post({
+  type: 'task_settings',
+  tabId: window._testApi.getActiveTabId(),
+  taskId: String(index),
+  settings: {model: 'm', chat_id: 'chat-' + index, task_id: index, start_ts: 1},
+})"""
 
 
 def _rows(first: int, count: int, cron: bool) -> list[dict[str, Any]]:
@@ -134,5 +163,79 @@ def test_a_docked_panel_fills_without_a_loading_row_and_refreshes_in_one_request
             })
             assert (state["rows"], state["loader"]) == (100 + limit + more, False)
             assert len(state["asks"]) == 7 and state["under"] >= 1, state
+        finally:
+            browser.close()
+
+
+def test_the_list_stays_where_the_user_scrolled_it() -> None:
+    """A refresh and a run leave a list the user is scrolling alone; elsewhere, it follows."""
+    rows = _rows(0, 50, cron=False)
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            _context, page = _open_remote_page(browser, 1200, 700)
+            state: dict[str, Any] = page.evaluate(_STATE_JS)
+            page_of = {"type": "history", "generation": state["generation"]}
+            state = _deliver(page, {**page_of, "sessions": rows, "offset": 0, "limit": 50})
+            assert (state["rows"], state["filled"]) == (50, True)
+
+            # The tab on screen shows the task of a chat at the list's top.
+            page.evaluate(_SHOW_TASK_JS, 2)
+            place: dict[str, Any] = page.evaluate(_PLACE_JS)
+            assert (place["chat"], place["inView"], place["top"]) == ("task 2", True, 0)
+
+            # The user wheels the list down: that chat leaves the view.
+            box = page.locator("#history-list").bounding_box()
+            assert box is not None
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page.mouse.wheel(0, 400)
+            page.wait_for_function("() => document.getElementById('history-list').scrollTop >= 400")
+            left: dict[str, Any] = page.evaluate(_PLACE_JS)
+            assert left["inView"] is False
+
+            # Task news: the list is asked for again and built again from
+            # the answer (a task has another title), where the user left it.
+            state = _deliver(page, {"type": "tasks_updated"})
+            renamed = [dict(row, title="renamed") if row["task_id"] == 45 else row for row in rows]
+            _deliver(page, {
+                "type": "history", "generation": state["generation"],
+                "sessions": renamed, "offset": 0, "limit": 50,
+            })
+            place = page.evaluate(_PLACE_JS)
+            assert "renamed" in place["titles"] and "task 45" not in place["titles"]
+            assert (place["top"], place["inView"]) == (left["top"], False), place
+
+            # The task on screen starts to run: its chat takes the running
+            # mark, and the list stays with the user.
+            page.evaluate(
+                "() => window.__post({type: 'status', running: true,"
+                " tabId: window._testApi.getActiveTabId()})"
+            )
+            place = page.evaluate(_PLACE_JS)
+            assert (place["chat"], place["running"]) == ("task 2", True)
+            assert place["top"] >= left["top"] and place["inView"] is False, place
+
+            # The user turns to the composer: the list follows the task
+            # on screen again, here to a chat under the rows in view.
+            page.click("#task-input")
+            page.evaluate(_SHOW_TASK_JS, 40)
+            page.wait_for_function(f"() => ({_PLACE_JS})().inView")
+            place = page.evaluate(_PLACE_JS)
+            assert place["chat"] == "task 40" and place["top"] > left["top"], place
+
+            # A task of a chat the list does not hold yet comes on screen:
+            # its row arrives with the refresh, at the top of the list, and
+            # the list goes to it.
+            page.evaluate(_SHOW_TASK_JS, 1000)
+            state = _deliver(page, {"type": "tasks_updated"})
+            limit = state["asks"][-1][1]
+            new = dict(rows[0], id="chat-1000", task_id=1000, title="new task",
+                       timestamp=1_700_000_001)
+            _deliver(page, {
+                "type": "history", "generation": state["generation"],
+                "sessions": ([new] + renamed)[:limit], "offset": 0, "limit": limit,
+            })
+            place = page.evaluate(_PLACE_JS)
+            assert (place["chat"], place["inView"], place["top"]) == ("new task", True, 0), place
         finally:
             browser.close()

@@ -10,6 +10,9 @@ the two binaries (``OFFICE_BIN_DIR``: a directory holding ``kiss-relay``
 and ``kiss-office``, as the tests of ``singularity/office`` take it) and
 are skipped without them.  The daemon asks the office for one connection
 at a time and for eight in all: an office that does not answer shows it.
+The office also serves KISS Connect, where a user signs the connectors
+in: its token endpoint is one a sign-in may renew at, and a release,
+which has no KISS Connect, says so to the commands of its tab.
 Nothing is mocked.
 
 One branch is not reached: the daemon's thread for an ``officeOpen`` that
@@ -28,6 +31,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -38,9 +42,11 @@ from urllib.parse import urlsplit
 import pytest
 from websockets.asyncio.client import ClientConnection, connect
 
+from kiss.agents.third_party_agents.muse_auth._common import valid_token_endpoint
+from kiss.core import singularity
 from kiss.core.config import machine_home
 from kiss.core.utils import atomic_write_text
-from kiss.server.office import _pin, pins_path
+from kiss.server.office import _pin, is_connect_token_endpoint, pins_path
 from kiss.tests.server.conftest import no_verify_ssl
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_explorer_scm_commands import (
@@ -56,10 +62,43 @@ from kiss.tests.webapp.test_workspace_sections import _show_view
 BIN = os.environ.get("OFFICE_BIN_DIR", "")
 WEB = Path(__file__).resolve().parents[4] / "singularity" / "office" / "web"
 USER = "ada@example.com"
-SANDBOX = "allow-scripts allow-same-origin allow-downloads allow-popups allow-forms allow-modals"
+SANDBOX = (
+    "allow-scripts allow-same-origin allow-downloads allow-popups allow-forms allow-modals "
+    "allow-presentation"
+)
+ALLOW = "clipboard-write; fullscreen; camera; microphone; screen-wake-lock"
 COPY = "navigator.clipboard.writeText('copied').then(() => 'written', (error) => error.message)"
 OPEN = json.dumps({"type": "officeOpen", "theme": "dark"})
 REFUSAL = ".kiss-notification[data-notification-id='office-open-error']"
+A_RELEASE_IS_ASKED = """
+import json, threading
+from kiss.core import singularity
+from kiss.server.json_printer import JsonPrinter
+from kiss.server.server import AgentServer
+
+
+class Told(JsonPrinter):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def broadcast(self, event):
+        self.events.append(dict(event))
+        super().broadcast(event)
+
+
+assert not singularity.installed()
+printer = Told()
+server = AgentServer(printer=printer)
+server._cmd_connect_open({"type": "connectOpen", "connId": "page-1", "theme": "dark"})
+server._cmd_connect_sync({"type": "connectSync", "connId": "page-2"})
+for thread in threading.enumerate():
+    if thread.name == "connect":
+        thread.join(60)
+told = [event for event in printer.events if event["type"].startswith("connect")]
+print(json.dumps(sorted([event["type"], event["connId"], event["error"]] for event in told)))
+"""
+"""What a daemon without the private package answers to the two commands of the Connect tab."""
 
 
 def _free_port() -> int:
@@ -99,9 +138,15 @@ def _sign_in(login: Path, monkeypatch: pytest.MonkeyPatch, relay: str, token: st
     monkeypatch.delenv("KISS_OFFICE_URL", raising=False)
 
 
-@pytest.fixture
-def office(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, login: Path) -> Iterator[str]:
-    """Sign this machine in to a real relay that fronts a real office; the office's URL."""
+@contextlib.contextmanager
+def office_behind_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, login: Path, *more: str
+) -> Iterator[str]:
+    """Sign this machine in to a real relay that fronts a real office; the office's URL.
+
+    *more* are further arguments of ``kiss-office``: ``--capture`` for an office whose
+    pages may hear the microphone.
+    """
     relay_bin, data = str(Path(BIN) / "kiss-relay"), tmp_path / "relay"
     url, backend = f"http://127.0.0.1:{_free_port()}", f"127.0.0.1:{_free_port()}"
     added = subprocess.run(
@@ -113,7 +158,7 @@ def office(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, login: Path) -> Iter
         "-sni-listen", f"127.0.0.1:{_free_port()}", "-frps-vhost", "", "-data", str(data),
         "-allowed-users", str(data / "none"), "-office", f"http://{backend}",
     ]
-    office_args = ["--listen", backend, "--relay", url, "--data", str(tmp_path / "office")]
+    office_args = ["--listen", backend, "--relay", url, "--data", str(tmp_path / "office"), *more]
     env = {**os.environ, "CLOUDFLARE_DNS_API_TOKEN": "none", "CLOUDFLARE_DNS_ZONE_ID": "none"}
     quiet = subprocess.DEVNULL
     procs = [
@@ -131,6 +176,13 @@ def office(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, login: Path) -> Iter
         for proc in procs:
             proc.terminate()
             proc.wait(10)
+
+
+@pytest.fixture
+def office(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, login: Path) -> Iterator[str]:
+    """Sign this machine in to a real relay that fronts a real office; the office's URL."""
+    with office_behind_relay(tmp_path, monkeypatch, login) as url:
+        yield url
 
 
 def _saving_the_pins(held: dict[str, object]) -> bool:
@@ -153,6 +205,51 @@ def test_keys_of_two_offices_saved_at_once_are_both_kept() -> None:
         assert json.loads(pins_path().read_text()) == pins
     finally:
         pins_path().unlink(missing_ok=True)
+
+
+def test_the_kiss_connect_of_this_machines_office_is_a_token_endpoint(
+    login: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sign-in made at the office's KISS Connect renews there, and at no address like it."""
+    endpoint = "https://relay.example/office/connect/oauth/token"
+    # A machine that is signed in to no tunnel server has no office.
+    assert not is_connect_token_endpoint(endpoint)
+    assert not valid_token_endpoint("github", endpoint)
+    _sign_in(login, monkeypatch, "https://relay.example", "kr_none")
+    for spelled in (endpoint, "HTTPS://RELAY.example:443/office/connect/oauth/token"):
+        assert is_connect_token_endpoint(spelled)
+        assert valid_token_endpoint("github", spelled) and valid_token_endpoint("gmail", spelled)
+    for other in (
+        "https://relay.example/office/oauth/token",
+        "https://relay.example/connect/oauth/token",
+        "https://elsewhere.example/office/connect/oauth/token",
+        "http://relay.example/office/connect/oauth/token",
+    ):
+        assert not is_connect_token_endpoint(other)
+        assert not valid_token_endpoint("github", other), other
+    # The hosts a service pins are endpoints as before.
+    assert valid_token_endpoint("msteams", "https://login.microsoftonline.com/t/x")
+    # An office this machine is told of by its address is the one.
+    monkeypatch.setenv("KISS_OFFICE_URL", "https://files.example/office")
+    assert valid_token_endpoint("github", "https://files.example/office/connect/oauth/token")
+    assert not valid_token_endpoint("github", endpoint)
+
+
+def test_a_release_has_no_kiss_connect_and_says_so(tmp_path: Path) -> None:
+    """Without the private package the commands of the Connect tab are answered with why not."""
+    env = {
+        **os.environ, "KISS_SINGULARITY": "0", "KISS_HOME": str(tmp_path),
+        "PYTHONPATH": str(Path(singularity.__file__).parents[2]),
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", A_RELEASE_IS_ASKED], env=env, capture_output=True, text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr
+    why = "This installation has no KISS Connect."
+    assert json.loads(done.stdout.splitlines()[-1]) == [
+        ["connectLink", "page-1", why], ["connectSynced", "page-2", why],
+    ]
 
 
 def test_office_button_without_a_sign_in_says_why(browser, harness: ExplorerHarness) -> None:  # noqa: F811
@@ -181,10 +278,12 @@ def test_office_button_opens_the_office_in_a_sandboxed_frame(
         frame.wait_for(state="visible", timeout=30000)
         assert "Office" in page.locator("#content-tab-list .active").inner_text()
         assert frame.get_attribute("sandbox") == SANDBOX
-        assert frame.get_attribute("allow") == "clipboard-write"
+        assert frame.get_attribute("allow") == ALLOW
         assert frame.get_attribute("referrerpolicy") == "no-referrer"
+        # The daemon's link, and the nonce of the AI bridge the page adds (test_office_ai.py).
         link = re.escape(office) + r"/#t=[\w-]+&k=[0-9a-f]{96}&theme="
-        assert re.fullmatch(link + ("light" if light else "dark"), frame.get_attribute("src") or "")
+        link += ("light" if light else "dark") + "&ai=[0-9a-f]{32}"
+        assert re.fullmatch(link, frame.get_attribute("src") or "")
         # The frame fills the tab's view.
         view = page.locator("#content-tab-area .office-tab-view").bounding_box()
         assert frame.bounding_box() == view and view["width"] > 300 and view["height"] > 300

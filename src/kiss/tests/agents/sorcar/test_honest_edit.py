@@ -53,15 +53,56 @@ def test_unread_edit_is_not_applied_but_shows_the_region_and_counts_as_read(work
     assert "line twelve" in (work / "a.py").read_text()
 
 
-def test_edit_reports_three_lines_of_context_around_the_replacement(work: Path) -> None:
+def _report(path: Path, first: int, last: int) -> str:
+    """The result of a one-replacement Edit of *path* that shows its lines *first*..*last*."""
+    return (f"Successfully replaced 1 occurrence(s) in {path}\n"
+            f"lines {first}-{last} after the edit:\n" + _sed_numbered(path, first, last))
+
+
+def test_edit_reports_the_changed_lines_with_two_lines_of_context(work: Path) -> None:
+    """The report shows the lines an edit changed and two on each side, not all of ``new_string``.
+
+    The lines ``old_string`` and ``new_string`` share at their start and at their end are
+    quoted to place the change: of the characters of the 63,790 Edit reports recorded from
+    2026-12-05 to 12-19, 17% were such lines and the third line of context on each side.
+    """
     tools = UsefulTools(work_dir=str(work))
-    tools.Read(str(work / "a.py"))
-    out = tools.Edit(str(work / "a.py"), "line 10\n", "line ten\nline ten-b\n")
-    assert out.startswith("Successfully replaced 1 occurrence(s) in ")
-    assert "\nlines 7-14 after the edit:\n" in out
-    assert "    7 | line 7" in out and "   10 | line ten" in out
-    assert "   11 | line ten-b" in out and "   14 | line 13" in out
-    assert "   15 |" not in out
+    path = work / "a.py"
+    tools.Read(str(path))
+    # Nothing shared: both new lines, two before and two after.
+    assert tools.Edit(str(path), "line 10\n", "line ten\nline ten-b\n") == _report(path, 8, 13)
+    # One line changed among nine quoted (file lines 15-23): that line, not the nine.
+    quoted = "".join(f"line {i}\n" for i in range(14, 23))
+    out = tools.Edit(str(path), quoted, quoted.replace("line 18", "eighteen"))
+    assert out == _report(path, 17, 21) and "   19 | eighteen" in out
+    # Two lines put between two quoted ones: the two.
+    out = tools.Edit(str(path), "line 3\nline 4\n", "line 3\nnew a\nnew b\nline 4\n")
+    assert out == _report(path, 2, 7)
+    # A line taken out between two quoted ones: the lines around where it was (line 29).
+    out = tools.Edit(str(path), "line 25\nline 26\nline 27\n", "line 25\nline 27\n")
+    assert out == _report(path, 27, 31)
+    # A text that ends inside a line shares that line too when both end the same way...
+    assert tools.Edit(str(path), "line 28\nline 2", "LINE 28\nline 2") == _report(path, 28, 32)
+    # ...and its last line is changed when the new text goes on after it.
+    out = tools.Edit(str(path), "line 5", "line 5\nline 5b")
+    assert out == _report(path, 5, 10) and "    7 | line 5\n    8 | line 5b" in out
+    # Blank lines that end the changed text are changed lines: all four, and two after.
+    path.write_text("old\nnext\nlast\nend\n")
+    assert tools.Edit(str(path), "old\nnext\n", "A\n\n\n\nnext\n") == _report(path, 1, 6)
+    # Every occurrence of a replace_all is shown with its context, those that touch as one.
+    path.write_text("".join("x = 1\n" if i in (2, 3, 12, 20) else f"{i}\n" for i in range(1, 21)))
+    assert tools.Edit(str(path), "x = 1", "x = 2", replace_all=True) == (
+        f"Successfully replaced 4 occurrence(s) in {path}\n"
+        "lines 1-5, 10-14, 18-20 after the edit:\n"
+        + "\n".join(_sed_numbered(path, *shown) for shown in ((1, 5), (10, 14), (18, 20)))
+    )
+    # ...the first 20 of them: the others are counted, or most of a file would be printed.
+    path.write_text("x = 2\n" * 25)
+    assert tools.Edit(str(path), "x = 2", "x = 3", replace_all=True) == (
+        f"Successfully replaced 25 occurrence(s) in {path}\n"
+        "lines 1-22 after the edit:\n" + _sed_numbered(path, 1, 22)
+        + "\n... and 5 more occurrence(s), not shown"
+    )
 
 
 def test_edit_report_names_only_the_lines_the_file_has(work: Path) -> None:
@@ -77,11 +118,11 @@ def test_edit_report_names_only_the_lines_the_file_has(work: Path) -> None:
     tools.Read(str(path))
     done = f"Successfully replaced 1 occurrence(s) in {path}\n"
     assert tools.Edit(str(path), "last = 1", "last = 2") == (
-        done + "lines 3-6 after the edit:\n    3 | 3\n    4 | 4\n    5 | 5\n    6 | last = 2"
+        done + "lines 4-6 after the edit:\n    4 | 4\n    5 | 5\n    6 | last = 2"
     )
     # The last line deleted: the lines before where it was.
     assert tools.Edit(str(path), "last = 2\n", "") == (
-        done + "lines 3-5 after the edit:\n    3 | 3\n    4 | 4\n    5 | 5"
+        done + "lines 4-5 after the edit:\n    4 | 4\n    5 | 5"
     )
     one_line = done + "lines 1-1 after the edit:\n    1 | 5"
     assert tools.Edit(str(path), "1\n2\n3\n4\n", "") == one_line
@@ -98,8 +139,9 @@ def test_edit_applies_several_pairs_in_order_or_none(work: Path) -> None:
     ])
     out = tools.Edit(str(work / "a.py"), edits=edits)
     assert out.startswith("Successfully replaced 12 occurrence(s) in ")
-    assert "edit 1 (1 occurrence(s)); lines 1-4 after the edit:" in out
-    assert "edit 2 (11 occurrence(s)); lines 1-5 after the edit:" in out
+    assert "edit 1 (1 occurrence(s)); lines 1-3 after the edit:" in out
+    assert "edit 2 (11 occurrence(s)); lines 1-4, 18-30 after the edit:" in out
+    assert out.endswith("    4 | line 4\n   18 | line 18\n" + _sed_numbered(work / "a.py", 19, 30))
     text = (work / "a.py").read_text()
     assert text.startswith("one\ntwo\n") and "two0\n" in text and "line 2" not in text
     # A failing pair leaves the file untouched.
@@ -416,7 +458,7 @@ def test_a_numbered_report_ends_a_line_at_a_newline_only(work: Path) -> None:
     refused = tools.Edit(str(path), "a\rb\nmissing", "x")
     assert refused.endswith("exact current text.\n" + _sed_numbered(path, 1, 20))
     applied = tools.Edit(str(path), "a\rb\nTARGET = 1", "a\rb\nTARGET = 2")
-    assert applied.endswith("\nlines 6-13 after the edit:\n" + _sed_numbered(path, 6, 13))
+    assert applied.endswith("\nlines 8-12 after the edit:\n" + _sed_numbered(path, 8, 12))
     assert tools.Read(str(path), start_line=10, max_lines=1).startswith("TARGET = 2\n")
     rewrite_command = (
         "sed -i '' 's/TARGET = 2/X/' odd.txt"
@@ -428,4 +470,4 @@ def test_a_numbered_report_ends_a_line_at_a_newline_only(work: Path) -> None:
     # The last line, line 41, is shown without a final newline, and no line 42 after one.
     for old, new in (("end", "END"), ("END", "end\n")):
         ended = tools.Edit(str(path), old, new)
-        assert ended.endswith("\nlines 38-41 after the edit:\n" + _sed_numbered(path, 38, 41))
+        assert ended.endswith("\nlines 39-41 after the edit:\n" + _sed_numbered(path, 39, 41))

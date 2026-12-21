@@ -36,6 +36,7 @@ from typing import Any
 
 from kiss.agents.sorcar.git_worktree import (
     _GIT_TIMEOUT_SECONDS,
+    _for_whoever,
     _git,
     _git_command,
     _reclaim_process_lock,
@@ -123,6 +124,10 @@ def folder_entries(directory: Path, work_dir: str = "") -> list[tuple[str, bool,
     A guest's link is a file whatever it points to: following it would
     tell whether a folder is there, anywhere on the machine.
 
+    An entry that may not be shown to whoever is current
+    (:func:`kiss.core.guest.browsable`) is left out: another user's
+    folder, a link that leads out of a guest's own folders.
+
     Args:
         directory: The resolved, existing directory to read.
         work_dir: The work folder of a guest's command, as for
@@ -135,8 +140,10 @@ def folder_entries(directory: Path, work_dir: str = "") -> list[tuple[str, bool,
     fd = guest.open_file(directory, _FOLDER_FLAGS, work_dir) if guest.active() else None
     try:
         entries: list[tuple[str, bool, bool]] = []
-        with os.scandir(directory if fd is None else fd) as scan:
+        with guest.one_look(), os.scandir(directory if fd is None else fd) as scan:
             for entry in scan:
+                if not guest.browsable(os.path.join(directory, entry.name)):
+                    continue
                 try:
                     if fd is None:
                         # What the entry's path leads to, looked at: the type
@@ -922,6 +929,7 @@ def _git_head(
     cmd, full_env = _git_command(args, cwd)
     full_env.update(env or {})
     try:
+        cmd, full_env = _for_whoever(cmd, cwd, full_env, env)  # as every git of the daemon
         out = run_capped(
             cmd,
             limit=GIT_SHOW_MAX_BYTES,

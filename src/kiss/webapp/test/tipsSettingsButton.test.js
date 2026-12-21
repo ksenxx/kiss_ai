@@ -6,7 +6,7 @@
 // The Tips button in the settings panel of chat.html: placement,
 // icon/label, and the tips it unfolds through tips.js: a region right
 // under the button's row, which the button toggles and says so
-// (aria-expanded), where the daemon's tips open under the chat header
+// (aria-expanded), where the daemon's tips open at the top of the chat
 // instead (navigation, single panel, empty state, Markdown fallback).
 
 'use strict';
@@ -155,19 +155,20 @@ test('after Close the bulb reopens the tips window from the first tip', () => {
   assert.strictEqual(second.counter.textContent, '1 / 3');
 });
 
-test("the daemon's tips open under the chat header; the bulb folds and reopens them", () => {
+test("the daemon's tips open at the top of the chat; the bulb folds and reopens them", () => {
   const pristine = pageDialogs(loadChatDom({tips: [], show: false}));
   const win = loadChatDom({tips: THREE_TIPS, show: true});
   const doc = win.document;
   const btn = doc.getElementById('tips-btn');
-  // A fresh install's tips: a row of the host under the chat header,
-  // above the transcript (chat.html #chat-panels), not of the settings.
+  // A fresh install's tips: a row of the host at the top of the chat,
+  // right after the rows of tabs and above the transcript (chat.html
+  // #chat-panels), not of the settings.
   const host = panelParts(win).host;
   const chatPanels = doc.getElementById('chat-panels');
   assert.strictEqual(host.parentElement, chatPanels);
   // (The host is the sign-in panel's too: chat.html.)
   const others = [...chatPanels.children].filter(el => el !== host);
-  assert.strictEqual(chatPanels.previousElementSibling.id, 'chat-header');
+  assert.strictEqual(chatPanels.previousElementSibling.id, 'pane-resizer');
   assert.ok(
     chatPanels.compareDocumentPosition(doc.getElementById('output')) &
       win.Node.DOCUMENT_POSITION_FOLLOWING,

@@ -4,7 +4,7 @@
 // add your name here
 
 // End-to-end (JSDOM) tests for the working directory drop-down of the
-// chat header ("machine > directory" at the top of the chat pane): it
+// bottom strip ("machine > directory" along the bottom of the window): it
 // lists the directory the next task runs in (selected), every other
 // directory selected so far (configData.recent_work_dirs, most recent
 // first) and a final "Choose ..." entry that opens a folder picker.
@@ -18,7 +18,7 @@
 // token), becomes the chat's folder and is told to the daemon as the
 // tab's (pickWorkDir, which keeps it with the tab and among the
 // folders on offer; never setWorkDir or saveConfig: no default is
-// written from the header); "Choose ..." opens the in-page folder
+// written from the strip); "Choose ..." opens the in-page folder
 // browser.  `submit`
 // carries the chat's folder as workDir, a running task never blocks a
 // pick (it keeps the folder it started in), a refusal is an error
@@ -55,6 +55,7 @@ const {
   loadMainCss,
   tabIds: openTabIds,
   pickMachine,
+  stripButton,
   MEDIA,
 } = require('./simplify2_harness');
 const {MACHINES} = require('./settings_helpers');
@@ -164,7 +165,7 @@ function testPickTakenBackBeforeTheExplorerMoved() {
   assert.strictEqual(
     sub.workDir,
     '/work/ws',
-    'the next task runs in the folder the header shows',
+    'the next task runs in the folder the strip shows',
   );
 
   // The daemon's next configuration, naming the same default and the
@@ -251,52 +252,67 @@ function switchToChat(win, tabId) {
 
 // ---------------------------------------------------------------------------
 
-function testHeaderShowsMachineThenDirectory() {
+function testStripShowsMachineThenDirectory() {
   const {win} = makePage();
   loadMainCss(win);
-  const header = byId(win, 'chat-header');
-  const sep = byId(win, 'chat-header-sep');
+  const strip = byId(win, 'bottom-strip');
+  const sep = byId(win, 'bottom-strip-sep');
   assert.strictEqual(
-    Array.from(header.children, el => el.id).join(','),
-    'chat-header-icon,chat-machine-wrap,chat-header-sep,chat-workdir-wrap,chat-project-sep,chat-project-wrap',
+    Array.from(strip.children, el => el.id).join(','),
+    'bottom-strip-icon,chat-machine-wrap,bottom-strip-sep,chat-workdir-wrap,chat-project-sep,chat-project-wrap',
     'the app\'s icon, machine, ">", directory -- in that order -- then the project',
   );
+  // The strip is the last thing in the flow of the window, under the
+  // composer.
+  assert.strictEqual(strip.previousElementSibling, byId(win, 'input-area'));
   // The project's drop-down is off the row while no project exists
   // (projectsPage.test.js covers it).
   for (const id of ['chat-project-sep', 'chat-project-wrap']) {
     assert.strictEqual(win.getComputedStyle(byId(win, id)).display, 'none', id);
   }
   assert.strictEqual(sep.textContent, '>');
-  // Each select lies, transparent, over the label of its
-  // .chat-header-select span, which shows the selected entry; the
-  // span's ::after is the down chevron that follows the label (a
-  // bordered square turned 45deg, letting clicks through to the
-  // select).
+  // Each drop-down is a .strip-select span: the button, which shows
+  // the selected entry in its label after a name that only a screen
+  // reader says, then the select, which holds the entries and is
+  // never shown.  The button's ::after is the down chevron that
+  // follows the label (a bordered square turned 45deg).
   ['chat-machine', 'chat-workdir'].forEach(id => {
     const wrap = byId(win, id + '-wrap');
-    assert.ok(wrap.classList.contains('chat-header-select'), id + ' wrapped');
+    assert.ok(wrap.classList.contains('strip-select'), id + ' wrapped');
     assert.deepStrictEqual(
       Array.from(wrap.children, el => el.id || el.className),
-      ['chat-header-select-label', id],
+      ['strip-select-btn', id],
+    );
+    assert.deepStrictEqual(
+      Array.from(stripButton(win, id).children, el => el.className),
+      ['kiss-sr-only', 'strip-select-label'],
     );
   });
   // jsdom computes no ::after pseudo-element, so the one thing that
-  // matters for behaviour (clicks reach the select through the chevron)
-  // is read from the stylesheet rule.
+  // matters for behaviour (the chevron is drawn by the button itself,
+  // so a click on it presses the button) is read from the stylesheet
+  // rule.
   assert.ok(
-    /pointer-events:\s*none/.test(
+    /content:\s*''/.test(
       cssRule(
         fs.readFileSync(path.join(MEDIA, 'main.css'), 'utf8'),
-        '.chat-header-select::after',
+        '.strip-select-btn::after',
       ),
     ),
-    'clicks reach the select',
+    "the chevron is the button's own",
   );
   for (const id of ['chat-machine', 'chat-workdir']) {
-    const style = win.getComputedStyle(byId(win, id));
-    assert.strictEqual(style.position, 'absolute', id + ': over its label');
-    assert.strictEqual(style.opacity, '0', id + ': the label shows through');
-    assert.strictEqual(style.appearance, 'none', id + ': no native arrow');
+    const select = byId(win, id);
+    assert.ok(select.hidden, id + ': the select is never shown');
+    assert.strictEqual(
+      win.getComputedStyle(select).display,
+      'none',
+      id + ': the select takes no room and no focus',
+    );
+    const style = win.getComputedStyle(stripButton(win, id));
+    assert.strictEqual(style.display, 'flex', id + ': the button is shown');
+    assert.strictEqual(style.cursor, 'pointer', id + ': the button opens');
+    assert.strictEqual(style.borderTopWidth, '0px', id + ': plain text');
   }
   // A remote pick colours the name and its chevron green (red once
   // the daemon reports the machine down); an empty machine list hides
@@ -334,7 +350,7 @@ function testHeaderShowsMachineThenDirectory() {
   assert.deepStrictEqual(optionLabels(win), ['/work/ws', 'Choose ...']);
   assert.strictEqual(currentDir(win), '/work/ws');
   assert.strictEqual(
-    byId(win, 'chat-workdir').title,
+    stripButton(win, 'chat-workdir').title,
     'The next task runs in /work/ws',
   );
 
@@ -353,7 +369,7 @@ function testMachineAloneOffersChoose() {
   const {win} = makePage();
   send(win, {type: 'configData', machine: 'box', config: {}});
   assert.ok(
-    !byId(win, 'chat-header-sep').hidden,
+    !byId(win, 'bottom-strip-sep').hidden,
     '"box: No working directory"',
   );
   assert.deepStrictEqual(optionLabels(win), [
@@ -362,7 +378,7 @@ function testMachineAloneOffersChoose() {
   ]);
   assert.strictEqual(currentDir(win), '');
   assert.strictEqual(
-    byId(win, 'chat-workdir').title,
+    stripButton(win, 'chat-workdir').title,
     'Choose the working directory the next task runs in',
   );
   // With nothing known "Choose ..." is still a different entry from
@@ -642,7 +658,7 @@ function testRemoteChooseOpensThePicker() {
   const {win, posted} = makePage();
   send(win, {type: 'configData', config: {work_dir: '/work/ws'}});
   assert.strictEqual(win.document.getElementById('folder-picker'), null);
-  const select = byId(win, 'chat-workdir');
+  const button = stripButton(win, 'chat-workdir');
   pick(win, CHOOSE);
   assert.strictEqual(
     currentDir(win),
@@ -655,8 +671,9 @@ function testRemoteChooseOpensThePicker() {
     picker.querySelector('#folder-picker-title').textContent,
     'Open Folder as Working Directory',
   );
-  // It opens in the flow of the page, right under the chat header: a
-  // region named by its title, with nothing modal about it.
+  // It opens in the flow of the page, at the top of the chat right
+  // under the rows of tabs: a region named by its title, with nothing
+  // modal about it.
   const host = byId(win, 'chat-panels');
   assert.deepStrictEqual(
     [
@@ -666,22 +683,24 @@ function testRemoteChooseOpensThePicker() {
       picker.previousElementSibling,
       host.previousElementSibling,
     ],
-    ['region', 'folder-picker-title', host, null, byId(win, 'chat-header')],
+    ['region', 'folder-picker-title', host, null, byId(win, 'pane-resizer')],
   );
   assert.strictEqual(win.document.querySelector('[aria-modal]'), null);
   // The page beside it stays in use: a press outside it leaves it open
   // and so does an Escape outside it; an Escape in it closes it and
-  // hands the keyboard to the drop-down, which a pick need not have
-  // left it on (a phone's own picker does not).
+  // hands the keyboard to the drop-down's button, which a pick need
+  // not have left it on.
   for (const type of ['pointerdown', 'mousedown', 'click'])
-    byId(win, 'output').dispatchEvent(new win.MouseEvent(type, {bubbles: true}));
+    byId(win, 'output').dispatchEvent(
+      new win.MouseEvent(type, {bubbles: true}),
+    );
   assert.ok(key(win, win.document.body, 'Escape'), 'nothing takes the key');
   assert.ok(!picker.hidden, 'still open');
   const pathBox = picker.querySelector('.folder-picker-input');
   pathBox.focus();
   assert.strictEqual(key(win, pathBox, 'Escape'), false, 'the Escape is taken');
   assert.ok(picker.hidden, 'closed');
-  assert.strictEqual(win.document.activeElement, select);
+  assert.strictEqual(win.document.activeElement, button);
   pick(win, CHOOSE);
   assert.ok(!picker.hidden, 'and opens again');
   // The browser lists through the daemon.
@@ -867,7 +886,7 @@ function testPickIsTheChatsOwn() {
   );
 }
 
-/** Pick project *id* ('' for none) in the chat header's project drop-down. */
+/** Pick project *id* ('' for none) in the strip's project drop-down. */
 function pickProject(win, id) {
   const select = byId(win, 'chat-project');
   select.value = id;
@@ -875,11 +894,13 @@ function pickProject(win, id) {
 }
 
 // A chat in a project runs in its project's default folder, whatever
-// is picked in the header: on this machine its drop-down is locked on
-// that folder and says why.
+// is picked in the strip: on this machine its drop-down is locked on
+// that folder and its button says why (the tooltip is the button's:
+// the select is never shown).
 function testProjectChatIsLockedOnItsProjectsFolder() {
   const {win, posted} = makePage();
   const select = byId(win, 'chat-workdir');
+  const button = stripButton(win, 'chat-workdir');
   const LOCKED =
     'This chat runs in the default working directory of its project';
   const projects = [
@@ -893,15 +914,15 @@ function testProjectChatIsLockedOnItsProjectsFolder() {
   // has named one, then with it.
   pickProject(win, 'p2');
   assert.deepStrictEqual(
-    [select.disabled, currentDir(win), select.title],
-    [true, '', LOCKED],
+    [select.disabled, currentDir(win), button.title, select.title],
+    [true, '', LOCKED, ''],
   );
   send(win, {
     type: 'configData',
     config: {work_dir: '/work/ws', recent_work_dirs: RECENTS},
   });
   assert.deepStrictEqual(
-    [select.disabled, currentDir(win), select.title],
+    [select.disabled, currentDir(win), button.title],
     [true, '/work/ws', LOCKED + ': /work/ws'],
   );
 
@@ -910,14 +931,14 @@ function testProjectChatIsLockedOnItsProjectsFolder() {
   // is dropped: the chat is in the project's own folder.
   pickProject(win, '');
   assert.deepStrictEqual(
-    [select.disabled, select.title],
+    [select.disabled, button.title],
     [false, 'The next task runs in /work/ws'],
   );
   pick(win, '/home/u/middle');
   pickProject(win, 'p1');
   answerWorkDirCheck(win, posted, '/home/u/middle');
   assert.deepStrictEqual(
-    [select.disabled, currentDir(win), select.title],
+    [select.disabled, currentDir(win), button.title],
     [true, '/work/paper', LOCKED + ': /work/paper'],
   );
   assert.deepStrictEqual(msgs(posted, 'pickWorkDir'), []);
@@ -932,7 +953,7 @@ function testProjectChatIsLockedOnItsProjectsFolder() {
     recentWorkDirs: [{path: '/gpu/ws', ts: NOW}],
   });
   assert.deepStrictEqual(
-    [select.disabled, currentDir(win), select.title],
+    [select.disabled, currentDir(win), button.title],
     [false, '/gpu/ws', 'The next task runs in /gpu/ws on gpu-box'],
   );
   pickMachine(win, '');
@@ -945,7 +966,7 @@ function testProjectChatIsLockedOnItsProjectsFolder() {
   // dropped pick left nothing behind.
   pickProject(win, '');
   assert.deepStrictEqual(
-    [select.disabled, currentDir(win), select.title],
+    [select.disabled, currentDir(win), button.title],
     [false, '/work/ws', 'The next task runs in /work/ws'],
   );
 }
@@ -1044,48 +1065,61 @@ function testConfigDataRepaintsTheDropDown() {
   send(win, {type: 'configData', config: {work_dir: '/new'}});
   assert.strictEqual(currentDir(win), '/new');
   assert.strictEqual(byId(win, 'meta-workdir').textContent, '/new');
+  // One that changes nothing leaves the options as they are: the list
+  // that mirrors them is not repainted under a press on an entry.
+  const select = byId(win, 'chat-workdir');
+  const options = Array.from(select.options);
+  send(win, {type: 'configData', config: {work_dir: '/new'}});
+  assert.strictEqual(select.options.length, options.length);
+  options.forEach((option, i) =>
+    assert.strictEqual(select.options[i], option, 'option ' + i + ' is kept'),
+  );
 }
 
-function testPhoneCutsTheBeginningOfALongPath() {
-  // On a phone a path too long for the header loses its beginning,
-  // not its last folder: the label that shows the selected entry (the
-  // select lies over it, transparent) is laid out right to left (the
-  // ellipsis lands on the left) and every shown label is fenced by
-  // left-to-right marks so "/" and "..." keep their places.  The
-  // option values and texts stay the bare paths.
+function testLongPathLosesItsBeginning() {
+  // A path too long for the strip loses its beginning, not its last
+  // folder, on a phone and on a wide window alike (the strip gives a
+  // path the same room at every width): the label of the button, which
+  // shows the selected entry, is laid out right to left (the ellipsis
+  // lands on the left) and stays against the left edge, and every
+  // shown label is fenced by left-to-right marks so "/" and "..." keep
+  // their places.  The option values and texts stay the bare paths.
   const dir = '/home/u/projects/some/deeply/nested/repo-name';
-  const shownLabel = (win, id) => byId(win, id).previousElementSibling;
-  const direction = (win, id) =>
-    win.getComputedStyle(shownLabel(win, id)).direction;
+  const shownLabel = (win, id) =>
+    stripButton(win, id).querySelector('.strip-select-label');
+  const layout = (win, id) => {
+    const style = win.getComputedStyle(shownLabel(win, id));
+    return [style.direction, style.textAlign, style.textOverflow];
+  };
   const phone = makePage().win;
   installTokenisedCss(phone, 'main.css', {applyMedia: /\(width < 900px\)/});
-  send(phone, {type: 'configData', config: {work_dir: dir}});
-  const select = byId(phone, 'chat-workdir');
-  assert.strictEqual(direction(phone, 'chat-workdir'), 'rtl');
-  assert.strictEqual(
-    shownLabel(phone, 'chat-workdir').textContent,
-    LRM + dir + LRM,
-  );
-  assert.notStrictEqual(
-    direction(phone, 'chat-machine'),
-    'rtl',
-    'a long machine name still loses its end',
-  );
-  assert.deepStrictEqual(
-    Array.from(select.options, o => o.label),
-    [LRM + dir + LRM, LRM + 'Choose ...' + LRM],
-  );
-  assert.deepStrictEqual(optionLabels(phone), [dir, 'Choose ...']);
-  assert.strictEqual(currentDir(phone), dir);
   const desktop = makePage().win;
   installTokenisedCss(desktop, 'main.css');
-  send(desktop, {type: 'configData', config: {work_dir: dir}});
-  assert.notStrictEqual(
-    direction(desktop, 'chat-workdir'),
-    'rtl',
-    'wider screens keep the plain left-to-right layout',
-  );
-  assert.strictEqual(currentDir(desktop), dir);
+  for (const win of [phone, desktop]) {
+    send(win, {type: 'configData', config: {work_dir: dir}});
+    const select = byId(win, 'chat-workdir');
+    assert.deepStrictEqual(layout(win, 'chat-workdir'), [
+      'rtl',
+      'left',
+      'ellipsis',
+    ]);
+    assert.strictEqual(
+      shownLabel(win, 'chat-workdir').textContent,
+      LRM + dir + LRM,
+    );
+    assert.notStrictEqual(
+      layout(win, 'chat-machine')[0],
+      'rtl',
+      'a long machine name still loses its end',
+    );
+    assert.strictEqual(layout(win, 'chat-machine')[2], 'ellipsis');
+    assert.deepStrictEqual(
+      Array.from(select.options, o => o.label),
+      [LRM + dir + LRM, LRM + 'Choose ...' + LRM],
+    );
+    assert.deepStrictEqual(optionLabels(win), [dir, 'Choose ...']);
+    assert.strictEqual(currentDir(win), dir);
+  }
 }
 
 function testOrphanedFileTabBrowsesTheGlobalDir() {
@@ -1134,8 +1168,8 @@ function testOrphanedFileTabBrowsesTheGlobalDir() {
 }
 
 const tests = [
-  ['header: machine, ":", directory', testHeaderShowsMachineThenDirectory],
-  ['header: nothing known offers "Choose ..."', testMachineAloneOffersChoose],
+  ['strip: machine, ">", directory', testStripShowsMachineThenDirectory],
+  ['strip: nothing known offers "Choose ..."', testMachineAloneOffersChoose],
   [
     'recents newest first after the current one',
     testRecentsListNewestFirstAfterTheCurrentOne,
@@ -1168,8 +1202,8 @@ const tests = [
   ],
   ['configData repaints the drop-down', testConfigDataRepaintsTheDropDown],
   [
-    'a phone cuts the beginning of a long path',
-    testPhoneCutsTheBeginningOfALongPath,
+    'a long path loses its beginning, on a phone and on a wide window',
+    testLongPathLosesItsBeginning,
   ],
   [
     'an orphaned file tab browses the global directory',

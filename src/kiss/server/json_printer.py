@@ -40,7 +40,7 @@ from kiss.agents.sorcar.persistence import (
     _queue_chat_event,
     usage_totals_event,
 )
-from kiss.core import step_interrupt, stop_signal, user_context
+from kiss.core import singularity, step_interrupt, stop_signal, user_context
 from kiss.core.locked import locked_call
 from kiss.core.models.model import Attachment
 from kiss.core.printer import (
@@ -464,7 +464,7 @@ def task_metrics_from_session(
     """The run metrics of a task's ``task_history`` row, for a saved page.
 
     The web client's "Save chat" page prints, under every task, the
-    rows of the Task Info panel; its Tokens / Cost / Steps / Time rows
+    rows of the Task Info line; its Tokens / Cost / Steps / Time rows
     come from the row (a transcript need not carry a usage event, and
     the task's end time is in no event at all).
 
@@ -767,16 +767,22 @@ class IdentifiedPrompt(str):
     goes, and two prompts of one user with different epochs are not
     one sender's.
 
+    And it remembers the budget its sender set in the Task Info of its
+    tab (:func:`budget_of`, the command's ``maxBudget``): what each
+    task that a ``<task>`` message starts may spend, whatever else
+    names a budget.
+
     Only the command handlers and those queues hold one: what goes on
     to an agent or into an event is the plain text (``str(prompt)``),
     which every serializer takes.
     """
 
-    __slots__ = ("continued_task_id", "epoch", "prompt_ids", "user")
+    __slots__ = ("continued_task_id", "epoch", "max_budget", "prompt_ids", "user")
     prompt_ids: tuple[str, ...]
     continued_task_id: str
     user: str
     epoch: str
+    max_budget: float | None
 
     def __new__(
         cls,
@@ -785,6 +791,7 @@ class IdentifiedPrompt(str):
         continued_task_id: str = "",
         user: str = "",
         epoch: str = "",
+        max_budget: float | None = None,
     ) -> Self:
         """Return *text* as a prompt *user* sent under *prompt_ids* to continue a task."""
         prompt = super().__new__(cls, text)
@@ -792,6 +799,7 @@ class IdentifiedPrompt(str):
         prompt.continued_task_id = continued_task_id
         prompt.user = user
         prompt.epoch = epoch
+        prompt.max_budget = max_budget
         return prompt
 
 
@@ -815,7 +823,7 @@ class OwedEcho(IdentifiedPrompt):
         """Return *prompt*, with its ids and sender, as sent with the wire entries *files*."""
         echo = super().__new__(
             cls, prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), user_of(prompt),
-            epoch_of(prompt),
+            epoch_of(prompt), budget_of(prompt),
         )
         echo.files = files or []
         return echo
@@ -846,23 +854,37 @@ def epoch_of(prompt: object) -> str:
     return prompt.epoch if isinstance(prompt, IdentifiedPrompt) else ""
 
 
+def budget_of(prompt: object) -> float | None:
+    """Return the budget (USD) the sender of *prompt* set for its tab (``None`` for none)."""
+    return prompt.max_budget if isinstance(prompt, IdentifiedPrompt) else None
+
+
 def sent_by[T](prompt: T, user: str, epoch: str = "") -> T | IdentifiedPrompt:
     """Return *prompt* as one that remembers its sender *user*, stamped with *epoch*.
 
-    A text keeps the ids it was sent under and the task it continues.
-    A prompt that is no text, and any prompt while *user* is empty,
-    comes back as it is.
+    A text keeps the ids it was sent under, the task it continues and
+    its budget.  A prompt that is no text, and any prompt while *user*
+    is empty, comes back as it is.
     """
     if not (user and isinstance(prompt, str)):
         return prompt
     return IdentifiedPrompt(
         prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), user, epoch,
+        budget_of(prompt),
     )
 
 
 def sent_as[T](prompt: T, other: object) -> T | IdentifiedPrompt:
-    """Return *prompt* as one of the sender of *other*: that user, with that epoch."""
-    return sent_by(prompt, user_of(other), epoch_of(other))
+    """Return *prompt* as one of the sender of *other*: that user, with that epoch and budget."""
+    budget = budget_of(other)
+    budgeted = (
+        IdentifiedPrompt(
+            prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), max_budget=budget,
+        )
+        if budget is not None and isinstance(prompt, str)
+        else prompt
+    )
+    return sent_by(budgeted, user_of(other), epoch_of(other))
 
 
 def name_prompts(event: dict[str, Any], prompt: object) -> dict[str, Any]:
@@ -880,6 +902,83 @@ def name_prompts(event: dict[str, Any], prompt: object) -> dict[str, Any]:
     if user and event.get("type") == "prompt":
         event["user"] = user
     return event
+
+
+@singularity.takes_over("multiuser.access")
+def kept_apart(first: str, second: str) -> bool:
+    """Report whether the users *first* and *second* are kept apart: neither sees the other.
+
+    Never on a machine of one user.  Where several sign in, the private
+    module answers: two users who are not its owner are apart unless a
+    group of the user chat has them both, while the machine keeps its
+    users apart.
+
+    Args:
+        first: A lower-cased address.
+        second: Another one.
+    """
+    return False
+
+
+def _sender(event: object) -> str:
+    """Return the user that the ``prompt`` event *event* names as its sender; ``""`` for none."""
+    if isinstance(event, dict) and event.get("type") == "prompt":
+        user = event.get("user")
+        return user if isinstance(user, str) else ""
+    return ""
+
+
+def named_senders(event: dict[str, Any]) -> set[str]:
+    """Return the users that *event* names as who sent a prompt (:func:`name_prompts`).
+
+    Args:
+        event: A ``prompt`` event, or a payload whose ``events`` are
+            those of a transcript (a ``task_events``).
+    """
+    nested = event.get("events")
+    events = [event, *nested] if isinstance(nested, list) else [event]
+    return set(map(_sender, events)) - {""}
+
+
+def _unnamed(event: Any, hidden: set[str]) -> Any:
+    """Return *event* without its ``user`` when it is a prompt that one of *hidden* sent."""
+    if _sender(event) not in hidden:
+        return event
+    return {key: value for key, value in event.items() if key != "user"}
+
+
+def shown_to(reader: str, event: dict[str, Any]) -> dict[str, Any]:
+    """Return *event* as the user *reader* is sent it: no prompt names a sender they do not see.
+
+    A message typed into a running task is shown to every reader of
+    the task and kept in its transcript with the address of who typed
+    it.  A reader who is kept apart from that user (:func:`kept_apart`)
+    is sent the message without the address, while the task runs and
+    in every replay of it: who else writes into a task that is shared
+    with them is not theirs to know.
+
+    Args:
+        reader: The user of the tab that the event is sent for
+            (``TabRegistry.user_of``): ``""`` for the owner of the
+            machine, who sees everybody; a guest's address, with
+            ``peer`` before it for a guest of another daemon.
+        event: What :func:`named_senders` takes.
+
+    Returns:
+        *event* itself when *reader* sees every sender it names;
+        otherwise a copy, in which the prompts of the others (the event
+        and those of its ``events``) have no ``user``.
+    """
+    reader = reader.rpartition(" ")[2]
+    if not reader:
+        return event
+    hidden = {user for user in named_senders(event) if kept_apart(reader, user)}
+    if not hidden:
+        return event
+    shown = dict(_unnamed(event, hidden))
+    if isinstance(event.get("events"), list):
+        shown["events"] = [_unnamed(ev, hidden) for ev in event["events"]]
+    return shown
 
 
 def owner_wrote(user: str, owner: access.Viewer) -> bool:
@@ -3094,6 +3193,13 @@ class JsonPrinter(Printer):
             # lifetime (``KISSAgent._usage_of_response``), which has a price
             # of its own; recorded only when there is one.
             long_lived = int(kwargs.get("cache_write_long", 0) or 0)
+            # The upstream provider OpenRouter served the call from
+            # (``openrouter_provider``), recorded when the response named
+            # one: each provider has a prompt cache of its own.
+            provider = str(kwargs.get("provider") or "")
+            # A keep-alive ping (``KISSAgent._execute_tool_keeping_cache_warm``)
+            # says so: it sent its step's request again and generated nothing.
+            ping = bool(kwargs.get("ping", False))
             self.broadcast(
                 {
                     "type": "llm_call",
@@ -3116,6 +3222,8 @@ class JsonPrinter(Printer):
                     "stop_reason": str(kwargs.get("stop_reason") or ""),
                     **({"transcription_cost": fee} if fee > 0 else {}),
                     **({"cache_write_long": long_lived} if long_lived > 0 else {}),
+                    **({"provider": provider} if provider else {}),
+                    **({"ping": True} if ping else {}),
                 }
             )
             return

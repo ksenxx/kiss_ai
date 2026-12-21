@@ -8,16 +8,17 @@
 // api.js + main.js:
 //  - only one composer popup is open at a time (the "..." menu and the
 //    model dropdown close each other),
-//  - outside clicks close the menu, a click on a button of the
-//    task-info strip included (Escape closing it and handing focus
-//    back to #more-btn is pinned by escapeClosesTopmostPopup.test.js),
-//  - the menu holds exactly five actions (inject promptlet, voice
-//    trigger, save chat, attach files, iPhone Home Screen) and, under
-//    them, the Compact mode line, a check box (what it turns on and
-//    off is pinned by compactMode.test.js); appearance
-//    and Settings live on the strip under the Chats list, Terminal,
-//    Browser, Git commit and Create pull request on the strip under the
-//    task-info panel; clicking an item closes the menu,
+//  - outside clicks close the menu (Escape closing it and handing
+//    focus back to #more-btn is pinned by
+//    escapeClosesTopmostPopup.test.js),
+//  - the menu holds exactly seven actions (inject promptlet, voice
+//    trigger, save chat, attach files, Git commit, Create pull
+//    request, iPhone Home Screen) and, under them, the Compact mode
+//    line, a check box (what it turns on and off is pinned by
+//    compactMode.test.js); appearance lives on the strip under the
+//    sections of the task-info panel, Terminal and Browser in the Apps
+//    tab of that panel and Settings in a row over the Chats list;
+//    clicking an item closes the menu,
 //  - the "Inject promptlet" item opens the promptlets sheet,
 //  - the "iPhone Home Screen" item navigates the page to
 //    /webclip.mobileconfig (jsdom cannot navigate, so the test records
@@ -35,17 +36,19 @@ const MENU_ITEMS = [
   'voice-btn',
   'share-btn',
   'upload-btn',
+  'autocommit-btn',
+  'create-pr-btn',
   'webclip-btn',
   'compact-btn',
 ];
 
-function testMenuHoldsExactlyItsFiveActions(win) {
+function testMenuHoldsExactlyItsSevenActions(win) {
   const menu = win.document.getElementById('more-menu');
   assert.ok(menu, '#more-menu must exist');
   assert.deepStrictEqual(
     Array.from(menu.querySelectorAll('button'), b => b.id),
     MENU_ITEMS,
-    'the "..." menu holds these five actions, the Compact mode line and no other',
+    'the "..." menu holds these seven actions, the Compact mode line and no other',
   );
   assert.strictEqual(
     menu.querySelector('#tricks-btn .more-item-label').textContent,
@@ -66,21 +69,29 @@ function testMenuHoldsExactlyItsFiveActions(win) {
       '#' + item.id + ' has a visible label',
     );
   }
-  console.log('  ok - the "..." menu holds exactly its five actions and Compact mode');
+  for (const [id, label] of [
+    ['autocommit-btn', 'Git commit'],
+    ['create-pr-btn', 'Create pull request'],
+  ]) {
+    assert.strictEqual(
+      menu.querySelector('#' + id + ' .more-item-label').textContent,
+      label,
+    );
+  }
+  console.log('  ok - the "..." menu holds exactly its seven actions and Compact mode');
 }
 
 function testTheOtherActionsLiveOutsideTheMenu(win) {
   const doc = win.document;
   const menu = doc.getElementById('more-menu');
-  // The two strips, the Apps tab of the task-info panel and the rows
-  // over the Chats list.
+  // The strip under the sections of the task-info panel, the Apps tab
+  // of that panel and the rows over the Chats list.
   const homes = {
-    'sidebar-footer': [
+    'meta-footer': [
       'theme-btn',
       'contrast-btn',
       'theme-auto-btn',
     ],
-    'meta-footer': ['autocommit-btn', 'create-pr-btn'],
     'meta-launcher': ['terminal-btn', 'browser-btn'],
     'sidebar-tab-history-panel': ['settings-row'],
   };
@@ -96,7 +107,7 @@ function testTheOtherActionsLiveOutsideTheMenu(win) {
     }
   }
   console.log(
-    '  ok - the actions that left the menu live on the strips, in the Apps tab and in the sidebar rows',
+    '  ok - the actions that left the menu live on the strip, in the Apps tab and in the sidebar rows',
   );
 }
 
@@ -158,8 +169,7 @@ function testOutsideClickAndItemClickCloseMenu() {
     'the Compact mode line closes the menu as the actions do',
   );
 
-  // Git commit left the menu for the task-info strip: a click on it is
-  // a click outside the menu like any other.
+  // Git commit, a line of the menu, closes it too.
   click(win, moreBtn);
   assert.ok(moreMenu.classList.contains('open'), 'menu reopens');
   click(win, doc.getElementById('autocommit-btn'));
@@ -215,7 +225,7 @@ function testWebclipItemNavigatesAndClosesMenu() {
 function main() {
   console.log('moreMenu.test.js');
   const {win} = makePage();
-  testMenuHoldsExactlyItsFiveActions(win);
+  testMenuHoldsExactlyItsSevenActions(win);
   testTheOtherActionsLiveOutsideTheMenu(win);
   testOnlyOneComposerPopupAtATime(win);
   testOutsideClickAndItemClickCloseMenu();

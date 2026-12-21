@@ -161,9 +161,14 @@ class Sandbox:
 
         With *venv*, ``.venv/bin/python`` is the test's own interpreter
         (it imports ``kiss``) and ``.venv/bin/kiss-web`` is a stand-in
-        daemon: it records its working directory, writes the endpoint
-        file (with its pid) under its home and listens on
-        ``$KISS_WEB_PORT``.  Like the real daemon it does not leave
+        daemon: it records its working directory, listens on
+        ``$KISS_WEB_PORT`` and then writes the endpoint file (with its
+        pid) under its home.  Like the real daemon
+        (``RemoteAccessServer._bind_listeners``) it retries a bind the
+        port is still held for: a daemon a second install has just sent
+        SIGTERM may not have died yet; one started while
+        ``$home/kiss-web.slow-stop`` exists takes 2.5 s to die of SIGTERM,
+        as on a loaded machine.  Like the real daemon it does not leave
         SIGHUP ignored (a hangup stops it) and its command line names
         the ``kiss-web`` launcher.
         """
@@ -186,15 +191,29 @@ class Sandbox:
                     mkdir -p "$home"
                     echo "$PWD" > "$home/kiss-web.cwd"
                     echo "$$" >> {str(self.pids)!r}
-                    printf '{{"url":"wss://127.0.0.1:1/","token":"t",\\n  "pid": %s}}' "$$" \\
-                        > "$home/sorcar-local.json"
-                    exec "$(dirname "$0")/python" -c 'import os, signal, socket, time
+                    exec "$(dirname "$0")/python" -c 'import errno, json, os, signal
+                    import socket, sys, time
+                    def stop_slowly(signum, frame):
+                        time.sleep(2.5)
+                        os._exit(0)
                     signal.signal(signal.SIGHUP, signal.SIG_DFL)
+                    if os.path.exists(sys.argv[3]):
+                        signal.signal(signal.SIGTERM, stop_slowly)
                     s = socket.socket()
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    s.bind(("127.0.0.1", int(os.environ["KISS_WEB_PORT"])))
+                    for delay in (0.5, 1.0, 2.0, 4.0, 8.0, 0):
+                        try:
+                            s.bind(("127.0.0.1", int(os.environ["KISS_WEB_PORT"])))
+                            break
+                        except OSError as exc:
+                            if exc.errno != errno.EADDRINUSE or not delay:
+                                raise
+                            time.sleep(delay)
                     s.listen()
-                    time.sleep(120)' "$0"
+                    endpoint = {{"url": "wss://127.0.0.1:1/", "token": "t", "pid": os.getpid()}}
+                    with open(sys.argv[2], "w") as f:
+                        json.dump(endpoint, f, indent=2)
+                    time.sleep(120)' "$0" "$home/sorcar-local.json" "$home/kiss-web.slow-stop"
                     """
                 ),
                 encoding="utf-8",
@@ -1318,13 +1337,18 @@ def test_detached_start_replaces_the_daemon_of_an_earlier_install(sandbox: Sandb
     """A second install stops the first one's daemon, which holds the port.
 
     The machine has neither lsof nor fuser (a minimal container), so the
-    pid comes from the endpoint file the daemon wrote.
+    pid comes from the endpoint file the daemon wrote.  The first daemon
+    takes 2.5 s to die of SIGTERM, as on a loaded machine: the new one
+    binds the port once it is free.
     """
     project = sandbox.project()
     sandbox.uname("Linux")
     sandbox.stub("systemctl", "exit 1\n")
     start = f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"'
+    slow_stop = sandbox.home / ".kiss" / "kiss-web.slow-stop"
+    slow_stop.write_text("", encoding="utf-8")
     assert "kiss-web is up" in sandbox.run(start).stdout
+    slow_stop.unlink()
     first = sandbox.pids.read_text(encoding="utf-8").split()[-1]
     # Another build of the app: the daemon no longer serves this runtime.
     (project / "src" / "kiss" / "a.py").write_text("x = 2\n", encoding="utf-8")

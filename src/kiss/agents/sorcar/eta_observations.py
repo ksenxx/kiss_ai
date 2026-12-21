@@ -63,6 +63,7 @@ when it corrects its estimate).
 
 from __future__ import annotations
 
+import functools
 import re
 import sqlite3
 import time
@@ -166,17 +167,22 @@ def _select(sql: str, params: Iterable[object]) -> list[sqlite3.Row]:
         return db.execute(sql, tuple(params)).fetchall()
 
 
-def _select_by_ids(select: str, ids: list[str]) -> list[sqlite3.Row]:
-    """Return the rows of *select* (which ends with ``IN``) for *ids*, a chunk per statement."""
+def _select_by_ids(
+    select: str, ids: list[str], own: persistence._RowFilter = persistence._EVERY_ROW,
+) -> list[sqlite3.Row]:
+    """Return the rows of *select* (which ends with ``IN``) for *ids* that *own* keeps.
+
+    A chunk of the ids per statement.
+    """
     rows: list[sqlite3.Row] = []
     for start in range(0, len(ids), _ID_CHUNK):
         chunk = ids[start:start + _ID_CHUNK]
-        rows += _select(f"{select}({','.join('?' * len(chunk))})", chunk)
+        rows += _select(f"{select}({','.join('?' * len(chunk))}) {own[0]}", [*chunk, *own[1]])
     return rows
 
 
-def _predictor_rows(since: float) -> list[sqlite3.Row]:
-    """Return the history rows of the estimates asked since *since* (epoch seconds).
+def _predictor_rows(since: float, own: persistence._RowFilter) -> list[sqlite3.Row]:
+    """Return the history rows *own* keeps of the estimates asked since *since* (epoch seconds).
 
     Only the runs the task-info panel started (side-channel rows): the
     SEA's own carry its name; the ones the ``/ask`` agent answered
@@ -184,16 +190,23 @@ def _predictor_rows(since: float) -> list[sqlite3.Row]:
     (the ``task`` index serves the prefix range).
     """
     after = LEGACY_QUESTION[:-1] + chr(ord(LEGACY_QUESTION[-1]) + 1)
-    return _select(_PREDICTOR_SELECT + "sea = ?", (since, PREDICTOR_SEA)) + _select(
-        _PREDICTOR_SELECT + "task >= ? AND task < ? AND sea IS NOT ?",
-        (since, LEGACY_QUESTION, after, PREDICTOR_SEA),
+    return _select(
+        _PREDICTOR_SELECT + f"sea = ? {own[0]}", (since, PREDICTOR_SEA, *own[1]),
+    ) + _select(
+        _PREDICTOR_SELECT + f"task >= ? AND task < ? AND sea IS NOT ? {own[0]}",
+        (since, LEGACY_QUESTION, after, PREDICTOR_SEA, *own[1]),
     )
 
 
-def _child_spans(task_ids: list[str]) -> dict[str, list[tuple[int, int]]]:
-    """Return per task the ``(start, end)`` of its sub-agents (epoch ms; end 0 while running)."""
+def _child_spans(
+    task_ids: list[str], own: persistence._RowFilter = persistence._EVERY_ROW,
+) -> dict[str, list[tuple[int, int]]]:
+    """Return per task the ``(start, end)`` of its sub-agents (epoch ms; end 0 while running).
+
+    Of the sub-agents' rows that *own* keeps.
+    """
     spans: dict[str, list[tuple[int, int]]] = {}
-    for row in _select_by_ids(_CHILD_SELECT, task_ids):
+    for row in _select_by_ids(_CHILD_SELECT, task_ids, own):
         start = launch_ms(row["start_ts"], row["timestamp"])
         spans.setdefault(row["parent_task_id"], []).append((start, end_ms(row["end_ts"])))
     return spans
@@ -263,7 +276,20 @@ def _features(
     }
 
 
-def predictions(days: float = HISTORY_DAYS) -> list[dict[str, Any]]:
+@functools.lru_cache(maxsize=1 << 14)
+def _read(answer: str) -> time_left.Split:
+    """Return :func:`time_left.split` of *answer*, remembered.
+
+    Every update reads all the answers of the last days again, and an
+    ended answer never changes: remembering them saves the most of the
+    time :func:`predictions` takes.
+    """
+    return time_left.split(answer)
+
+
+def predictions(
+    days: float = HISTORY_DAYS, own: persistence._RowFilter = persistence._EVERY_ROW,
+) -> list[dict[str, Any]]:
     """Return every estimate of the last *days* days that states numbers, oldest first.
 
     Each is an observation (see the module docstring): what was known
@@ -280,16 +306,21 @@ def predictions(days: float = HISTORY_DAYS) -> list[dict[str, Any]]:
 
     Args:
         days: How far back to read.
+        own: Only the rows this filter keeps (``kiss.server.access.own_rows_sql``):
+            the estimates recorded for one user, of that user's tasks
+            and their sub-agents.  How long somebody's tasks took is
+            theirs, so the estimates shown to a user are corrected
+            with that user's past and nobody else's.
     """
     asked: dict[str, list[tuple[float, sqlite3.Row]]] = {}
-    for row in _predictor_rows(time.time() - days * 86400.0):
+    for row in _predictor_rows(time.time() - days * 86400.0, own):
         named = TARGET.search(row["task"] or "")
         task_id = named[1] if named else row["parent_task_id"]
         asked_at = millisecond(named[2] if named else repr(float(row["timestamp"])))
         asked.setdefault(task_id, []).append((asked_at, row))
     ids = list(asked)
-    tasks = {row["id"]: row for row in _select_by_ids(_TASK_SELECT, ids)}
-    children = _child_spans(ids)
+    tasks = {row["id"]: row for row in _select_by_ids(_TASK_SELECT, ids, own)}
+    children = _child_spans(ids, own)
     found: list[dict[str, Any]] = []
     for task_id, made in asked.items():
         task = tasks.get(task_id)
@@ -298,7 +329,7 @@ def predictions(days: float = HISTORY_DAYS) -> list[dict[str, Any]]:
         ended_at = end_ms(task["end_ts"]) / 1000.0
         mine: list[dict[str, Any]] = []  # the task's estimates so far, oldest first
         for asked_at, row in sorted(made, key=itemgetter(0)):
-            read = time_left.split(row["result"] or "")
+            read = _read(row["result"] or "")
             agent = read.agent or read.estimate
             answered_ms = end_ms(row["end_ts"])
             if agent is None or read.estimate is None or not answered_ms:

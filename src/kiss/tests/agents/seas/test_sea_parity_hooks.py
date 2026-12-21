@@ -135,6 +135,50 @@ class ProfileSea(WorkerSea):
 '''
 
 
+FAILING_HOOKS_SEA_SOURCE = f'''\
+import os
+from typing import Any
+
+from kiss.agents.seas.base.base_sea import Verdict, WorkerSea
+
+STRICT = os.environ.get({MODE_ENV!r}) == "strict"
+
+
+class FailingHooksSea(WorkerSea):
+    """Fixture SEA: both hooks fail as a stale helper module made the ``eta`` SEA's fail."""
+
+    optional_hooks = () if STRICT else ("llm_call_hook", "tool_call_hook")
+
+    def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+        return settings | {{
+            "model": {MODEL!r},
+            "tool_profile": "none",
+            "model_config": {{"base_url": os.environ[{URL_ENV!r}], "api_key": "local"}},
+        }}
+
+    def tools(self, tools: list) -> list:
+        return tools + [self.note]
+
+    def note(self, text: str) -> str:
+        """Keep a note."""
+        return "noted " + text
+
+    def called(self, hook: str) -> None:
+        with open(os.path.join(os.path.dirname(__file__), "calls"), "a") as calls:
+            calls.write(hook + "\\n")
+
+    def llm_call_hook(self, new_messages: list[Any]) -> list[Any]:
+        if STRICT:
+            return new_messages
+        self.called("llm_call_hook")
+        raise ImportError("cannot import name 'no_task' from 'task_digest'")
+
+    def tool_call_hook(self, name: str, args: dict[str, Any]) -> Verdict:
+        self.called("tool_call_hook")
+        raise TypeError("predictions() got an unexpected keyword argument 'own'")
+'''
+
+
 @pytest.fixture
 def sea_path(tmp_path: Path) -> Path:
     """Write the fixture SEA as ``parity/parity_sea.py`` and return its path."""
@@ -347,6 +391,128 @@ class TestHeadlessPath:
     def test_unknown_sea_name_lists_the_known_ones(self) -> None:
         with pytest.raises(SeaError, match=r"unknown SEA 'no-such-sea'; known names: .*sh"):
             run_sea("no-such-sea", "task")
+
+
+class TestFailingHook:
+    """A hook that raises: passed over when its class calls it optional, a closed guard else."""
+
+    @pytest.fixture
+    def failing(self, tmp_path: Path) -> Path:
+        path = tmp_path / "failing" / "failing_sea.py"
+        path.parent.mkdir()
+        path.write_text(FAILING_HOOKS_SEA_SOURCE, encoding="utf-8")
+        return path
+
+    def test_an_optional_hook_that_raises_is_disabled_and_the_run_goes_on(
+        self, failing: Path, env: pytest.MonkeyPatch, tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        script = [tool_call_body("note", {"text": "a"}, 1000), finish_body("<p>estimate</p>")]
+        with serve(script) as (url, requests), caplog.at_level("WARNING", "kiss.sea_commands"):
+            env.setenv(URL_ENV, url)
+            outcome = run_sea(failing, "Estimate.", work_dir=str(tmp_path), save_trajectories=False)
+        assert outcome.error == "" and outcome.success, outcome
+        assert "estimate" in outcome.result
+        # Neither failure was told to the model as a failed request: two replies, two requests.
+        assert len(requests) == 2 and outcome.total_steps == 2
+        (noted,) = tool_results(requests[1])
+        assert noted.startswith("noted a"), "the call ran as if no hook were there"
+        # Each hook ran once: disabled at its first failure, for the calls that followed.
+        calls = (failing.parent / "calls").read_text().split()
+        assert calls == ["llm_call_hook", "tool_call_hook"]
+        # One record for each failure: that the hook is disabled, with the traceback.
+        records = [r for r in caplog.records if r.name == "kiss.sea_commands"]
+        assert len(records) == 2 and all(record.exc_info for record in records)
+        assert all("disabled for the rest of the run" in r.getMessage() for r in records)
+
+    def test_a_hook_not_called_optional_fails_closed_as_a_guard_must(
+        self, failing: Path, env: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        env.setenv(MODE_ENV, "strict")
+        with serve([tool_call_body("note", {"text": "a"}, 1000)]) as (url, requests):
+            env.setenv(URL_ENV, url)
+            outcome = run_sea(failing, "Estimate.", work_dir=str(tmp_path), save_trajectories=False)
+        assert not outcome.success
+        result = " ".join(outcome.result.split())  # the YAML folds the long line
+        assert "failed with 3 consecutive errors" in result and "tool_call_hook() of SEA" in result
+        # The hook was asked about every call and never passed over: the tool did not run.
+        assert (failing.parent / "calls").read_text().split() == ["tool_call_hook"] * 3
+        assert "noted" not in json.dumps([request["messages"] for request in requests])
+
+    def test_optional_is_said_by_the_class_that_defines_the_hook(self) -> None:
+        class Adds(BaseSea):
+            optional_hooks = ("tool_call_hook", "llm_response_hook")
+
+            def tool_call_hook(self, name: str, args: dict[str, Any]) -> Verdict:
+                raise RuntimeError("adds")
+
+            def llm_response_hook(self, reply: LLMReply) -> Verdict:
+                return None  # type: ignore[return-value]  # a broken optional hook
+
+        class Guards(Adds):
+            def tool_call_hook(self, name: str, args: dict[str, Any]) -> Verdict:
+                return refuse("guarded") if name == "Bash" else super().tool_call_hook(name, args)
+
+        run = evaluate_sea([Guards()], "task")
+        # The base's hook is passed over; the override, which lists nothing, still guards.
+        assert run.tool_call_hook("Bash", {}).text == "guarded"
+        with pytest.raises(SeaError, match=r"tool_call_hook\(\) .* raised: RuntimeError: adds"):
+            run.tool_call_hook("Write", {})
+        assert run.llm_response_hook(LLMReply("hello")).allowed
+
+    def test_a_disabled_hook_is_asked_again_by_the_next_run_on_the_same_hooks(self) -> None:
+        """The daemon runs every ``<task>`` block and queued follow-up on one SEA's hooks."""
+        asked: list[str] = []
+
+        class Adds(BaseSea):
+            optional_hooks = ("tool_call_hook",)
+
+            def tool_call_hook(self, name: str, args: dict[str, Any]) -> Verdict:
+                asked.append(name)
+                raise RuntimeError("adds")
+
+        run = evaluate_sea([Adds()], "task")
+        for block in ("first", "second"):
+            run.tools_hook([])  # a run builds its toolset when it starts
+            assert run.tool_call_hook(f"{block}-a", {}).allowed
+            assert run.tool_call_hook(f"{block}-b", {}).allowed
+        assert asked == ["first-a", "second-a"], "disabled for its run, asked again by the next"
+
+    def test_a_function_is_judged_as_the_hook_it_is_bound_as(self) -> None:
+        """``optional_hooks`` names hooks, not functions: an alias is the hook it is bound as."""
+
+        def fails(self: BaseSea, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("broken")
+
+        class Guard(BaseSea):
+            optional_hooks = ("llm_call_hook",)
+            llm_call_hook = fails
+            tool_call_hook = fails
+
+        class Adds(BaseSea):
+            optional_hooks = ("tool_call_hook",)
+            tool_call_hook = fails
+
+        guard = evaluate_sea([Guard()], "task")
+        assert guard.llm_call_hook(["m"]) == ["m"], "the optional hook is passed over"
+        for _ in range(2):  # the guard sharing its function stays a guard
+            with pytest.raises(SeaError, match=r"raised: RuntimeError: broken"):
+                guard.tool_call_hook("Bash", {})
+        adds = evaluate_sea([Adds()], "task")
+        assert adds.tool_call_hook("Bash", {}).allowed and adds.tool_call_hook("Bash", {}).allowed
+
+        # A function a strict base and an opting-in subclass both bind stays a guard.
+        class Strict(BaseSea):
+            tool_call_hook = fails
+
+        class OptsIn(Strict):
+            optional_hooks = ("tool_call_hook",)
+            tool_call_hook = fails
+
+        shared = evaluate_sea([OptsIn()], "task")
+        for _ in range(2):
+            with pytest.raises(SeaError, match=r"raised: RuntimeError: broken"):
+                shared.tool_call_hook("Bash", {})
 
 
 class TestContract:

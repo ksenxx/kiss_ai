@@ -115,6 +115,10 @@ class _Feed:
                 return
             if msg["type"] == "debugger_detached":
                 self._end = f"the tab's debugger was detached: {msg.get('reason')}"
+                if msg.get("reason") == "target_closed":
+                    # Chrome's word for a tab that closed and for one that went to a page
+                    # no extension may debug: the tab may still be there.
+                    self._end = tab_mirror.Taken(self._end)
             elif self._backlog and self._size + size > MAX_BACKLOG:
                 self._backlog.clear()
                 self._end = (
@@ -218,7 +222,10 @@ class ChromeTabSession:
                 the "debugging this browser" bar), the extension's
                 connection was lost, another session took the tab, or
                 the viewer fell more than :data:`MAX_BACKLOG` behind
-                (or the bridge behind what the extension sent it).
+                (or the bridge behind what the extension sent it).  The
+                reason is a :class:`~kiss.agents.sorcar.tab_mirror.Taken`
+                when Chrome says the tab closed, which it says of a
+                living tab it took the debugger from as well.
 
         Raises:
             TabGoneError: Chrome has no such tab (any more).

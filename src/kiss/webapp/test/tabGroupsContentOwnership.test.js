@@ -12,11 +12,14 @@
 //     on both layouts: the desktop remote's split layout, where files
 //     sit on the content pane's row (#content-tab-list), and a stacked
 //     surface, where the file screen's strip (#tab-list) lists them;
-//   * a dialog dismissed over a top-level file in the content pane (its
-//     owning chat was retired, so the file owns itself) hands focus back
-//     to the composer, never to BODY.
+//   * a question dismissed over a top-level file in the content pane
+//     (its owning chat was retired, so the file owns itself) hands focus
+//     back to the composer, never to BODY.  The question is asked in
+//     the file's own view, under its Save bar.
 
 'use strict';
+
+/* global require, console, process */
 
 const assert = require('assert');
 const h = require('./ui_antipattern_harness');
@@ -153,16 +156,20 @@ async function testKeepEditingOverATopLevelFileFocusesTheComposer() {
     `#content-tab-list .chat-tab[data-tab-id="${file}"]`,
   );
   // The user is on the close control when the question opens; the
-  // click's blur (a mouse click drops the focus ring) means the dialog
+  // click's blur (a mouse click drops the focus ring) means the question
   // has no usable opener to go back to and focus has to fall back.
   const closeBtn = entry.querySelector('.chat-tab-close');
   closeBtn.focus();
   h.click(win, closeBtn);
-  const toast = win.document.querySelector(
-    '[data-notification-id^="close-dirty-"]',
+  const asked = h.question(win, 'close-dirty-' + file);
+  assert.ok(asked, 'closing the dirty file asks first');
+  assert.ok(
+    asked.previousElementSibling.classList.contains('content-save-bar') &&
+      asked.parentNode.classList.contains('content-tab-view'),
+    "in the file's own view, under its Save bar",
   );
-  assert.ok(toast, 'closing the dirty file asks first');
-  h.click(win, h.toastButton(toast, 'Keep editing'));
+  assert.strictEqual(h.all(win, '.kiss-notification').length, 0);
+  h.click(win, h.questionButton(asked, 'Keep editing'));
   assert.ok(tabRecord(win, file), 'Keep editing leaves the file open');
   assert.strictEqual(
     win.document.activeElement,

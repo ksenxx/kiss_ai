@@ -30,6 +30,7 @@ debugger, which takes no second attachment to a tab.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -69,6 +70,7 @@ from kiss.tests.server.test_browser_tab_service import (
 )
 from kiss.tests.server.test_user_browser_relay import (
     Daemon,
+    Peer,
     StandIn,
     bind,
     box,  # noqa: F401  (fixture used by param name)
@@ -313,3 +315,107 @@ def test_a_call_relayed_from_another_machine_is_shown_by_the_daemon_of_the_chrom
     shown = page.wait("openBrowserTab", url=url, title="Blank", browser="Your Chrome")
     box.chrome(stream, "close_tab", {"tabId": answer["result"]["id"]}, 20)
     page.wait("closeBrowserTab", tab_id=shown["tab_id"])
+
+
+def _about(page: Peer, tab_id: str) -> list[dict[str, Any]]:
+    """What *page* was told about the Browser tab *tab_id* so far, in order."""
+    return [frame for frame in list(page.frames) if frame.get("tab_id") == tab_id]
+
+
+def _after(page: Peer, tab_id: str, since: int, kind: str) -> dict[str, Any]:
+    """Wait for *page* to be told a *kind* about the Browser tab *tab_id*, the first *since* aside.
+
+    Returns:
+        The first such frame.
+    """
+    found: list[dict[str, Any]] = _wait(
+        lambda: [frame for frame in _about(page, tab_id)[since:] if frame["type"] == kind],
+        f"a {kind} about {tab_id}",
+    )
+    return found[0]
+
+
+def _pictures(page: Peer, tab_id: str) -> list[dict[str, Any]]:
+    """The pictures of the Browser tab *tab_id* that *page* has got, each acknowledged once.
+
+    As a page does: one that owes two acknowledgements is sent no
+    picture.  A picture's frame says that it was acknowledged.
+    """
+    got = page.of_kind("browserFrame", tab_id=tab_id)
+    for frame in got:
+        if "acknowledged" not in frame:
+            frame["acknowledged"] = True
+            page.send({"type": "browserFrameAck", "tab_id": tab_id})
+    return got
+
+
+@posix_only("the relay harness of test_user_browser_relay.py runs there only")
+def test_a_tab_chrome_takes_its_debugger_from_keeps_its_browser_tab(
+    daemon: Daemon, box: StandIn, chrome: _Chrome
+) -> None:
+    """Chrome ends the debugger of a tab that goes to a page no extension may debug; the tab lives.
+
+    So its Browser tab stays.  While Chrome refuses the debugger the
+    page that shows the tab is told so in Chrome's words, and again at
+    once after the address an action answers with: a page takes an
+    address for the end of an error.  Back on a page that can be shown
+    the tab is shown again, as it is after the next action in it, which
+    opens no second Browser tab.  What Chrome refuses is tried again at
+    a pace, and not sooner for a try that was due when a viewer's
+    report got the tab shown.  The Browser tab closes with its Chrome
+    tab, also while Chrome refuses.
+
+    Not reachable at will, in ``MirroredTab``: an end worded "the tab
+    closed" for a mirror that has ended (``_on_ended``), and a refusal
+    that arrives once it has (``_attach_later``).  The end of a tab
+    that did close, Chrome's "tab removed" and its answer to an attach
+    reach the daemon on threads of their own, in any order.
+    """
+    page = daemon.page()
+    stream = bind(daemon, box, page)
+    url, away = chrome.site + "/blank", "chrome://version/"
+    refusal = "Cannot access a chrome:// URL"
+    tab = box.chrome(stream, "open_tab", {"url": url}, 20)[0]["result"]["id"]
+    shown = page.wait("openBrowserTab", url=url)["tab_id"]
+    show = {"type": "browserViewport", "tab_id": shown, "width": 500, "height": 400}
+    page.send(show)
+    _wait(lambda: _pictures(page, shown), "the page")
+    target = chrome.browser.pages()[url]
+
+    heard = len(_about(page, shown))
+    chrome.browser.navigate_page(target, away)
+    assert refusal in _after(page, shown, heard, "browserError")["text"]
+    heard = len(_about(page, shown))
+    page.send({**show, "width": 400})  # reported while the next try is waited for: tried at once
+    assert refusal in _after(page, shown, heard, "browserError")["text"]
+    heard = len(_about(page, shown))
+    assert box.chrome(stream, "activate_tab", {"tabId": tab}, 20)[0]["result"]["url"] == away
+    state = _after(page, shown, heard, "browserState")
+    again = _after(page, shown, _about(page, shown).index(state) + 1, "browserError")
+    assert state["url"] == away and refusal in again["text"]
+    assert again["ts"] - state["ts"] < 500  # with the address, not by the next try seconds later
+
+    heard, seen = len(_about(page, shown)), len(_pictures(page, shown))
+    chrome.browser.navigate_page(target, url)
+    assert _after(page, shown, heard, "browserState")["url"] == url
+    _wait(lambda: len(_pictures(page, shown)) > seen, "the page again")
+    paint = {"tabId": tab, "script": "document.body.style.background = '#0f0'; 1"}
+    assert box.chrome(stream, "evaluate", paint, 20)[0] == {"result": 1}
+    _wait(lambda: any(map(_is_green, _pictures(page, shown))), "the page now")
+    assert len(page.of_kind("openBrowserTab")) == 1 and not page.of_kind("closeBrowserTab")
+
+    heard = len(_about(page, shown))
+    chrome.browser.navigate_page(target, away)
+    first = _after(page, shown, heard, "browserError")
+    again = _after(page, shown, _about(page, shown).index(first) + 1, "browserError")
+    assert refusal in first["text"] and again["ts"] - first["ts"] > 1500  # no faster than that
+
+    seen = len(_pictures(page, shown))
+    chrome.browser.navigate_page(target, url)
+    page.send(show)  # shown at once on the viewer's word: the try that was due is not made
+    _wait(lambda: len(_pictures(page, shown)) > seen, "the page, on the viewer's word")
+    heard, left = len(_about(page, shown)), time.time() * 1000
+    chrome.browser.navigate_page(target, away)
+    assert _after(page, shown, heard, "browserError")["ts"] - left > 1950  # a wait of its own
+    chrome.browser.close_page(target)
+    page.wait("closeBrowserTab", tab_id=shown)

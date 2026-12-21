@@ -1105,6 +1105,44 @@ def mark_version_seen(context_or_page) -> None:
     )
 
 
+def compact_mode_off(context_or_page) -> None:
+    """Make a fresh Playwright profile one that turned Compact mode off.
+
+    Compact mode is on by default (``storedCompactMode`` in
+    ``media/main.js``): a running task reads as one line and a card.
+    Tests about the full transcript (every panel of every step) want
+    the mode off, as a browser keeps it once the "..." menu's Compact
+    mode line turned it off.  A setting the page stored itself is left
+    as it is, so a test that turns the mode on keeps it across reloads.
+    The mobile layout has the mode on whatever is stored.
+
+    Args:
+        context_or_page: A Playwright ``BrowserContext`` or ``Page``;
+            ``add_init_script`` is called on it.
+    """
+    context_or_page.add_init_script(
+        "try { if (localStorage.getItem('kissCompactMode') === null)"
+        " localStorage.setItem('kissCompactMode', 'off'); } catch (e) {}"
+    )
+
+
+def turn_compact_mode_off(page) -> None:
+    """Turn Compact mode off on a loaded page, with the "..." menu's line.
+
+    For a page that keeps no setting (one written with ``set_content``
+    on ``about:blank``, whose localStorage throws), where
+    ``compact_mode_off`` has nothing to store into: the line's press
+    holds for the page.
+
+    Args:
+        page: A Playwright ``Page`` showing the chat page.
+    """
+    page.evaluate(
+        "() => { const line = document.getElementById('compact-btn');"
+        " if (line.getAttribute('aria-checked') === 'true') line.click(); }"
+    )
+
+
 def reload_retrying_network_change(page, **reload_kwargs) -> None:
     """Reload the Playwright *page*, retrying ``ERR_NETWORK_CHANGED``.
 
@@ -1186,6 +1224,42 @@ def click_row_menu_item(row, control: str) -> None:
     """
     row.locator(":scope > .sidebar-item-more").click()
     row.locator(":scope > .sidebar-item-actions").locator(control).click()
+
+
+_STRIP_OPTION_JS = """([id, value]) => {
+  const option = Array.from(document.getElementById(id).options)
+    .find(o => o.value === value && !o.disabled);
+  return option ? [option.index, option.textContent] : null;
+}"""
+
+
+def pick_in_strip(page, select_id: str, value: str, typed: str | None = None) -> None:
+    """Pick an entry of a drop-down of the bottom strip, as a user does.
+
+    The machine, working directory and project drop-downs of the strip
+    along the bottom of the window (``#bottom-strip`` in
+    ``media/chat.html``) are buttons that open a list with a search box
+    (``media/searchSelect.js``); the ``<select>`` behind each is hidden
+    and only names the entries.  The button is pressed, the entry's
+    text is typed into the search box and the entry is clicked.
+
+    Args:
+        page: A ``playwright.sync_api.Page`` showing the app.
+        select_id: ``"chat-machine"``, ``"chat-workdir"`` or
+            ``"chat-project"``.
+        value: The value of the entry's ``<option>`` (a machine's name,
+            a folder's path, a project's id).
+        typed: What to type into the search box; the entry's own text
+            when omitted.
+    """
+    wrap = page.locator(f"#{select_id}-wrap")
+    wrap.locator(".strip-select-btn").click()
+    search = wrap.locator(".search-select-search")
+    search.wait_for(state="visible")
+    page.wait_for_function(f"arg => ({_STRIP_OPTION_JS})(arg) !== null", arg=[select_id, value])
+    index, text = page.evaluate(_STRIP_OPTION_JS, [select_id, value])
+    search.fill(text if typed is None else typed)
+    wrap.locator(f'.search-select-item[data-index="{index}"]').click()
 
 
 def pytest_addoption(parser):

@@ -4,7 +4,7 @@
 # add your name here
 """Chat tabs whose tasks run on a registered remote machine.
 
-The machine drop-down at the top of a chat page chooses where the
+The machine drop-down in the bottom strip of a chat page chooses where the
 tab's tasks run; a ``submit`` carries the choice as ``machine`` (empty
 for this machine).  A click on a remote machine's row of the CHATS
 panel binds a tab the same way: its ``resumeSession`` carries the
@@ -48,7 +48,7 @@ What else the stream carries:
 * **The binding.**  ``tabMachine {tabId, machine}`` tells every surface
   which machine a tab is bound to (on bind and on unbind), and
   ``tabMachines {machines}`` names every binding to a connection on its
-  ``ready``, so the chat header's drop-down agrees across surfaces.
+  ``ready``, so the bottom strip's drop-down agrees across surfaces.
   A sub-agent tab that joins a stream (its ``resumeSession``, or an
   ``openSubagentTab`` a replay announced) is told the same way: the
   drop-down shows the machine for the sub-agent tab as for its
@@ -102,6 +102,7 @@ from typing import Any
 
 from kiss.agents.sorcar.machines import Machine, MachineError
 from kiss.agents.sorcar.persistence import _record_steer_input, _task_user
+from kiss.server import users
 from kiss.server.json_printer import named_tab
 from kiss.server.machine_stream import DROPPED_FIELDS, MachineStream
 from kiss.server.remote_views import RemoteViews, registered_machine, registered_name
@@ -135,7 +136,7 @@ the machine's too: the chat's history is there, and this daemon,
 which holds none of it, would answer that the chat ends here.
 
 A model pick (``selectModel``) is not one: it is for the machine the
-chat header's drop-down shows, which the page names in its ``machine``
+bottom strip's drop-down shows, which the page names in its ``machine``
 field (:func:`~kiss.server.sidebar_panels.machine_models_reply`).
 """
 
@@ -167,7 +168,7 @@ _DROPPED_FIELDS = DROPPED_FIELDS + ("workDir", "tabScopeWorkDir", "machineWorkDi
 runs the task in its own configured working directory.  A ``run``
 keeps it: its sender names the directory on the machine (empty for
 the machine's configured one).  A ``submit`` names that directory as
-``machineWorkDir``, the folder its page's header shows for the
+``machineWorkDir``, the folder its page's bottom strip shows for the
 machine, which goes to the machine as the command's ``workDir``
 (:meth:`RemoteTab._frame`).
 """
@@ -383,7 +384,13 @@ class RemoteTab(MachineStream):
         the machine, whatever folder was picked for the tab over there.
         A command of a guest's tab names the guest (:attr:`user`); what
         a client wrote there itself never got this far
-        (``ServerApi.dispatch``).
+        (``ServerApi.dispatch``).  Every command names whose it is
+        (``user``), for the machine to carry out only those of its
+        owner and of the people it lets sign in: a client's command is
+        stamped where it is dispatched, and one this daemon sends for
+        the tab itself (the ``resumeSession`` of a replay, the
+        ``closeTab`` of an unbind) is the tab's user's, this machine's
+        owner's for the owner's tab.
         """
         dropped = _DROPPED_RUN_FIELDS if cmd.get("type") == "run" else _DROPPED_FIELDS
         frame = {k: v for k, v in cmd.items() if k not in dropped}
@@ -392,6 +399,8 @@ class RemoteTab(MachineStream):
             frame["workDir"] = folder
         if self.user:
             frame["tabUser"] = self.user
+        if "user" not in frame:
+            frame["user"] = self.user or users.owner_now()
         return frame
 
     def stamp_replay(self, cmd: dict[str, Any], conn_id: str) -> None:
@@ -754,6 +763,15 @@ class RemoteTabs:
                 cmd["user"] = _task_user(parent_task_id.strip(), stamped)
                 if stamped and not cmd["user"]:
                     cmd["noUser"] = True
+            # The machine carries out the tasks of its owner and of the
+            # people it lets sign in, by the address this daemon names.
+            # A task of the scheduler is nobody's and names none: it
+            # goes there on the word of this machine's owner, whose
+            # schedule it is, and still says that nobody sent it
+            # (``noUser``, ``cronJob``, its text), so that a machine of
+            # the same owner records it as nobody's.
+            if not cmd.get("user"):
+                cmd["user"] = users.owner_now()
             tab = self._bind(tab_id, machine_name, cmd, str(cmd.get("prompt", "") or ""))
             if tab is None:
                 return True
@@ -1611,7 +1629,12 @@ class RemoteTabs:
         then sets it, as a local chat's would).  A resume of a
         sub-agent task joins its tab to the task's stream: the stream
         that announced the task (``new_tab``) or carries it as its own
-        run.  A tab that left that stream (its sub-agent over, closed,
+        run, when the stream is one of the tab's user
+        (:attr:`RemoteTab.user`).  The id of a task is no key to the
+        stream of somebody else: such a resume is handled here, as one
+        of a task this machine does not have, and its sender is told
+        nothing of the machine.  A tab that left that stream (its
+        sub-agent over, closed,
         or showing something else since) does not join it again: a
         page's own resume of the ``new_tab`` it was sent before, landing
         after the tab left, is consumed and changes nothing; it is
@@ -1697,10 +1720,12 @@ class RemoteTabs:
         ended: RemoteTab | None = None
         orphans: list[str] = []
         unjoined = False  # a sub-agent tab left its stream for a local chat
+        user = self._backend._agent_server.tab_registry.user_of(tab_id)
         with self._lock:
             tab = next(
                 (t for t in self._tabs.values()
-                 if task_id and (task_id in t.task_ids or task_id == t.task_id)),
+                 if task_id and t.user == user
+                 and (task_id in t.task_ids or task_id == t.task_id)),
                 None,
             )
             if tab is not None:
@@ -1761,7 +1786,7 @@ class RemoteTabs:
                     # sub-agent tab joining its parent's stream, or a
                     # root tab moved to another): told before its
                     # transcript, as a bound tab's binding precedes its
-                    # frames, so the chat header's drop-down shows the
+                    # frames, so the bottom strip's drop-down shows the
                     # machine for the sub-agent tab as for its parent.
                     # Delivered under the stream's lock that just made
                     # the tab one of its own: a frame of the tab already

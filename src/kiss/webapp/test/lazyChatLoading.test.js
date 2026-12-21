@@ -221,7 +221,8 @@ function outline(taskId, steer) {
 
 /**
  * What a lazy replay sends first of the finished task *taskId*; the
- * stub names the messages typed into the task (*steers*).
+ * stub says that one of its panels shows a picture (the Read) and
+ * names the messages typed into the task (*steers*).
  */
 function finished(taskId, steers) {
   return [
@@ -231,6 +232,7 @@ function finished(taskId, steers) {
       type: 'trajectory',
       count: 6,
       lazy: {taskId, upto: UPTO},
+      pictured: 1,
       steers: steers || [STEER],
     },
     RESULT_CARD,
@@ -536,6 +538,12 @@ function kind(el) {
   const is = cls => el.classList.contains(cls);
   if (is('task-panel')) return 'task';
   if (is('trajectory')) return 'trajectory';
+  // The lines of the chat: the page's own, no event sent.  A task
+  // that is over has the Timeline line after its Task Info line,
+  // and the Artifacts line where it has a picture to show.
+  if (is('task-info')) return 'info';
+  if (is('compact-timeline')) return 'timeline';
+  if (is('compact-artifacts')) return 'artifacts';
   if (is('rc')) return 'result';
   if (is('followup-bar')) return 'suggestion';
   if (is('tc-summary')) return 'summary';
@@ -563,6 +571,14 @@ function summaries(root) {
   return Array.from(root.querySelectorAll('.tc-summary'));
 }
 
+/** What the row *label* of the opened Task Info line *line* says. */
+function infoRow(line, label) {
+  const item = Array.from(line.querySelectorAll('.meta-item')).find(
+    li => li.querySelector('.meta-label').textContent === label + ':',
+  );
+  return item.querySelector('.meta-value').textContent;
+}
+
 /** How long a panel's footer says it took. */
 function elapsed(panel) {
   return panel.querySelector('.panel-elapsed').textContent;
@@ -573,6 +589,7 @@ function elapsed(panel) {
 // Opening a chat: every way the page asks for a transcript says it
 // takes it in pieces, and a finished task is its text, a folded empty
 // Trajectory panel that says how many panels it holds, and its result.
+// The page stands the task's Task Info line after the panel.
 function testFinishedTaskFirstLoad() {
   const {win, posted} = makePage();
   const O = win.document.getElementById('output');
@@ -595,8 +612,10 @@ function testFinishedTaskFirstLoad() {
 
   assert.deepStrictEqual(
     shown(O),
-    ['task', 'trajectory', 'result', 'suggestion'],
-    'the task text, the Trajectory panel, the result and the suggestion',
+    ['task', 'trajectory', 'info', 'timeline', 'artifacts', 'result', 'suggestion'],
+    'the task text, the Trajectory panel with the lines of the chat after ' +
+      'it (the Artifacts line for the picture the daemon holds), the result ' +
+      'and the suggestion',
   );
   const stub = O.querySelector(':scope > .trajectory');
   assert.ok(stub.classList.contains('collapsed'), 'the Trajectory is folded');
@@ -625,12 +644,20 @@ function testFinishedTaskFirstLoad() {
   assert.strictEqual(adjacent[0].lazy, true, 'getAdjacentTask asks lazily');
   win.close();
 
-  // A task stopped before its result: the stub closes the transcript,
-  // and the steps are the daemon's count (no result card tells them).
+  // A task stopped before its result: the stub and the Task Info line
+  // close the transcript, and the steps are the daemon's count (no
+  // result card tells them).
   const stopped = openPage();
   replay(stopped.win, stopped.tabId, stoppedFinished(TASK));
-  assert.deepStrictEqual(shown(stopped.O), ['task', 'trajectory']);
-  assert.strictEqual(preview(stopped.O.lastElementChild), '3 events');
+  assert.deepStrictEqual(
+    shown(stopped.O),
+    ['task', 'trajectory', 'info', 'timeline'],
+    'no panel of it shows a picture: no Artifacts line',
+  );
+  assert.strictEqual(
+    preview(stopped.O.querySelector(':scope > .trajectory')),
+    '3 events',
+  );
   assert.strictEqual(statusMetrics(stopped.win).steps, 'Steps: 1');
   stopped.win.close();
   console.log('  ok - a finished task loads as text, Trajectory stub, result');
@@ -692,7 +719,12 @@ function testTrajectoryClickLoadsTheOutline() {
   assert.strictEqual(preview(stub), '6 events', 'the count is unchanged');
   assert.deepStrictEqual(toggle(page, stub), [], 'a loaded panel asks nothing');
   assert.strictEqual(requests(posted).length, 1);
-  assert.deepStrictEqual(shown(O), ['task', 'trajectory', 'result', 'suggestion']);
+  assert.deepStrictEqual(
+    shown(O),
+    ['task', 'trajectory', 'info', 'timeline', 'artifacts', 'result', 'suggestion'],
+    'what the panel loaded is inside it: the Artifacts line stands for the ' +
+      'picture on the page now',
+  );
   win.close();
   console.log('  ok - opening the Trajectory loads the outline once');
 }
@@ -778,7 +810,7 @@ function testResultCardsLeftOut() {
   replay(win, tabId, sessionsFinished(TASK));
   assert.deepStrictEqual(
     shown(O),
-    ['task', 'trajectory', 'result', 'result'],
+    ['task', 'trajectory', 'info', 'timeline', 'result', 'result'],
     'both sessions show their result',
   );
   assert.strictEqual(statusMetrics(win).steps, 'Steps: 3');
@@ -855,6 +887,12 @@ function testStaleAnswersAreDropped() {
   const fresh = O.querySelector(':scope > .trajectory');
   assert.notStrictEqual(fresh, stub, 'the replay rebuilt the transcript');
   assert.ok(!O.contains(stub), 'the old panel is off the page');
+  assert.deepStrictEqual(
+    shown(O),
+    ['task', 'trajectory', 'info', 'timeline', 'artifacts', 'result', 'suggestion'],
+    "the page's one Task Info line follows the new Trajectory panel, and " +
+      'the other lines follow it',
+  );
   answer(win, req, outline(TASK));
   assert.strictEqual(body(stub).children.length, 0, 'the old panel: dropped');
   assert.ok(fresh.classList.contains('lazy-unloaded'), 'the new one: untouched');
@@ -948,8 +986,9 @@ function testRunningTaskOutlineThenLiveStream() {
   const {win, posted, O} = page;
   assert.deepStrictEqual(
     shown(O),
-    ['task', 'summary', 'read', 'message', 'thoughts', 'fan-out'],
-    'the outline is on the page as it is, in no Trajectory panel',
+    ['task', 'info', 'summary', 'read', 'message', 'thoughts', 'fan-out'],
+    'the outline is on the page as it is, in no Trajectory panel: ' +
+      "the Task Info line follows the task's text",
   );
   const lazy = summaries(O)[0];
   assert.ok(lazy.classList.contains('collapsed'), 'the summary is folded');
@@ -990,7 +1029,11 @@ function testRunningTaskOutlineThenLiveStream() {
     {type: 'task_done', success: true},
   ]);
   send(win, {type: 'status', running: false, tabId: page.tabId});
-  assert.deepStrictEqual(shown(O), ['task', 'trajectory', 'result']);
+  assert.deepStrictEqual(
+    shown(O),
+    ['task', 'trajectory', 'info', 'timeline', 'artifacts', 'result'],
+    'the lines of the chat follow the Trajectory panel of the task that ended',
+  );
   const traj = O.querySelector(':scope > .trajectory');
   assert.ok(traj.classList.contains('collapsed'), 'the end folds the task');
   assert.ok(!traj.classList.contains('lazy-unloaded'), 'its panels are here');
@@ -1032,15 +1075,17 @@ function testNeighbourTaskLoadsItsOwnPieces() {
   const above = loadTaskAbove(page, sessionsFinished('task-0'));
   assert.deepStrictEqual(
     shown(above),
-    ['task', 'trajectory', 'result', 'result'],
-    'the neighbour is its text, its Trajectory panel and its results',
+    ['task', 'trajectory', 'info', 'result', 'result'],
+    'the neighbour is its text, its Trajectory panel, a Task Info line of ' +
+      'its own and its results',
   );
   const theirs = above.querySelector(':scope > .trajectory');
   assert.ok(theirs.classList.contains('lazy-unloaded'));
   assert.strictEqual(preview(theirs), '6 events');
-  // The status row follows the task in view, here the neighbour.
+  // The status row stays with the tab's own task, whatever task is in
+  // view: the neighbour's figures are in its own Task Info line.
   const row = statusMetrics(win);
-  assert.strictEqual(row.steps, 'Steps: 3', "the daemon's count of its steps");
+  assert.strictEqual(row.steps, 'Steps: 4', "the steps of the tab's own task");
 
   const req = open(page, theirs);
   assert.deepStrictEqual(
@@ -1067,6 +1112,17 @@ function testNeighbourTaskLoadsItsOwnPieces() {
   assert.deepStrictEqual(kinds(summary), ['thoughts', 'bash']);
 
   assert.deepStrictEqual(statusMetrics(win), row, 'a piece counts no step');
+  const info = above.querySelector(':scope > .task-info');
+  assert.deepStrictEqual(
+    toggle(page, info),
+    [],
+    'its Task Info line asks nothing',
+  );
+  assert.strictEqual(
+    infoRow(info, 'Steps'),
+    '3',
+    "the daemon's count of the neighbour's steps, not what its pieces show",
+  );
   assert.ok(stub.classList.contains('lazy-unloaded'), 'the task below waits');
   assert.strictEqual(body(stub).children.length, 0);
   assert.strictEqual(preview(stub), '6 events');
@@ -1158,6 +1214,11 @@ function exportedTrajectory(page, cmd) {
     doc.querySelectorAll('.lazy-unloaded, .lazy-note').length,
     0,
     'nothing in the export waits for the daemon',
+  );
+  assert.strictEqual(
+    doc.querySelectorAll('.task-info').length,
+    0,
+    'the Task Info line of the page is not copied with the transcript',
   );
   return doc.querySelector('.share-task:last-child > .trajectory');
 }
@@ -1427,6 +1488,40 @@ function testShareExportLoadsTheScreenFirst() {
   assert.strictEqual(exports[0].chatId, CHAT, 'the chat on screen');
   assert.ok(exports[0].html.includes('Let me look.'), 'with the loaded panel');
   late.win.close();
+
+  // A running task can be sent without the panels compact mode folds
+  // (`lazy_gone` says where each stood): that is no screen to copy.
+  // The export has the task sent again, whole, and asks for the
+  // chat's tasks once it is there.
+  const folded = openPage();
+  send(folded.win, {type: 'status', running: true, tabId: folded.tabId});
+  replay(folded.win, folded.tabId, [
+    SETTINGS,
+    {type: 'lazy_gone', kinds: 'p', steers: []},
+    ...thoughts('Next one.', T0 + 7500),
+  ]);
+  click(folded.win, byId(folded.win, 'share-btn'));
+  assert.ok(lastMsg(folded.posted, 'resumeSession'), 'the task is asked for');
+  assert.ok(!lastMsg(folded.posted, 'shareChatTasks'), 'the tasks are not yet');
+  replay(folded.win, folded.tabId, [
+    SETTINGS,
+    PROMPT,
+    ...thoughts('Next one.', T0 + 7500),
+  ]);
+  const asked = lastMsg(folded.posted, 'shareChatTasks');
+  send(folded.win, {
+    type: 'share_tasks',
+    tabId: asked.tabId,
+    chatId: asked.chatId,
+    token: asked.token,
+    tasks: [],
+    truncated: false,
+  });
+  assert.ok(
+    lastMsg(folded.posted, 'shareChat').html.includes('Do the thing.'),
+    'the export holds what the first replay left out',
+  );
+  folded.win.close();
   console.log('  ok - the share export loads the screen the daemon left out');
 }
 
@@ -1446,12 +1541,16 @@ function testLatePanelJoinsTheUnloadedTrajectory() {
   });
   assert.deepStrictEqual(
     shown(O),
-    ['task', 'trajectory', 'result', 'suggestion', 'answer'],
+    ['task', 'trajectory', 'info', 'timeline', 'artifacts', 'result', 'suggestion', 'answer'],
     'the late answer shows where it arrives',
   );
   assert.strictEqual(preview(stub), '6 events');
   send(win, {type: 'status', running: false, tabId});
-  assert.deepStrictEqual(shown(O), ['task', 'trajectory', 'result', 'suggestion']);
+  assert.deepStrictEqual(
+    shown(O),
+    ['task', 'trajectory', 'info', 'timeline', 'artifacts', 'result', 'suggestion'],
+    'the fold takes the late panel and leaves the lines of the chat',
+  );
   assert.ok(stub.classList.contains('lazy-unloaded'), 'still not loaded');
   assert.strictEqual(
     preview(stub),

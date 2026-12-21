@@ -90,6 +90,8 @@ SERVICE_HOSTS: dict[str, tuple[str, ...]] = {
 # attacker-chosen host.  Loopback endpoints are additionally accepted
 # at store time (same-machine development/test token servers have no
 # egress risk — the same exception Sentinel makes for plaintext HTTP).
+# Every service may besides renew at the KISS Connect that this
+# machine's office serves (:func:`valid_token_endpoint`).
 TOKEN_ENDPOINT_HOSTS: dict[str, tuple[str, ...]] = {
     "msteams": ("login.microsoftonline.com",),
     # ``oauth2_refresh_token`` entries (device-authorization sign-ins
@@ -121,7 +123,12 @@ def valid_token_endpoint(service: str, url: Any) -> bool:
 
     Returns:
         True for an ``https://`` URL on the service's pinned token
-        host, or any valid http(s) URL to a loopback host.
+        host, any valid http(s) URL to a loopback host, and the token
+        endpoint of the KISS Connect that this machine's office serves
+        (:func:`kiss.server.office.is_connect_token_endpoint`).  A
+        sign-in made through that KISS Connect renews there: what is
+        posted to it is the refresh token it issued itself, and the
+        provider's own never leaves it.
     """
     from urllib.parse import urlparse
 
@@ -137,7 +144,13 @@ def valid_token_endpoint(service: str, url: Any) -> bool:
         # enrollment (msteams-pending) pin the same token endpoints as
         # their root service.
         allowed = TOKEN_ENDPOINT_HOSTS.get(service_root(service), ())
-    return parsed.scheme == "https" and host in allowed
+    if parsed.scheme == "https" and host in allowed:
+        return True
+    # Loaded here: only an endpoint that no service pins gets this far,
+    # and nothing else of this package needs the server's modules.
+    from kiss.server.office import is_connect_token_endpoint
+
+    return is_connect_token_endpoint(url)
 
 
 def service_root(service: str) -> str:

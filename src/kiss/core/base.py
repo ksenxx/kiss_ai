@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from kiss.core import config as config_module
+from kiss.core import user_context
 from kiss.core.brand import render_brand
 from kiss.core.locked import locked_call
 from kiss.core.models.model_info import get_max_context_length
@@ -240,9 +241,15 @@ class Base:
 
         Under a :func:`collecting_trajectories` scope the path is
         recorded on it, or nothing is written when the scope says so.
+
+        A run made for a guest of the machine
+        (:mod:`kiss.core.user_context`) writes nothing either: the
+        artifacts directory is the machine's, its files are served to
+        the owner's trajectory page, and the prompts, messages and tool
+        exchanges of a guest's run are the guest's.
         """
         scope = self._trajectory_scope
-        if scope is not None and not scope.save:
+        if (scope is not None and not scope.save) or user_context.current() is not None:
             return
         path = self.get_trajectory_path()
         atomic_write_text(path, dump_yaml(self._build_state_dict(), indent=2))

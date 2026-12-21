@@ -7,8 +7,9 @@
 
 While the reader of a chat is inside a task's transcript, below the task's own panel, a
 copy of the panel (the sticky task prompt, ``.sticky-task``) stands at the top of the
-chat: as wide as the panel and at its right edge, a long text cut to three lines (to one
-in a short chat).  It appears once all of the panel that would show under it has left the
+chat, under the room the transcript keeps at its start for the chat view's button: as
+wide as the panel and at its right edge, a long text cut to three lines (to one in a
+short chat).  It appears once all of the panel that would show under it has left the
 view, the start of the next task of the thread pushes it out through the top, and that
 task's text takes its place.  A click on it scrolls to the task's own panel; a wheel
 turned or a finger dragged on it scrolls the transcript it lies on.  The test reads the
@@ -22,6 +23,7 @@ from typing import Any
 
 from playwright.sync_api import Browser, CDPSession, Page, sync_playwright
 
+from kiss.tests.conftest import turn_compact_mode_off
 from kiss.tests.webapp.test_chat_follows_beside_content_tab import (
     _EACH,
     _PARAGRAPHS,
@@ -38,28 +40,39 @@ _TOP = "() => { document.getElementById('output').scrollTop = 0; }"
 # The sticky prompt and the task panels of the transcript, measured from the chat's top
 # edge (`right`: from its right edge): whether the prompt shows, its text, how many lines
 # of it show and whether that is all of them, its box and the point of the window at its
-# middle; each panel's text and box; where the task after the one on screen starts; the
-# chat's scroll offset and whether "New output" shows.
+# middle, and whether a press right above it meets a task panel (`band`); each panel's
+# text and box and whether it shows (it is met at its middle, under the prompt or not);
+# where the task after the one on screen starts; the chat's scroll offset and whether
+# "New output" shows.  The chat's top edge is the line tasks rest on: `room` pixels under
+# the transcript's own, the room the transcript keeps at its start (its scroll padding)
+# for the chat view's button.
 _LOOK = """() => {
   const out = document.getElementById('output');
   const view = out.getBoundingClientRect();
+  const room = parseFloat(getComputedStyle(out).scrollPaddingTop);
   const box = el => {
     const r = el.getBoundingClientRect();
-    return {top: r.top - view.top, bottom: r.bottom - view.top, width: r.width,
+    return {top: r.top - view.top - room, bottom: r.bottom - view.top - room, width: r.width,
             right: view.right - r.right};
+  };
+  const shows = el => {
+    const r = el.getBoundingClientRect();
+    return document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2).includes(el);
   };
   const sticky = document.querySelector('.sticky-task');
   const text = sticky.querySelector('.sticky-task-text');
   const place = sticky.getBoundingClientRect();
+  const above = document.elementFromPoint(place.left + place.width / 2, place.top - 2);
   return {
     shown: !sticky.hidden, text: text.textContent, ...box(sticky),
     middle: [place.left + place.width / 2, place.top + place.height / 2],
+    band: !!above && !!above.closest('.task-panel'),
     lines: Math.round(text.clientHeight / parseFloat(getComputedStyle(text).lineHeight)),
     cut: text.scrollHeight > text.clientHeight + 1,
     panels: [...out.querySelectorAll('.task-panel')].map(
-      panel => ({text: panel.dataset.rawText, ...box(panel)})),
-    next: out.lastElementChild.getBoundingClientRect().top - view.top,
-    at: out.scrollTop, pill: !document.querySelector('.new-output-btn').hidden,
+      panel => ({text: panel.dataset.rawText, ...box(panel), shows: shows(panel)})),
+    next: out.lastElementChild.getBoundingClientRect().top - view.top - room,
+    at: out.scrollTop, pill: !document.querySelector('.new-output-btn').hidden, room,
   };
 }"""
 # Scroll the chat, as its reader does, so that the top of the task panel `index` is
@@ -67,7 +80,9 @@ _LOOK = """() => {
 _PUT = """([index, offset]) => {
   const out = document.getElementById('output');
   const panel = out.querySelectorAll('.task-panel')[index];
-  out.scrollTop += panel.getBoundingClientRect().top - out.getBoundingClientRect().top - offset;
+  const room = parseFloat(getComputedStyle(out).scrollPaddingTop);
+  out.scrollTop +=
+    panel.getBoundingClientRect().top - out.getBoundingClientRect().top - room - offset;
 }"""
 # A finger put on the sticky prompt and dragged up by `distance` pixels.
 _DRAG = """distance => {
@@ -78,6 +93,8 @@ _DRAG = """distance => {
 }"""
 # Fold, or unfold, the panel that holds what the task on screen said.
 _FOLD = "() => document.querySelector('#output > .llm-panel > .llm-panel-hdr').click()"
+# Fold, or unfold, task panel `index`.
+_FOLD_TASK = "index => document.querySelectorAll('#output .task-panel-h')[index].click()"
 # Open a tab for a sub-agent of the chat on screen and show it; resolves to the tab's id.
 _SUBAGENT = """([parent, description]) => {
   window.__post({type: 'new_tab', task_id: 'sub-1', parent_tab_id: parent, taskId: ''});
@@ -105,6 +122,7 @@ def _open(browser: Browser) -> tuple[Page, CDPSession]:
         " document.getElementById('kiss-server-loading').style.display = 'none'; }"
     )
     assert page.evaluate("() => window.__iifeError") is None
+    turn_compact_mode_off(page)
     return page, cdp
 
 
@@ -168,13 +186,14 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
         assert seen["at"] > 0 and not seen["shown"] and not seen["panels"], seen
 
         # A task runs and its chat follows its end: the panel with its text is out of
-        # view, and a copy of it stands on the chat's top edge, box for box.
+        # view, and a copy of it stands on the chat's top edge, box for box: under the
+        # room of the chat view's button (32px for a mouse, and 4px).
         page.evaluate(_PLAIN, {"type": "status", "running": True, "attached": True, "tabId": tab})
         page.evaluate(_PLAIN, _replay(tab, []))
         seen = _look(page, _EACH, _said(_PARAGRAPHS, tabId=tab))
         (panel,) = seen["panels"]
         height = panel["bottom"] - panel["top"]
-        assert panel["bottom"] < 0 and seen["shown"], seen
+        assert panel["bottom"] < 0 and seen["shown"] and seen["room"] == 36, seen
         assert (seen["text"], seen["cut"]) == ("Describe the fox.", False), seen
         assert (seen["top"], seen["bottom"]) == (0, height), seen
         assert (seen["width"], seen["right"]) == (panel["width"], panel["right"]), seen
@@ -182,9 +201,12 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
         # At the top of the chat the panel shows itself, as it does resting on the top
         # edge; three pixels further, the copy covers what is left of it.
         assert not _look(page, _TOP)["shown"]
-        assert not _put(page, 0, 0)["shown"]
+        seen = _put(page, 0, 0)
+        assert not seen["shown"] and seen["panels"][0]["shows"], seen
         seen = _put(page, 0, -3)
         assert seen["shown"] and (seen["top"], seen["bottom"]) == (0, height), seen
+        # The panel does not show through the room over its copy, nor take a press there.
+        assert not seen["panels"][0]["shows"] and not seen["band"], seen
 
         # A wheel turned on the copy, or a finger dragged, scrolls the transcript under it.
         at = seen["at"]
@@ -218,6 +240,22 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
         assert seen["top"] == 0 and height < long_height < 2 * height, seen
         assert (seen["width"], seen["right"]) == (
             seen["panels"][0]["width"], seen["panels"][0]["right"]), seen
+        # A click on it lands the neighbour's panel, not the container around it, on the
+        # chat's top edge.
+        page.mouse.click(*seen["middle"])
+        seen = _look(page)
+        assert not seen["shown"] and abs(seen["panels"][0]["top"]) < 1, seen
+        # Folded, that panel is lower than its copy, which covers it three pixels up.  A
+        # click on the copy lands it on the chat's top edge again, where it shows itself.
+        seen = _look(page, _FOLD_TASK, 0)
+        assert seen["panels"][0]["bottom"] - seen["panels"][0]["top"] < height, seen
+        seen = _put(page, 0, -3)
+        assert seen["shown"] and not seen["panels"][0]["shows"], seen
+        page.mouse.click(*seen["middle"])
+        seen = _look(page)
+        assert not seen["shown"] and seen["panels"][0]["shows"], seen
+        assert abs(seen["panels"][0]["top"]) < 1, seen
+        page.evaluate(_FOLD_TASK, 0)
         # The next task's start pushes the copy out through the chat's top edge: it ends
         # where that task's panel starts, 40 pixels down.
         seen = _put(page, 1, 40)
@@ -226,7 +264,8 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
         assert (seen["top"], seen["bottom"]) == (start - long_height, start), seen
         # Each task's text takes the place of the one before as its panel leaves the view.
         assert not _put(page, 1, 0)["shown"]
-        assert _put(page, 1, -3)["text"] == "Describe the fox."
+        seen = _put(page, 1, -3)
+        assert seen["text"] == "Describe the fox." and not seen["panels"][1]["shows"], seen
         # The reader folds what the task said: the task after starts right under it, and
         # pushes the copy out.  Unfolded, with no scroll, it starts far down again and the
         # copy is back in place.
@@ -240,6 +279,9 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
         assert seen["next"] > 400, seen
         seen = _put(page, 2, -3)
         assert seen["shown"] and (seen["text"], seen["top"]) == ("Count the hens.", 0), seen
+        # The panel whose copy that one replaced shows again.
+        seen = _put(page, 1, 0)
+        assert not seen["shown"] and seen["panels"][1]["shows"], seen
 
         # A short chat spares the room of one line of the long text, and a chat shorter
         # still none; the three lines are back with the room.

@@ -6,7 +6,7 @@
 
 Each browser tab running the standalone web client is one webapp
 instance.  The working directory is a single daemon-wide value: a
-``setWorkDir`` from any instance (the chat-header work-dir drop-down, the
+``setWorkDir`` from any instance (the bottom-strip work-dir drop-down, the
 Explorer's check mark) adopts it for every task of every instance and
 every browser window, persists it as ``config.json`` ``work_dir`` and
 is broadcast back as ``workDirChanged``.  Nothing is pinned per tab:

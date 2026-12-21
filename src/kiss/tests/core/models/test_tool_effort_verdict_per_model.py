@@ -38,6 +38,8 @@ from typing import Any
 import pytest
 
 from kiss.core import stop_signal
+from kiss.core.models.model_families import same_model_and_effort
+from kiss.core.models.model_info import model as build_model
 from kiss.core.models.openai_compatible_model import (
     _ADAPTIVE_TOOL_EFFORT_VERDICTS,
     OpenAICompatibleModel,
@@ -223,11 +225,29 @@ class TestVerdictIsPerModel:
         ], observed
 
     def test_verdicts_are_keyed_by_endpoint_and_model(self) -> None:
-        """Both models must end up with their own cached verdict."""
+        """Both models must end up with their own cached verdict.
+
+        The sub-agent dispatch check reads it: a model whose tool turns
+        go out without the effort is one worker at every effort (audit
+        2026-12-20, F3), where the check took ``high`` and ``low`` for
+        two.
+        """
         with ScriptedOpenAIServer(_PerModelPolicy()) as server:
             _run(_make_model(server.base_url, _REJECTING_MODEL))
             _run(_make_model(server.base_url, _ACCEPTING_MODEL))
             base_url = server.base_url
+            high = {"base_url": base_url, "api_key": "test-key", "reasoning_effort": "high"}
+            low = high | {"reasoning_effort": "low"}
+            for name in (_REJECTING_MODEL, _ACCEPTING_MODEL):
+                before = len(server.requests)
+                for config in (high, low):
+                    turn = build_model(name, model_config=config)
+                    assert isinstance(turn, OpenAICompatibleModel)
+                    turn.initialize("Do the thing.")
+                    _run(turn)
+                sent = [r.body.get("reasoning_effort") for r in server.requests[before:]]
+                assert sent == ([None, None] if name == _REJECTING_MODEL else ["high", "low"])
+                assert same_model_and_effort(name, name, high, low) == (sent[0] == sent[1])
         assert _ADAPTIVE_TOOL_EFFORT_VERDICTS[(base_url, _REJECTING_MODEL)] is False
         assert _ADAPTIVE_TOOL_EFFORT_VERDICTS[(base_url, _ACCEPTING_MODEL)] is True
 
@@ -304,7 +324,10 @@ def test_an_unsupported_effort_value_is_no_verdict_on_the_combination() -> None:
     The endpoint accepts ``tools`` + ``reasoning_effort`` and merely
     refuses ``xhigh``: the turn still recovers (retried without the
     effort, the value named in the log), but the endpoint/model pair is
-    left unprobed, so a later model asking for ``high`` sends it.
+    left unprobed, so a later model asking for ``high`` sends it.  The
+    turn recovers the same way once the pair has its verdict: asked
+    again after the accepted ``high``, ``xhigh`` used to fail the turn
+    with the endpoint's 400 (audit 2026-12-20, F3).
     """
     with ScriptedOpenAIServer(_unsupported_value_policy) as server:
         too_high = OpenAICompatibleModel(
@@ -317,8 +340,11 @@ def test_an_unsupported_effort_value_is_no_verdict_on_the_combination() -> None:
         _run(too_high)
         assert (server.base_url, _ACCEPTING_MODEL) not in _ADAPTIVE_TOOL_EFFORT_VERDICTS
         _run(_make_model(server.base_url, _ACCEPTING_MODEL))
+        assert _ADAPTIVE_TOOL_EFFORT_VERDICTS[(server.base_url, _ACCEPTING_MODEL)] is True
+        _run(too_high)
+        assert _ADAPTIVE_TOOL_EFFORT_VERDICTS[(server.base_url, _ACCEPTING_MODEL)] is True
         efforts = [r.body.get("reasoning_effort") for r in server.requests]
-    assert efforts == ["xhigh", None, "high"], efforts
+    assert efforts == ["xhigh", None, "high", "xhigh", None], efforts
 
 
 @pytest.mark.usefixtures("clean_verdicts")

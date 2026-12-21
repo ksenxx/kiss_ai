@@ -84,6 +84,9 @@ PING = {"type": "ping"}
 GUEST = "guest@example.com"
 """A user of a machine that asks to be enrolled, whom no daemon here lets sign in."""
 
+ALLOWED = "allowed@example.com"
+"""A user every daemon here lets sign in, where it serves several users: a guest, not the owner."""
+
 NOT_A_DAEMON = "did not answer the enrolment as a Sorcar daemon"
 """What an add says, after the URL, of a reply to its request that no daemon gives."""
 
@@ -284,8 +287,11 @@ def _empty_registry() -> Iterator[None]:
 
 @contextmanager
 def _daemon(home: Path, password: str = PASSWORD) -> Iterator[RemoteDaemon]:
-    """Run a daemon in *home* with the remote password *password* (none when empty)."""
-    daemon = start_remote_daemon(home, password=password)
+    """Run a daemon in *home* with the remote password *password* (none when empty).
+
+    Its settings let :data:`ALLOWED` sign in, which a daemon of one user does not read.
+    """
+    daemon = start_remote_daemon(home, password=password, config={"allowed_users": [ALLOWED]})
     try:
         yield daemon
     finally:
@@ -784,13 +790,14 @@ def test_a_tunnel_cannot_change_what_a_link_is_for(relay: Relay, tunnelled: mach
     that it is none.  A daemon that believed it would take the link
     for a program of its own machine and serve what the link forwards
     for a guest as its owner's.  The daemon answers the guest's
-    ``getCronJobs`` as it answers a guest: only the owner may.
+    ``getRecommendations`` as it answers a guest: only the owner may.
+    The guest is one the daemon lets sign in (:data:`ALLOWED`).
     """
     relay.rewrite = _no_link
     link = mach.MachineLink(tunnelled)
     try:
-        asked = {"type": "getCronJobs", "user": GUEST, "tabUser": GUEST}
-        reply = link.request(asked, "cronJobs")
+        asked = {"type": "getRecommendations", "user": ALLOWED, "tabUser": ALLOWED}
+        reply = link.request(asked, "recommendations")
     finally:
         link.close()
     assert reply.get("error") == users.OWNER_ONLY
@@ -800,8 +807,9 @@ def test_a_machine_that_names_no_role_still_speaks_for_its_users(remote: RemoteD
     """Whatever a machine's finish says its connection is for, the daemon keeps the users it names.
 
     This machine's finish names no role at all.  The daemon admits it
-    and answers the ``getCronJobs`` it forwards for a guest as it
+    and answers the ``getRecommendations`` it forwards for a guest as it
     answers a guest: a machine's connection is never the owner's own.
+    The guest is one the daemon lets sign in (:data:`ALLOWED`).
     """
     mach.add_and_introduce("box", remote.url, PASSWORD)
     key = mach.own_key()
@@ -811,11 +819,11 @@ def test_a_machine_that_names_no_role_still_speaks_for_its_users(remote: RemoteD
         session, _ = machine_channel.accept(hello, kem, json.loads(client.recv(timeout=10.0)), None)
         channel = session.channel(client=True)
         client.send(channel.seal(json.dumps(machine_channel.finish(session, key))))
-        asked = {"type": "getCronJobs", "user": GUEST, "tabUser": GUEST}
+        asked = {"type": "getRecommendations", "user": ALLOWED, "tabUser": ALLOWED}
         client.send(channel.seal(json.dumps(asked)))
         channel.limit = machine_channel.MESSAGE_MAX_BYTES
         reply: dict[str, Any] = {}
-        while reply.get("type") != "cronJobs":
+        while reply.get("type") != "recommendations":
             reply = json.loads(channel.open(client.recv(timeout=10.0)))
     assert reply.get("error") == users.OWNER_ONLY
 

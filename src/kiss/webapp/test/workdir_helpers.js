@@ -6,7 +6,8 @@
 // Shared page builder and drop-down helpers of the work-directory suites
 // (chatWorkDirSelect.test.js, chatMachineWorkDirs.test.js): a remote-chat
 // page over a recording transport plus readers and a picker for the
-// `#chat-workdir` select.
+// `#chat-workdir` select, the model of the bottom strip's folder
+// drop-down (the page shows its button, never the select).
 
 'use strict';
 
@@ -22,17 +23,25 @@ const openWindows = [];
  * Build a remote-chat jsdom page running panelCopy.js + api.js + main.js
  * over a recording transport.  `desktop` enables the remote desktop
  * layout (the activity bar's Explorer / Source Control views), which
- * main.js gates on the `(min-width: 900px)` media query.
+ * main.js gates on the `(min-width: 900px)` media query.  `lists`
+ * gives the drop-downs of the bottom strip their lists
+ * (media/searchSelect.js, as chat.html does): a press on a drop-down's
+ * button opens its list.  A list follows its select through a
+ * MutationObserver, whose records are delivered once the code that
+ * changed the select has returned, which for a synchronous test
+ * (runTests) is after its window is closed: such a test closes the
+ * list it opened, so that nothing is left to repaint then.
  *
  * @returns {{win: object, posted: Array<object>}}
  */
 function makePage(opts) {
-  const {desktop = false} = opts || {};
+  const {desktop = false, lists = false} = opts || {};
   const page = harness.makePage({
     bodyClass: 'remote-chat',
     // Named for chatDefaults.coverage.js, which measures the folder
     // code chatWorkDirSelect.test.js runs.
     sourceUrl: 'chatdefaults-main.js',
+    extraScripts: lists ? ['searchSelect.js'] : [],
     beforeScripts(win) {
       openWindows.push(win);
       if (desktop) {
@@ -73,10 +82,10 @@ function optionLabels(win) {
 
 /**
  * The directory the drop-down shows as current ('' = none).  What it
- * shows is the label its transparent select lies over: the selected
- * entry as a native list words it (the option's `label`: its text,
- * whole, between two left-to-right marks), whatever repainted the
- * select.
+ * shows is the label of its button: the selected entry of the select,
+ * which is never shown, as the list words it (the option's `label`:
+ * its text, whole, between two left-to-right marks), whatever
+ * repainted the select.
  */
 function currentDir(win) {
   const select = byId(win, 'chat-workdir');
@@ -87,7 +96,7 @@ function currentDir(win) {
     'the selected entry is shown between left-to-right marks',
   );
   assert.strictEqual(
-    select.previousElementSibling.textContent,
+    harness.stripLabel(win, 'chat-workdir'),
     option.label,
     'the label shows the selected entry',
   );

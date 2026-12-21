@@ -115,6 +115,7 @@ from pathlib import Path
 
 from kiss.core import pqc
 from kiss.core.machine_keys import (
+    MachineKeys,
     close_to_others,
     machine_keys,
     replace_durably,
@@ -311,6 +312,56 @@ def seal_plain(home: Path, plain: Path | None = None) -> None:
         write(home, text, file)
     elif held[0] is not None:
         _publish(home, _owner(home)[1], None)
+
+
+def renew(home: Path, old: MachineKeys, new: MachineKeys) -> str:
+    """Carry the sealed store of *home* over from the machine keys *old* to the keys *new*.
+
+    For a machine that gets new keys
+    (:mod:`kiss.scripts.renew_machine_keys`): what *old* signed is
+    signed by *new*, and the text of a machine home, which is sealed to
+    the machine's key, is sealed to the one of *new*.  A guest's text
+    stays sealed to the guest's key.  ``keys/`` of the machine home is
+    not read, so a store is carried over before *new* takes the place
+    of *old* there.
+
+    Args:
+        home: A KISS home: the machine's, or a guest's open store.
+        old: The keys the store was sealed with.
+        new: The keys it opens with from here on.
+
+    Returns:
+        Why the store was left as it is: *old* did not sign it, or
+        does not open it.  Empty when it was carried over, now or by
+        a renewal that was cut short, and for a home with no sealed
+        store.
+
+    Raises:
+        OSError: The sealed file cannot be read or written.
+    """
+    home = Path(os.path.realpath(home))
+    path = home / SEALED_FILE
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return ""
+    folder = _owner(home)[1]
+    seal_context, sign_context = _contexts(folder)
+    signature = data[-4 - int.from_bytes(data[-4:], "big") : -4]
+    sealed = data[: max(len(data) - len(signature) - 4, 0)]
+    try:
+        if pqc.verify(new.sign.public, sealed, signature, sign_context):
+            return ""
+        if not pqc.verify(old.sign.public, sealed, signature, sign_context):
+            raise pqc.Tampered("the keys that are replaced did not sign it")
+        if folder is None:
+            text = pqc.unseal(old.seal, sealed, seal_context)
+            sealed = pqc.seal(new.seal.public, text, seal_context)
+    except pqc.Tampered as error:
+        return f"{path}: {error}"
+    signature = pqc.sign(new.sign, sealed, sign_context)
+    write_durably(path, [sealed, signature, len(signature).to_bytes(4, "big")])
+    return ""
 
 
 def _files(home: Path, plain: Path | None) -> tuple[Path, Path]:

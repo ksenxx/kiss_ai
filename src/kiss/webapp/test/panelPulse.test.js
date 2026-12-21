@@ -236,12 +236,14 @@ test('the stylesheets carry the pulse and the machine strip', () => {
   });
   const body = win.document.body;
   assert.ok(body.classList.contains('remote-desktop'));
-  // The chat header strip ("machine > directory"): a breadcrumb from the
-  // chat column's left edge, in the body colour at the medium weight.
-  const header = computedOf(win, 'chat-header');
-  assert.strictEqual(header.justifyContent, 'start');
-  assert.strictEqual(header.fontWeight, '500');
-  assert.strictEqual(header.color, 'var(--fg)');
+  // The strip along the bottom of the window ("machine > directory"):
+  // a breadcrumb from the window's left edge, in the body colour at the
+  // medium weight, on the last row of the panes' grid.
+  const strip = computedOf(win, 'bottom-strip');
+  assert.strictEqual(strip.justifyContent, 'start');
+  assert.strictEqual(strip.fontWeight, '500');
+  assert.strictEqual(strip.color, 'var(--fg)');
+  assert.strictEqual(strip.gridArea, 'bottom');
   // The pulse: an active panel's header text, tool call and Thoughts
   // alike, breathes.
   send(win, {type: 'tool_call', name: 'Bash', command: 'sleep 1', ts: 1000});
@@ -259,8 +261,14 @@ test('the stylesheets carry the pulse and the machine strip', () => {
     /^panel-pulse\b/.test(win.getComputedStyle(thoughts.firstChild).animation),
     'the Thoughts header pulses too',
   );
-  // The machine drop-down is gone while empty.
+  // The machine drop-down is gone while empty: its span takes no room
+  // (the select in it is never shown; the button beside it is what a
+  // known name is read on).
   assert.strictEqual(byId(win, 'chat-machine').options.length, 0);
+  assert.strictEqual(computedOf(win, 'chat-machine-wrap').display, 'none');
+  send(win, {type: 'configData', config: {}, machine: 'laptop'});
+  assert.strictEqual(byId(win, 'chat-machine').options.length, 1);
+  assert.strictEqual(computedOf(win, 'chat-machine-wrap').display, 'flex');
   assert.strictEqual(computedOf(win, 'chat-machine').display, 'none');
   win.close();
 

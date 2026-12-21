@@ -120,8 +120,9 @@ Working rules:
 - Write a file longer than about 150 lines in `Write` / `Edit` calls of at most 150 lines
   each, the first chunk on disk before you compose the next. Save gathered facts to
   `<scratch dir>/` files before composing.
-- When the `Steps:` footer of a tool result ends in 9, make your next call `summary`;
-  otherwise the 10th, 20th, ... call is refused.
+- When the `Steps:` footer of a tool result ends in 9, put `summary` first in your next
+  reply, next to that reply's other calls; a missed one makes every later result carry a
+  reminder until it is made.
 
 ## Lessons from recent runs
 

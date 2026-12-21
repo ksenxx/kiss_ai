@@ -4,25 +4,21 @@
 // add your name here
 'use strict';
 
-// Helpers shared by the remote meta-drawer suites (remoteMetaMobileDrawer,
-// remoteMetaPanelInfo, sidebarChatModeDrawerAndComposer): the drawer's
-// open state, the getTaskUpdate polls the page posts and the daemon's
-// reply to one.
+// Helpers shared by the suites of the side panel's phone drawer and of the
+// task update (remoteMetaMobileDrawer, remoteMetaPanelInfo,
+// sidebarChatModeDrawerAndComposer, compactMode): the drawer's open
+// state, the getTaskUpdate polls the page posts and the daemon's reply
+// to one.
 
 const assert = require('assert');
 const {send, ofType, lastMsg} = require('./simplify2_harness');
 
-// How often main.js polls for the open panel's task update.
+// How often main.js polls for the task update while it is on screen.
 const POLL_MS = 5000;
 
 /** Whether the meta drawer is open. */
 function drawerOpen(win) {
   return win.document.getElementById('meta-panel').classList.contains('open');
-}
-
-/** Whether the meta drawer's overlay is open. */
-function overlayOpen(win) {
-  return win.document.getElementById('meta-overlay').classList.contains('open');
 }
 
 /** Every getTaskUpdate message posted so far, oldest first. */
@@ -69,7 +65,6 @@ function replyToPoll(win, poll, fields) {
 module.exports = {
   POLL_MS,
   drawerOpen,
-  overlayOpen,
   polls,
   pollCount,
   lastPoll,

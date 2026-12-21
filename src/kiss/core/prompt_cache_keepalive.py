@@ -34,6 +34,7 @@ from collections.abc import Callable
 from typing import Any
 
 from kiss.core import stop_signal
+from kiss.core.kiss_error import KISSError
 from kiss.core.models.model import collect_transcription_fees, open_transcription_fees
 from kiss.core.models.model_info import _lookup_model_info
 from kiss.core.tool_interrupt import call_without_injection
@@ -64,6 +65,22 @@ the limit is only reached when its abort could not reach the socket."""
 
 #: ``stop``: the stop event of the keep-alive whose thread this is.
 _ping_thread = threading.local()
+
+
+class PingFailedError(KISSError):
+    """A keep-alive ping whose reply reports a failure of its own.
+
+    The provider served the request, so what the reply says it read is
+    billed, and nothing says the cache holds the prompt: the ping kept
+    nothing warm.
+
+    Attributes:
+        response: The raw provider response of the ping, for cost accounting.
+    """
+
+    def __init__(self, message: str, response: Any) -> None:
+        super().__init__(message)
+        self.response = response
 
 
 def ping_stop_event() -> threading.Event | None:
@@ -166,7 +183,10 @@ class PromptCacheKeepAlive:
 
     The first ping is due :data:`KEEP_ALIVE_INTERVAL_SECONDS` after
     *cache_touched_at* (the start of the request that last touched the
-    cache), later ones the same interval after the previous ping.  The
+    cache), later ones the same interval after the previous ping.  A
+    ping answered as failed (:class:`PingFailedError`) is billed like the
+    others, so its reply joins ``responses``, and touched nothing:
+    ``last_ping_at`` stays the start of the last ping that did.  The
     thread stops as soon as the body finishes, after a ping fails, when
     the model reports that it needs no keep-alive (``None``), after
     *max_pings*, or when *may_ping* refuses the next one: it is asked
@@ -294,6 +314,9 @@ class PromptCacheKeepAlive:
                     self._function_map, self._tools_schema
                 )
             except Exception as e:
+                if isinstance(e, PingFailedError):
+                    # Answered, though as failed: billed like a ping that hit.
+                    self.responses.append(e.response)
                 if self._owner_stopped():
                     logger.debug("Prompt-cache keep-alive ping aborted by the task's stop")
                 else:

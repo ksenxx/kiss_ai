@@ -22,18 +22,18 @@
 
 body.remote-chat {
   /* main.css :root names, re-derived (see the header comment). */
-  --bg: var(--theme-editor-background, #0b0b0b);
-  --bg2: var(--theme-sideBar-background, #151515);
-  --surface: var(--theme-sideBar-background, #151515);
-  --surface2: var(--theme-input-background, #1f1f1f);
-  --menu-bg: var(--theme-editorWidget-background, #1f1f1f);
-  --code-bg: var(--theme-textCodeBlock-background, #151515);
-  --code-inline-fg: var(--theme-textPreformat-foreground, #fa8080);
+  --bg: var(--theme-editor-background, #0b0f14);
+  --bg2: var(--theme-sideBar-background, #121820);
+  --surface: var(--theme-sideBar-background, #121820);
+  --surface2: var(--theme-input-background, #1a212b);
+  --menu-bg: var(--theme-editorWidget-background, #1a212b);
+  --code-bg: var(--theme-textCodeBlock-background, #121820);
+  --code-inline-fg: var(--theme-textPreformat-foreground, #5fd4e6);
   --fg-strong: var(--theme-tab-activeForeground, #fff);
-  --fg: var(--theme-editor-foreground, #f0efec);
-  --dim: var(--theme-tab-inactiveForeground, #9c9a92);
-  --faint: var(--theme-input-placeholderForeground, #898781);
-  --icon: var(--theme-icon-foreground, #c3c2b7);
+  --fg: var(--theme-editor-foreground, #e7edf3);
+  --dim: var(--theme-tab-inactiveForeground, #93a1b0);
+  --faint: var(--theme-input-placeholderForeground, #8391a0);
+  --icon: var(--theme-icon-foreground, #b8c4d0);
   --accent: var(--theme-textLink-foreground, #4d9fff);
   --border: var(--theme-panel-border, #ffffff1a);
   --border-soft: var(--theme-sideBar-border, #ffffff14);
@@ -43,9 +43,9 @@ body.remote-chat {
   --hover: var(--theme-list-hoverBackground, #ffffff13);
   --hover-strong: var(--theme-toolbar-hoverBackground, #ffffff1a);
   --selected: var(--theme-list-inactiveSelectionBackground, #ffffff26);
-  --primary-bg: var(--theme-button-background, #efefef);
-  --primary-fg: var(--theme-button-foreground, #0b0b0b);
-  --primary-hover-bg: var(--theme-button-hoverBackground, #d7d7d7);
+  --primary-bg: var(--theme-button-background, #4d9fff);
+  --primary-fg: var(--theme-button-foreground, #0b0f14);
+  --primary-hover-bg: var(--theme-button-hoverBackground, #7ab8ff);
   --green: var(--theme-charts-green, #4cc38a);
   --red: var(--theme-charts-red, #ff5a5a);
   --yellow: var(--theme-charts-yellow, #e3c07b);
@@ -55,17 +55,16 @@ body.remote-chat {
   --warning: var(--theme-editorWarning-foreground, #e3c07b);
 
   /* Names used only by this file. */
-  --chip-bg: var(--theme-input-background, #1f1f1f);
+  --chip-bg: var(--theme-input-background, #1a212b);
   --chip-border: var(--theme-input-border, #ffffff26);
   --border-widget: var(--theme-widget-border, #ffffff1a);
   --link: var(--theme-textLink-foreground, #4d9fff);
   --link-active: var(--theme-textLink-activeForeground, #6aabf1);
-  --tabs-bg: var(--theme-editorGroupHeader-tabsBackground, #0b0b0b);
+  --tabs-bg: var(--theme-editorGroupHeader-tabsBackground, #0b0f14);
   --tab-active-line: var(--theme-tab-activeBorderTop, #ffffff26);
   --send-bg: var(--primary-bg);
   --send-fg: var(--primary-fg);
   --send-hover-bg: var(--primary-hover-bg);
-  --send-disabled-bg: color-mix(in srgb, var(--send-bg) 40%, transparent);
 
   /* main.css design tokens whose value depends on the theme: a token
      derived at :root keeps the dark value, so it is re-derived here. */
@@ -89,7 +88,7 @@ body.remote-chat {
   --panel-tint: color-mix(in srgb, var(--fg) 4%, transparent);
   --panel-line: color-mix(in srgb, var(--fg) 10%, transparent);
   --bubble-user-tint: color-mix(in srgb, var(--fg) 7%, transparent);
-  --running-fg: color-mix(in srgb, var(--brand-clay) 70%, var(--fg));
+  --running-fg: color-mix(in srgb, var(--brand-cyan) 70%, var(--fg));
   --scrollbar-thumb: color-mix(in srgb, var(--fg) 20%, transparent);
   --scrollbar-thumb-hover: color-mix(in srgb, var(--fg) 45%, transparent);
 
@@ -160,9 +159,10 @@ body.remote-chat.high-contrast .more-menu-item:hover:not(:disabled) {
    and no outlines, dim labels, and the active tab a quiet filled chip
    with a hairline (--tab-active-line; the high-contrast palettes make
    it a solid accent line).  #content-tab-bar is the content pane's row
-   (desktop split layout, below); the group strip (#tab-bar: the chat
-   on screen and its sub-agents) has smaller chip text; both rows keep
-   main.css's bottom hairline. */
+   (in the desktop split layout, below, and wherever the pane fills
+   the window); the group strip (#tab-bar: the chat on screen and its
+   sub-agents) has smaller chip text; both rows keep main.css's bottom
+   hairline. */
 body.remote-chat #content-tab-bar {
   background: var(--tabs-bg);
   padding: var(--space-2) var(--space-2-5) var(--space-1);
@@ -203,6 +203,31 @@ body.remote-chat #tab-bar .chat-tab.active {
 body.remote-chat #content-tab-bar .chat-tab-close,
 body.remote-chat #tab-bar .chat-tab-close { border-radius: var(--radius-sm); }
 
+/* A finger scrolls a row of tabs sideways only where it goes down on
+   the row's list, the box that scrolls: beside the list it turns the
+   phone's card instead (mobileSwipe.js), or moves nothing.  So under
+   a finger (a phone or tablet, body.remote-mobile) the list is as
+   tall as a finger needs, not as a tab.  The list of the group strip
+   is --tab-touch-h (44px) at least, the strip's top and bottom
+   padding being the list's own there, around tabs that are all as
+   tall as one with a close button (26px at the text size the page
+   starts with; bigger text makes the list taller).  The content
+   pane's row is that tall already, for the pane's button, and its
+   list reaches over the row's padding to the row's edges. */
+body.remote-chat.remote-mobile #tab-bar { padding-block: 0; }
+
+body.remote-chat.remote-mobile #tab-list {
+  min-height: var(--tab-touch-h);
+  padding-block: calc((var(--tab-touch-h) - 26px) / 2);
+}
+
+body.remote-chat.remote-mobile #content-tab-list {
+  align-self: stretch;
+  align-items: center;
+  margin-block: calc(-1 * var(--space-2)) calc(-1 * var(--space-1));
+  padding-block: var(--space-2) var(--space-1);
+}
+
 /* The content pane with nothing open (split layout). */
 body.remote-chat #content-pane-empty {
   height: 100%;
@@ -227,6 +252,30 @@ body.remote-chat #tab-status-bar {
   display: none;
 }
 
+/* The composer's box stands as far from the sides of its pane as the
+   box of the user-to-user chat does from the sides of its own: in a
+   pane of 640px or more --col-pad, which makes it as wide as the
+   transcript's column over it, and in a narrower one (a phone, a
+   chat pane with a file beside it) --space-2.  The 100% is the
+   pane's width, so the middle value of the clamp is far under the
+   least below 640px and far over the most from there on.  (A
+   container query would need an ancestor as wide as the pane: on
+   the desktop the pane is a column of #app's grid.)  The
+   autocomplete popup over the box keeps the box's edges: its 100% is
+   the width of the same pane. */
+body.remote-chat #input-area {
+  --composer-inset: clamp(var(--space-2), (100% - 639.99px) * 9999, var(--col-pad));
+
+  background: var(--bg);
+  border-top: none;
+  padding: var(--space-1) var(--composer-inset) var(--space-2-5);
+}
+
+body.remote-chat #autocomplete {
+  margin-left: var(--composer-inset);
+  margin-right: var(--composer-inset);
+}
+
 /* The button bar (#input-footer) stays visible while collapsed, or the
    button that folded it away does, so the bottom padding keeps its
    expanded value. */
@@ -234,55 +283,65 @@ body.remote-chat #input-area.drawer-collapsed {
   padding-top: var(--space-2-5);
 }
 
-body.remote-chat #input-area {
-  background: var(--bg);
-  border-top: none;
-  padding: var(--space-1) var(--space-3) calc(var(--space-2-5) + env(safe-area-inset-bottom, 0px));
+/* The strip along the bottom of the window lies under the composer
+   and keeps clear of a home indicator by itself (main.css
+   #bottom-strip).  A file shown in the chat's place has no strip:
+   the composer's button row is the last thing on the screen then,
+   and keeps clear of it. */
+body.remote-chat.content-tab-open #input-area {
+  padding-bottom: calc(var(--space-2-5) + env(safe-area-inset-bottom, 0px));
 }
 
 /* The composer, as in Claude Code Desktop: a raised box with a
    hairline, a 10px corner and a soft shadow.  Focus darkens the
-   hairline instead of adding a coloured glow. */
+   hairline instead of adding a coloured glow.  It has the measures
+   of the box people write to each other in (the .uc-box of the
+   user-to-user chat): the text stands 12px from the box's sides and
+   8px under its top, in a row of 40px while it is one line; the
+   buttons stand 6px from the sides, 4px under that row and 4px over
+   the box's bottom, 2px from each other. */
 body.remote-chat #input-container {
   background: var(--surface2);
   border: 1px solid var(--border-input);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-sm);
-  padding: var(--space-2) var(--space-2) var(--space-1-5) var(--space-3);
+  padding: var(--space-1-5) var(--space-1-5) var(--space-1);
 }
 
 body.remote-chat #input-container:focus-within {
   border-color: var(--border-hover);
 }
 
-body.remote-chat #task-input { min-height: 2.4em; }
+/* The text box brings 2px of padding of its own (main.css). */
+body.remote-chat #input-wrap { padding: 0 var(--space-1) var(--space-1-5); }
+
+body.remote-chat #task-input { min-height: 28px; }
 
 body.remote-chat #task-input::placeholder { color: var(--faint); }
 
-body.remote-chat #input-footer {
-  padding-top: var(--space-0-5);
-  margin-top: var(--space-0-5);
-}
+/* The files to send start where the text does. */
+body.remote-chat #file-chips { margin: var(--space-0-5) var(--space-1-5) var(--space-2); }
 
-/* 36px touch targets sit side by side with a small gap so they never
-   overlap; when a row cannot hold them all (narrow phones, or the
-   running state's spinner + send + stop) the buttons wrap onto the
+/* The buttons sit side by side with a small gap so they never
+   overlap; when a row cannot hold them all (a narrow phone in the
+   running state: spinner + send + stop) the buttons wrap onto the
    next row instead of colliding. */
-body.remote-chat #footer-tools { gap: var(--space-0-5); }
-
-/* A narrow window worked with a mouse shows the two drawer buttons a
-   phone swipes instead of, beside the button that folds the composer
-   away: six round buttons (226px), then the model button (21vw), the
-   spinner and Send.  The gaps between those are 6px instead of 8px
-   there, so that the row stays one line down to 418px (380px of row). */
-@media (width <= 430px) {
-  body.remote-chat:not(.remote-mobile) #input-footer { column-gap: var(--space-1-5); }
-  body.remote-chat:not(.remote-mobile) #input-actions { gap: var(--space-1-5); }
+body.remote-chat #input-footer {
+  gap: var(--space-0-5);
+  padding-top: var(--space-1);
 }
 
-/* The buttons of the two side panels' strips (main.css
-   .sidebar-tool-btn) are 32px for a mouse; a finger on a phone or
-   tablet gets 36px. */
+body.remote-chat #footer-tools,
+body.remote-chat #input-actions { gap: var(--space-0-5); }
+
+/* The ring that turns between the model button and Send while a task
+   runs is no button: the square it turns in reaches 2.5px past its
+   12px box at an eighth of a turn, so it keeps 4px on either side
+   where the buttons keep 2px, and never lies over a button's box. */
+body.remote-chat #wait-spinner { margin-inline: var(--space-0-5); }
+
+/* The buttons of the side panel's strip (main.css .sidebar-tool-btn)
+   are 28px for a mouse; a finger on a phone or tablet gets 36px. */
 body.remote-chat.remote-mobile .sidebar-tool-btn {
   width: 36px;
   height: 36px;
@@ -293,29 +352,26 @@ body.remote-chat.remote-mobile .sidebar-tool-btn {
    mouse; a finger gets twice that, which the card gives up. */
 body.remote-chat.remote-mobile .recommendation-step { flex-basis: var(--space-8); }
 
-/* On a phone or tablet the two strips sit a fifth as far above the
-   bottom edge of the screen as main.css puts them (its 8px plus the
-   bottom safe-area inset). */
-body.remote-chat.remote-mobile #sidebar-footer,
+/* On a phone or tablet the side panel's strip sits a fifth as far
+   above the bottom edge of the screen as main.css puts it (its 8px
+   plus the bottom safe-area inset). */
 body.remote-chat.remote-mobile #meta-footer {
   padding-bottom: calc((var(--space-2) + env(safe-area-inset-bottom, 0px)) / 5);
 }
 
-/* The user name of the Chats strip starts 10px further in on a phone,
-   26px from the screen's edge: the strip lies along the bottom edge,
-   where an iPhone's rounded corner (a 62px radius reaches 19px in at
-   the height of the name's baseline when there is no bottom safe-area
-   inset) cuts the first letter of a name set at the panel's 16px. */
-body.remote-chat.remote-mobile #sidebar-user { padding-left: var(--space-2-5); }
-
+/* The buttons of the composer's row are the icon buttons of that box
+   (.uc-icon-btn): 28px for a mouse, and for a finger the 36px of the
+   rule after this one, which Send, Stop and the button that folds the
+   composer away take too (the handle that button is while the text
+   box shows keeps its own size: its rule names more). */
 body.remote-chat #menu-btn,
 body.remote-chat #meta-drawer-btn,
 body.remote-chat #new-chat-btn,
 body.remote-chat #dictate-btn,
 body.remote-chat #more-btn {
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -331,6 +387,12 @@ body.remote-chat #dictate-btn.active,
 body.remote-chat #voice-btn.active {
   background: var(--selected);
   color: var(--fg-strong);
+}
+
+body.remote-chat.remote-mobile :is(#menu-btn, #meta-drawer-btn, #new-chat-btn, #dictate-btn, #more-btn, #send-btn, #stop-btn, #input-drawer-btn) {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
 }
 
 /* After the .active rule (same specificity): hover wins on an active
@@ -398,8 +460,8 @@ body.remote-chat #send-btn,
 body.remote-chat #input-drawer-btn {
   background: var(--send-bg);
   color: var(--send-fg);
-  width: 36px;
-  height: 36px;
+  width: 28px;
+  height: 28px;
 }
 
 body.remote-chat #send-btn:hover,
@@ -413,7 +475,11 @@ body.remote-chat #stop-btn:hover {
    a button of the bar below the text box.  Folded (by the user, or by
    a phone while a task runs) or under a file tab there is no text box,
    and the button is Send's twin in the bar again.  The room above the
-   box grows by the half of the handle that stands out of it. */
+   box grows by the part of the handle that stands out of it.  The
+   handle ends where the first line of the text begins, 9px under the
+   box's top (its hairline, its 6px of padding and the text box's own
+   2px), so it stands 2px higher than its middle on that edge would:
+   a press on the text is never the handle's. */
 body.remote-chat:not(.content-tab-open) #input-area:not(.drawer-collapsed) {
   padding-top: var(--space-3);
 }
@@ -429,7 +495,7 @@ body.remote-chat:not(.content-tab-open) #input-area:not(.drawer-collapsed) #foot
 body.remote-chat:not(.content-tab-open) #input-area:not(.drawer-collapsed) #input-drawer-btn {
   position: absolute;
   z-index: var(--z-raised);
-  top: 0;
+  top: -2px;
   left: 50%;
   transform: translate(-50%, -50%);
   width: 44px;
@@ -446,11 +512,12 @@ body.remote-chat:not(.content-tab-open) #input-area:not(.drawer-collapsed) #inpu
 }
 
 /* A finger gets 40px of the handle's height: from the top of the
-   composer area, which grows to hold it, to just above the box's first
-   row (the box is laid out inside the handle's 1px border), so the
-   press never lands on the transcript or a file chip. */
+   composer area, which grows to hold it (by the 2px the handle is
+   lifted, too), to just above the box's first row (the box is laid
+   out inside the handle's 1px border), so the press never lands on
+   the transcript, the text box or a file chip. */
 body.remote-chat.remote-mobile:not(.content-tab-open) #input-area:not(.drawer-collapsed) {
-  padding-top: var(--space-8);
+  padding-top: calc(var(--space-8) + var(--space-0-5));
 }
 
 body.remote-chat.remote-mobile:not(.content-tab-open) #input-area:not(.drawer-collapsed) #input-drawer-btn::after {
@@ -462,14 +529,17 @@ body.remote-chat:not(.content-tab-open) #input-area:not(.drawer-collapsed) #inpu
   height: 14px;
 }
 
+/* A Send that cannot be pressed is that box's too: the icon alone,
+   dimmed (.uc-send:disabled). */
 body.remote-chat #send-btn:disabled {
-  background: var(--send-disabled-bg);
-  opacity: 1;
+  background: transparent;
+  color: var(--icon);
+  opacity: 0.35;
 }
 
 body.remote-chat #stop-btn {
-  width: 36px;
-  height: 36px;
+  width: 28px;
+  height: 28px;
   background: var(--send-bg);
   color: var(--send-fg);
   border: none;
@@ -537,22 +607,11 @@ body.remote-chat a:hover {
   color: var(--link-active);
 }
 
-/* A phone narrows the composer's side inset; the autocomplete popup
-   over it keeps the composer's edges.  The rows of the More menu, of
+/* In a window as narrow as a phone's the rows of the More menu, of
    the model list and of the Filter and group menu, and the list's
-   search field, are touch targets there: 36px high, as the footer's
+   search field, are touch targets: 36px high, as the footer's
    buttons. */
 @media (width <= 600px) {
-  body.remote-chat #input-area {
-    padding-left: var(--space-2);
-    padding-right: var(--space-2);
-  }
-
-  body.remote-chat #autocomplete {
-    margin-left: var(--space-2);
-    margin-right: var(--space-2);
-  }
-
   body.remote-chat .more-menu-item,
   body.remote-chat .model-item,
   body.remote-chat #model-search,
@@ -566,15 +625,20 @@ body.remote-chat a:hover {
 
 /* An iPhone running the page as a Home Screen web app, held upright
    (displayCorners.js sets the class and --display-radius, the radius
-   of the corners of the glass).  The composer is the last thing on the
-   screen, in its two bottom corners.  It keeps ONE gap to the left,
-   right and bottom edge and rounds its bottom corners by the display's
-   radius less that gap: the two curves then share a centre, so the gap
-   is the same all the way round the bend.  The box now reaches under
-   the home indicator, so what is in it ends above the bottom safe-area
-   inset; the least height keeps the browser from scaling the radii
-   down while only the button row shows. */
-html:has(body.remote-chat).display-corners #input-area {
+   of the corners of the glass).  Under a chat the strip along the
+   bottom of the window is the last thing on the screen: a band from
+   edge to edge, whose line ends above the home indicator and starts
+   further in than the bend of a corner reaches at its height.  While
+   a file is shown in the chat's place the strip is gone and the
+   composer is the last thing, in the two bottom corners.  It keeps
+   ONE gap to the left, right and bottom edge and rounds its bottom
+   corners by the display's radius less that gap: the two curves then
+   share a centre, so the gap is the same all the way round the bend.
+   The box now reaches under the home indicator, so what is in it
+   ends above the bottom safe-area inset; the least height keeps the
+   browser from scaling the radii down while only the button row
+   shows. */
+html:has(body.remote-chat):has(body.content-tab-open).display-corners #input-area {
   --display-gap: var(--space-2);
 
   padding-left: var(--display-gap);
@@ -582,7 +646,7 @@ html:has(body.remote-chat).display-corners #input-area {
   padding-bottom: var(--display-gap);
 }
 
-html:has(body.remote-chat).display-corners #input-container {
+html:has(body.remote-chat):has(body.content-tab-open).display-corners #input-container {
   --display-corner: calc(var(--display-radius) - var(--display-gap));
 
   min-height: calc(var(--display-corner) + var(--radius-xl));
@@ -596,11 +660,11 @@ html:has(body.remote-chat).display-corners #input-container {
    and blurs what lies under it, unless an element pinned to the top
    edge of the window covers the one point it looks at (the middle of
    that edge, 4px down): then it takes that element's background-color
-   and draws it solid.  A drawer and the scrim behind it cover that
-   point, so opening one turned the top of the screen their colour,
-   and it stayed so after they closed.  This strip always covers the
-   point, above every drawer, scrim, toast and dialog: the top of the
-   screen is the chat's colour in every state and never blurred.  The
+   and draws it solid.  A card that slides over the chat covers that
+   point, so opening one turned the top of the screen its colour, and
+   it stayed so after the card closed.  This strip always covers the
+   point, above every card, toast and dialog: the top of the screen
+   is the chat's colour in every state and never blurred.  The
    phone reads the colour from the style and wants the strip more than
    10px tall and 90% of the window wide; clipped to a text it does not
    have, the background paints nothing over the page.  The strip must
@@ -664,127 +728,177 @@ body.remote-chat .meta-section-resizer:not(.static):focus-visible::after {
   border-top-color: var(--ring-focus);
 }
 
-/* The list of the task's properties, under the task's progress in
-   the Task Info body (which spans the panel and holds its padding:
-   main.css, #meta-panel .meta-section-body). */
-body.remote-chat #meta-list {
-  list-style: disc outside;
-  margin-block: 0;
-  padding-left: var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: calc(var(--space-2-5) / 2);
-}
-
-/* The rows are set like a chat's summary in the Chats sidebar
-   (.history-chat-header in main.css): its size and line height at
-   the regular weight, and its colour for the value; the label before
-   it steps back as a label of that sidebar does. */
-body.remote-chat .meta-item {
-  display: list-item;
-  font-size: var(--fs-base);
-  line-height: 1.35;
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-
-body.remote-chat .meta-item::marker {
-  color: var(--faint);
-}
-
-body.remote-chat .meta-item .meta-label {
-  color: var(--faint);
-  margin-right: var(--space-1-5);
-}
-
-/* Over the list, the Task Info body shows the running task's task
-   update (getTaskUpdate poll in main.js).  While there is nothing to
-   show (no running task) main.js drops the `visible` class of
-   #meta-info and the list is all the body holds.  The report's text
-   is set like the rows under it, and so like a chat's summary in the
-   Chats sidebar. */
-body.remote-chat #meta-info-content {
-  font-size: var(--fs-base);
-  line-height: 1.35;
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-
-/* The report is Markdown (.md-body in main.css) set as the panel's
-   text, not as a reply: a heading is a label over its part of the
-   report, as a sidebar's header (.sidebar-hdr) is over its list; bold
-   text and a table's header are the medium weight, and code is the
-   label's size. */
-body.remote-chat #meta-info-content :is(h1, h2, h3, h4, h5, h6) {
-  font-size: var(--fs-md);
-  font-weight: 500;
-  color: var(--faint);
-}
-
-body.remote-chat #meta-info-content :is(strong, b, th) {
-  font-weight: 500;
-}
-
-body.remote-chat #meta-info-content code {
-  font-size: var(--fs-md);
-}
+/* The Task Info line of a task is a line of the chat: what it opens
+   to (the task's progress, the list of its properties) is set in
+   main.css, which alone styles the chat thread. */
 
 /*
- * Mobile mode: the task-info panel is a DRAWER sliding in from the
- * RIGHT over the chat — the mirror image of the history drawer on the
- * left — toggled by #meta-drawer-btn among the composer's footer icons
- * and dismissed by its close button or the backdrop.  Desktop
- * (>= 900px) docks the panel permanently instead, so both the toggle
- * and the close button exist only here.
+ * Mobile mode: the task-info panel is a CARD that fills the screen and
+ * slides in from the RIGHT over the chat — the mirror image of the
+ * chats on the left (main.css #sidebar) — brought in by a swipe or by
+ * #meta-drawer-btn among the composer's footer icons, and sent back by
+ * a swipe or its close button (the cards: main.css #card-cover).
+ * Desktop (>= 900px) docks the panel permanently instead, so both the
+ * toggle and the close button exist only here.
+ * The card's first header (Users · Groups · Machines) keeps a gap to
+ * the window's top edge (--meta-top-gap, over the card's padding, plus
+ * what a notch covers): a finger that aims at the header's row then
+ * has the room of a touch target (44px) under the edge, where the
+ * phone's own bar ends.  The close button moves down with the header.
  */
 @media (width < 900px) {
   body.remote-chat #meta-panel {
+    --meta-top-gap: calc(var(--space-3) + env(safe-area-inset-top, 0px));
+
     display: flex;
     flex-direction: column;
     position: fixed;
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(85vw, 360px);
+    width: 100%;
     background: var(--surface);
     border-left: 1px solid var(--border-soft);
     transform: translateX(100%);
-    transition: transform var(--dur-slow) var(--ease);
+    transition:
+      transform var(--dur-slow) var(--ease),
+      box-shadow 0s linear var(--dur-slow);
     z-index: var(--z-drawer);
     padding: var(--space-4);
+    padding-top: calc(var(--space-4) + var(--meta-top-gap));
     overflow: hidden;
   }
 
   body.remote-chat #meta-panel.open {
     transform: translateX(0);
+    transition-delay: 0s;
+  }
+
+  /* The chats are the card on the other side: main.css's drawer, as
+     wide as the screen. */
+  body.remote-chat #sidebar { width: 100%; }
+
+  /* The edge of a card that lies over the chat casts a shadow: the
+     open card's, and that of one a finger holds.  A card that slides
+     out keeps it until it is gone (the delay of its transition). */
+  body.remote-chat :is(#sidebar, #meta-panel):is(.open, .card-dragged) {
+    box-shadow: var(--shadow-md);
   }
 
   body.remote-chat #meta-close { display: block; }
 
-  /* The drop-downs (machine, working directory, project) head the
-     window and the tab row stands under them.  The window's top edge
-     keeps its distance from whichever row is first: the tab row is,
-     while a file is shown in the chat's place.  A screen whose top a
-     notch covers adds what it covers. */
+  /* The window's top edge keeps its distance from whichever row is
+     first: the transcript, the chat's tab row, or the tab row of a
+     file shown in the chat's place.  A screen whose top a notch
+     covers adds what it covers. */
   body.remote-chat #app {
     padding-top: calc(var(--space-3) + env(safe-area-inset-top, 0px));
   }
 
-  body.remote-chat #chat-header { order: -1; }
+  /* Under a finger the group strip, the first row whenever it is on
+     the page, begins at the window's top edge instead: that distance
+     is part of the strip's list, which a finger scrolls from the edge
+     down to the strip's hairline (--tab-touch-h and the distance),
+     and the tabs stand in the middle of what a notch leaves of it. */
+  body.remote-chat.remote-mobile #tab-bar {
+    margin-top: calc(-1 * (var(--space-3) + env(safe-area-inset-top, 0px)));
+  }
 
-  /* What opens under the drop-downs follows them (chat.html
-     #chat-panels; the settings, whose markup comes last in #app). */
+  body.remote-chat.remote-mobile #tab-list {
+    min-height: calc(var(--tab-touch-h) + var(--space-3) + env(safe-area-inset-top, 0px));
+    padding-block:
+      calc((var(--tab-touch-h) + var(--space-3) - 26px) / 2 + env(safe-area-inset-top, 0px))
+      calc((var(--tab-touch-h) + var(--space-3) - 26px) / 2);
+  }
+
+  /* The tab row comes first and what opens at the top of the chat
+     pane follows it (chat.html #chat-panels; the settings, whose
+     markup comes last in #app), as in the desktop page's grid.  The
+     button that makes the chat fill the window is the last of them:
+     it stands right before the transcript, over its top right corner
+     (main.css, the S6 block, which also puts the button of a file
+     shown in the chat's place over the end of the tab row). */
+  body.remote-chat #tab-bar,
   body.remote-chat #chat-panels,
-  body.remote-chat #settings-panel { order: -1; }
+  body.remote-chat #settings-panel,
+  body.remote-chat #app > .kiss-expand-btn { order: -1; }
 
   /* A phone or tablet (body.remote-mobile, set by main.js) swipes
      between the chats, the chat, the file and the task info, so the
-     composer's two drawer buttons go.  A narrow mouse-only window
-     keeps them: it cannot swipe. */
+     composer's two drawer buttons go, and the "x" of the chats with
+     them.  A narrow mouse-only window keeps them: it cannot swipe. */
   body.remote-chat.remote-mobile #menu-btn,
-  body.remote-chat.remote-mobile #meta-drawer-btn {
+  body.remote-chat.remote-mobile #meta-drawer-btn,
+  body.remote-chat.remote-mobile #sidebar-close {
     display: none;
   }
+
+  /* Each of its screens fills the window already: the chats, the
+     chat and the file shown in the chat's place have no button that
+     makes them fill it, and the transcript keeps no room for one
+     over its corner (main.css, the S6 block).  A panel that fills
+     the window (one opened on a tablet held the other way) keeps its
+     button, which closes it.  The strip of a file's tabs keeps clear
+     of the pane's "x" alone. */
+  body.remote-chat.remote-mobile :is(.sidebar-expand-row, #app, #content-tab-bar) > .kiss-expand-btn[aria-expanded="false"] {
+    display: none;
+  }
+
+  body.remote-chat.remote-mobile.content-tab-open #app > #tab-bar {
+    padding-right: calc(var(--space-2-5) + var(--expand-btn-size) + var(--space-1));
+  }
+
+  /* Its composer, folded away (by the user, or by the phone itself
+     while a task runs: main.js syncMobileInputDrawer), leaves nothing
+     along the bottom of the screen: no box, no row of buttons, and no
+     strip under them ("machine > directory").  The button that brings
+     them back is all that shows: it floats over the lower right
+     corner of the transcript, a gap above the room a home indicator
+     takes.  The transcript ends that button and its two gaps further
+     up, so that its last lines are read clear of it (main.css, with
+     the rules of the folded composer).  A file or a conversation
+     shown in the chat's place has that corner to itself (the Send of
+     a conversation is there): the button is gone with the rest and
+     is back with the chat.
+     The rule that hides the rows of the box names two ids: a card of
+     an edition that stays in a folded composer (its rule names three)
+     still shows, in the area's own room under the button. */
+  body.remote-chat.remote-mobile #app > #input-area.drawer-collapsed {
+    padding: 0 var(--space-2) env(safe-area-inset-bottom, 0);
+  }
+
+  body.remote-chat.remote-mobile #app > #input-area.drawer-collapsed #input-container {
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+  }
+
+  body.remote-chat.remote-mobile #input-area.drawer-collapsed :where(#input-container) > :not(#input-footer),
+  body.remote-chat.remote-mobile #input-area.drawer-collapsed #input-footer > :not(#footer-tools),
+  body.remote-chat.remote-mobile #input-area.drawer-collapsed #footer-tools > :not(#input-drawer-btn) {
+    display: none !important;
+  }
+
+  body.remote-chat.remote-mobile #input-area.drawer-collapsed #input-footer { padding: 0; }
+
+  body.remote-chat.remote-mobile #input-area.drawer-collapsed #footer-tools { position: static; }
+
+  body.remote-chat.remote-mobile #input-area.drawer-collapsed #input-drawer-btn {
+    position: absolute;
+    z-index: var(--z-float);
+    right: calc(var(--space-4) + env(safe-area-inset-right, 0px));
+    bottom: calc(100% + var(--space-2));
+    box-shadow: var(--shadow-md);
+  }
+
+  body.remote-chat.remote-mobile.content-tab-open #input-area.drawer-collapsed #input-drawer-btn {
+    display: none;
+  }
+
+  body.remote-chat.remote-mobile #input-area.drawer-collapsed ~ #bottom-strip { display: none; }
 }
 
 /* The panel's close button: the drawer's dismiss on a phone or a
@@ -794,10 +908,11 @@ body.remote-chat #meta-info-content code {
    clear of it.  Its box ends with that row (the panel's 16px padding
    plus the row, --meta-hdr-row from main.css) and the glyph sits on
    the row: the header after a collapsed first section lies below the
-   button, clear of its taps. */
+   button, clear of its taps.  It starts as far under the window's
+   top edge as the card's first header does (--meta-top-gap). */
 body.remote-chat #meta-close {
   position: absolute;
-  top: var(--space-1);
+  top: calc(var(--space-1) + var(--meta-top-gap, 0px));
   right: 12px;
   height: calc(var(--space-4) - var(--space-1) + var(--meta-hdr-row));
   background: none;
@@ -839,9 +954,9 @@ body.remote-chat:not(.remote-desktop) #meta-panel > .meta-section:first-of-type 
     display: none;
   }
 
-  /* With the x gone the refresh row no longer keeps a strip free for
-     it (main.css .sidebar-refresh-row). */
-  body.remote-chat.remote-desktop .sidebar-refresh-row {
+  /* With the x gone the panel's first row no longer keeps a strip
+     free for it (main.css .sidebar-expand-row). */
+  body.remote-chat.remote-desktop .sidebar-expand-row {
     padding-right: 0;
   }
 
@@ -881,11 +996,6 @@ body.remote-chat:not(.remote-desktop) #meta-panel > .meta-section:first-of-type 
     --sidebar-pad-x: min(var(--space-4), calc(var(--sidebar-w, var(--sidebar-default-w)) / 4));
   }
 
-  body.remote-chat.remote-desktop #sidebar-overlay,
-  body.remote-chat.remote-desktop #meta-overlay {
-    display: none;
-  }
-
   body.remote-chat.remote-desktop #app {
     /* #app clips what its tracks cannot hold: `clip`, not `hidden`,
        because a hidden-overflow box is still a scroll container that
@@ -906,42 +1016,41 @@ body.remote-chat:not(.remote-desktop) #meta-panel > .meta-section:first-of-type 
        between them.
 
        Its ROWS are the chat pane's, under the row of the grips
-       (`gsidebar`, `gchat`, `gcontent`, `gmeta`): the machine name,
-       the group strip, the chat transcript and the composer.  What
-       opens in the flow of the chat pane has a row of its own
-       (`panels` and `settings` under the machine name, `sheet` above
-       the composer): empty while nothing is open, as tall as its
-       panel otherwise, and the first to give room back when the
-       window is short (a minimum of 0).  The transcript takes what
-       the other rows leave and keeps a strip of its own, so that two
-       open panels never squeeze it out.  A side panel (`sidebar`,
-       `meta`) spans the rows under its grip; the content pane has its
-       tab row (`ctabs`) beside the machine name and its area
-       (`content`) under it; a handle spans every row.  Every element
-       keeps its place in the flat #app markup; the grid areas
-       (further down) put it in its pane. */
+       (`gsidebar`, `gchat`, `gcontent`, `gmeta`): the group strip,
+       the chat transcript and the composer.  What opens in the flow
+       of the chat pane has a row of its own (`panels` and `settings`
+       under the group strip, `sheet` above the composer): empty
+       while nothing is open, as tall as its panel otherwise, and the
+       first to give room back when the window is short (a minimum of
+       0).  The transcript takes what the other rows leave and keeps
+       a strip of its own, so that two open panels never squeeze it
+       out.  A side panel (`sidebar`, `meta`) spans the rows under
+       its grip; the content pane has its tab row (`ctabs`) beside
+       the group strip and its area (`content`) under it; a handle
+       spans the rows of its pane.  The last row is the strip along
+       the bottom of the window (`bottom`), under every pane and
+       handle.  Every element keeps its place in the flat #app
+       markup; the grid areas (further down) put it in its pane. */
     display: grid;
     grid-template-rows:
-      auto auto minmax(0, auto) minmax(0, auto) auto
-      minmax(var(--transcript-min-h), 1fr) minmax(0, auto) auto;
+      auto auto minmax(0, auto) minmax(0, auto)
+      minmax(var(--transcript-min-h), 1fr) minmax(0, auto) auto auto;
   }
 
-  /* The content pane's grip, row, area and handle exist only while a
-     content tab is open (main.js keeps body.content-pane-open in step
-     with the open content tabs, and gives the pane no column
-     otherwise). */
+  /* The content pane's grip and handle exist only while a content tab
+     is open (main.js keeps body.content-pane-open in step with the
+     open content tabs, and gives the pane no column otherwise), like
+     the pane itself (#content-pane: its row and its area; main.css). */
   body.remote-chat.remote-desktop:not(.content-pane-open) .pane-grip[data-pane='content'],
-  body.remote-chat.remote-desktop:not(.content-pane-open) #content-tab-bar,
-  body.remote-chat.remote-desktop:not(.content-pane-open) #content-tab-area,
   body.remote-chat.remote-desktop:not(.content-pane-open) #pane-resizer {
     display: none;
   }
 
   /* What opens in the flow of the chat pane (chat.html): the panels
-     under the machine name (#chat-panels), the settings under them
-     and the panels right above the composer (#composer-panels, the
-     Inject promptlet panel among them) each take their row of the
-     chat's column. */
+     at its top (#chat-panels), the settings under them and the
+     panels right above the composer (#composer-panels, the Inject
+     promptlet panel among them) each take their row of the chat's
+     column. */
   body.remote-chat.remote-desktop #chat-panels { grid-area: panels; }
 
   body.remote-chat.remote-desktop #settings-panel { grid-area: settings; }
@@ -1092,14 +1201,10 @@ body.remote-chat:not(.remote-desktop) #meta-panel > .meta-section:first-of-type 
      transcript's own, `chat`, is set next to #output in main.css). */
   body.remote-chat.remote-desktop #tab-bar { grid-area: strip; }
 
-  /* The chat header ("machine > working directory") shares its row
-     with the content pane's tab row: the strip fills the row's
-     height, so its bottom hairline runs on from the tab row's across
-     the handle, and the names sit at the row's vertical centre. */
-  body.remote-chat.remote-desktop #chat-header {
-    grid-area: machine;
-    align-self: stretch;
-  }
+  /* The strip along the bottom of the window ("machine > working
+     directory · project") has the grid's last row, which spans every
+     column. */
+  body.remote-chat.remote-desktop #bottom-strip { grid-area: bottom; }
 
   body.remote-chat.remote-desktop #input-area {
     grid-area: composer;

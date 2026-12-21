@@ -32,9 +32,26 @@ const assert = require('assert');
 const H = require('./ui_antipattern_harness');
 const {contentTabs} = require('./subagent_tab_helpers');
 
-const {makePage, send, sleep, click, toast, toastButton} = H;
+const {makePage, send, sleep, click, toast, question, questionButton} = H;
 
 const FILE = '/shared/notes.txt';
+
+/**
+ * The question *id* of the open file tab: it is asked in the file's
+ * own view, under its Save bar, and the notification area holds
+ * nothing.
+ */
+function tabQuestion(win, id) {
+  const asked = question(win, id);
+  assert.ok(asked, 'the question ' + id + ' is asked');
+  assert.ok(
+    asked.previousElementSibling.classList.contains('content-save-bar') &&
+      asked.parentNode.classList.contains('content-tab-view'),
+    "in the file's own view, under its Save bar",
+  );
+  assert.strictEqual(H.all(win, '.kiss-notification').length, 0);
+  return asked;
+}
 
 function setUp(ctx) {
   const {win} = ctx;
@@ -70,8 +87,8 @@ function lastOpenFile(posted) {
 
 /**
  * Open FILE in an editor, edit it, have the save refused as a conflict
- * and click the toast's "Reload from disk".  Returns the editor and the
- * openFile the reload sent.
+ * and answer the question with "Reload from disk".  Returns the editor
+ * and the openFile the reload sent.
  */
 async function armReload(ctx) {
   const {win, posted, created} = ctx;
@@ -92,11 +109,11 @@ async function armReload(ctx) {
     conflict: true,
     error: 'notes.txt changed on disk',
   });
-  const conflict = win.document.querySelector(
-    '[data-notification-id^="file-save-conflict-"]',
+  const conflict = tabQuestion(
+    win,
+    'file-save-conflict-' + contentTabs(win)[0].id,
   );
-  assert.ok(conflict, 'the conflict toast');
-  click(win, toastButton(conflict, 'Reload from disk'));
+  click(win, questionButton(conflict, 'Reload from disk'));
   const request = lastOpenFile(posted);
   assert.ok(request, 'the reload asks the daemon for the file');
   assert.strictEqual(request.path, FILE);
@@ -256,7 +273,10 @@ async function testTheReplyOfAClosedTabsReloadIsDropped() {
     click(win, row.querySelector('.chat-tab-close'));
     click(
       win,
-      toastButton(toast(win, 'close-dirty-' + content.id), "Don't save"),
+      questionButton(
+        tabQuestion(win, 'close-dirty-' + content.id),
+        "Don't save",
+      ),
     );
     assert.strictEqual(contentTabs(win).length, 0, 'the file is closed');
     // The reload's reply lands after the close.

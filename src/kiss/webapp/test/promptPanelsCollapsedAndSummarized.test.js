@@ -10,8 +10,10 @@
 // unfolds one.  The first `summary` tool call of the run then folds
 // them under the summary digest together with the step panels it
 // recounts, so the transcript above the digest holds nothing but the
-// task panel.  A later summary stops at the earlier one, as before
-// (summaryToolCollapse.test.js).
+// task panel and the task's Task Info line, a line of the chat that
+// is no event of the task: neither a summary nor the Trajectory panel
+// of the finished task adopts it.  A later summary stops at the
+// earlier one, as before (summaryToolCollapse.test.js).
 
 const assert = require('assert');
 const {
@@ -35,6 +37,11 @@ function makePage() {
 
 function topLevel(win) {
   return Array.from(output(win).children).filter(el => el.id !== 'welcome');
+}
+
+/** What each of *els* is: its first two class names. */
+function kinds(els) {
+  return els.map(el => el.className.split(' ').slice(0, 2).join(' '));
 }
 
 function header(panel, cls) {
@@ -166,11 +173,18 @@ function testFirstSummaryFoldsPromptsUnderIt() {
   for (let i = 1; i <= 3; i++) sendStep(win, i);
   const sys = output(win).querySelector('.ev.system-prompt');
   const pr = output(win).querySelector('.ev.prompt');
-  // The panels the summary recounts: everything after the task panel
-  // except the empty provisional Thoughts panel the next tool call
-  // discards.
-  const expectNested = topLevel(win)
-    .slice(1)
+  // The transcript opens with the task panel and the task's Task Info
+  // line.  The panels the summary recounts: everything after those
+  // two except the empty provisional Thoughts panel the next tool
+  // call discards.
+  const before = topLevel(win);
+  assert.deepStrictEqual(
+    kinds(before.slice(0, 2)),
+    ['ev task-panel', 'chat-line task-info'],
+    'the Task Info line follows the task panel',
+  );
+  const expectNested = before
+    .slice(2)
     .filter(el => !el.classList.contains('panel-active'));
   send(win, {type: 'tool_call', name: 'summary', description: 'three steps'});
   const summary = output(win).querySelector('.tc-summary');
@@ -196,10 +210,11 @@ function testFirstSummaryFoldsPromptsUnderIt() {
   );
   const top = topLevel(win);
   assert.deepStrictEqual(
-    top.map(el => el.className.split(' ').slice(0, 2).join(' ')),
-    ['ev task-panel', 'ev tc'],
-    'above the digest only the task panel remains',
+    kinds(top),
+    ['ev task-panel', 'chat-line task-info', 'ev tc'],
+    'above the digest only the task panel and its Task Info line remain',
   );
+  assert.strictEqual(top[1], before[1], 'the line the summary left alone');
   assert.ok(
     sys.classList.contains('collapsed'),
     'the adopted System Prompt stays folded',
@@ -355,6 +370,11 @@ function testFinishedTaskFoldsEverythingIntoTrajectory() {
     summary.querySelector(':scope > .summary-sub > .ev.system-prompt') &&
       summary.querySelector(':scope > .summary-sub > .ev.prompt'),
     'with the prompts still under it',
+  );
+  assert.strictEqual(
+    traj.nextElementSibling,
+    win.document.getElementById('task-info'),
+    'the Task Info line, no event of the task, follows the Trajectory',
   );
   win.close();
   console.log('  ok - a finished task keeps the prompts under its summary');

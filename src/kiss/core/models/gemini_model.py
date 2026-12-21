@@ -21,7 +21,7 @@ from typing import Any, NamedTuple
 
 import httpx
 from google import genai
-from google.genai import errors, types
+from google.genai import _common, errors, types
 
 from kiss.core import stop_signal
 from kiss.core.kiss_error import ContentFilterError, KISSError, OutputCapError
@@ -40,7 +40,13 @@ from kiss.core.models.model import (
     split_data_url,
     text_of_parts,
 )
-from kiss.core.models.model_info import MODEL_INFO, _strip_thinking_alias, calculate_cost
+from kiss.core.models.model_info import (
+    ModelInfo,
+    _lookup_model_info,
+    _strip_thinking_alias,
+    calculate_cost,
+    gemini_top_thinking_level,
+)
 from kiss.core.models.stream_abort import (
     CONNECT_TIMEOUT,
     RequestAbortWatchdog,
@@ -55,6 +61,102 @@ logger = logging.getLogger(__name__)
 
 # Portable effort levels at or above Gemini's top ``thinking_level``.
 _GEMINI_TOP_EFFORTS = ("xhigh", "max")
+
+
+def thinking_fields(
+    model_name: str,
+    info: ModelInfo | None,
+    configured: types.ThinkingConfig | dict[str, Any] | None,
+    effort: str | None,
+    registered: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the fields of the thinking config a request of *model_name* carries.
+
+    ``include_thoughts`` defaults to ``True`` (an explicit ``False`` is
+    kept) so the UI shows the model's thinking even when the caller
+    configures only a level or a budget.  ``thinking_level`` comes from
+    ``reasoning_effort`` when given (it replaces any configured level or
+    budget, so KISSAgent can lower the effort of a retry; however it is
+    cased, ``xhigh`` and ``max`` become the model's top level, see
+    :func:`~kiss.core.models.model_info.gemini_top_thinking_level`);
+    otherwise from the ``thinking`` level of the model's entry (e.g.
+    ``high`` for ``gemini-4-argon-high``) when the caller set neither a
+    level nor a budget, since Gemini rejects both at once.  A configured
+    level goes out as given: it asks Google for that very level, which
+    is how the catalog updater finds the levels a model takes
+    (``update_models._probe_level_config``).
+
+    What the adapter sends and what the sub-agent dispatch check
+    compares (:func:`~kiss.core.models.model_families.same_model_and_effort`).
+
+    Args:
+        model_name: The model's name, as the adapter is built with it.
+        info: The entry the model is built with, or ``None``.
+        configured: The ``thinking_config`` from ``model_config``.
+        effort: The ``reasoning_effort`` from ``model_config``.
+        registered: The registry as the caller read it, if it did.
+
+    Raises:
+        pydantic.ValidationError: If *configured* is no thinking config
+            of the SDK's.
+    """
+    fields = types.ThinkingConfig.model_validate(configured or {}).model_dump(exclude_none=True)
+    fields.setdefault("include_thoughts", True)
+    if effort:
+        effort = str(effort).lower()
+        fields.pop("thinking_budget", None)
+        fields["thinking_level"] = (
+            gemini_top_thinking_level(model_name, registered)
+            if effort in _GEMINI_TOP_EFFORTS
+            else effort
+        )
+    elif "thinking_level" not in fields and "thinking_budget" not in fields:
+        if info is not None and info.thinking:
+            fields["thinking_level"] = info.thinking
+    return fields
+
+
+def sent_thinking_config(
+    model_name: str,
+    info: ModelInfo | None,
+    model_config: dict[str, Any],
+    registered: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the ``thinkingConfig`` of the body of *model_name*'s requests, by its wire names.
+
+    The :func:`thinking_fields` of *model_config*, then what the SDK
+    merges into the body last: the ``extra_body`` of the configuration's
+    ``http_options``, whose settings replace the adapter's under either
+    spelling of their names; ``{}`` when a null there leaves the request
+    without one.  Read by the sub-agent dispatch check
+    (:func:`~kiss.core.models.model_families.same_model_and_effort`).
+
+    Args:
+        model_name: The model's name, as the adapter is built with it.
+        info: The entry the model is built with, or ``None``.
+        model_config: The model configuration of the requests.
+        registered: The registry as the caller read it, if it did.
+
+    Raises:
+        pydantic.ValidationError: If the SDK refuses the configuration's
+            ``thinking_config`` or ``http_options``.
+    """
+    fields = thinking_fields(
+        model_name,
+        info,
+        model_config.get("thinking_config"),
+        model_config.get("reasoning_effort"),
+        registered,
+    )
+    sent = types.ThinkingConfig(**fields).model_dump(by_alias=True, exclude_none=True, mode="json")
+    body: dict[str, Any] = {"generationConfig": {"thinkingConfig": sent}}
+    extra_body = types.HttpOptions.model_validate(model_config.get("http_options") or {}).extra_body
+    if extra_body:
+        _common.recursive_dict_update(body, extra_body)
+    generation = body["generationConfig"]
+    thinking = generation.get("thinkingConfig") if isinstance(generation, dict) else None
+    return thinking if isinstance(thinking, dict) else {}
+
 
 # Whole-request deadline of an embeddings call, which answers in seconds:
 # the read timeout only bounds the silence between two reads, so a peer
@@ -1105,16 +1207,8 @@ class GeminiModel(Model):
     ) -> types.ThinkingConfig:
         """Return the request's thinking config, with thought summaries on.
 
-        ``include_thoughts`` defaults to ``True`` (an explicit ``False`` is
-        kept) so the UI shows the model's thinking even when the caller
-        configures only a level or a budget.  ``thinking_level`` comes
-        from ``reasoning_effort`` when given (it replaces any configured
-        level or budget, so KISSAgent can lower the effort of a retry;
-        ``xhigh`` and ``max`` become the model's top level, see
-        :meth:`_top_thinking_level`);
-        otherwise from the catalog ``thinking`` level of this model
-        (e.g. ``high`` for ``gemini-4-argon-high``) when the caller set
-        neither a level nor a budget, since Gemini rejects both at once.
+        See :func:`thinking_fields`; the model's entry is the one it was
+        built with, else the one registered for its name.
 
         Args:
             configured: The ``thinking_config`` from ``model_config``.
@@ -1123,31 +1217,8 @@ class GeminiModel(Model):
         Returns:
             The thinking config to send.
         """
-        fields = types.ThinkingConfig.model_validate(configured or {}).model_dump(
-            exclude_none=True
-        )
-        fields.setdefault("include_thoughts", True)
-        if effort:
-            fields.pop("thinking_budget", None)
-            fields["thinking_level"] = (
-                self._top_thinking_level() if effort in _GEMINI_TOP_EFFORTS else effort
-            )
-        elif "thinking_level" not in fields and "thinking_budget" not in fields:
-            info = MODEL_INFO.get(self.model_name)
-            if info is not None and info.thinking:
-                fields["thinking_level"] = info.thinking
-        return types.ThinkingConfig(**fields)
-
-    def _top_thinking_level(self) -> str:
-        """Return the highest ``thinking_level`` this model accepts.
-
-        ``xhigh`` when the catalog lists an ``-xhigh`` alias of the model
-        (``update_models.py`` writes one for a model that answered at
-        ``xhigh``, e.g. ``gemini-4-neon``), else ``high``: Gemini refuses
-        ``xhigh`` with HTTP 400 on the models that lack it.
-        """
-        base = _strip_thinking_alias(self.model_name)
-        return "xhigh" if f"{base}-xhigh" in MODEL_INFO else "high"
+        info = self.info or _lookup_model_info(self.model_name)
+        return types.ThinkingConfig(**thinking_fields(self.model_name, info, configured, effort))
 
     def _stream_parts(self, parts: list[Any]) -> None:
         """Stream parts, routing thinking tokens through the thinking callback.

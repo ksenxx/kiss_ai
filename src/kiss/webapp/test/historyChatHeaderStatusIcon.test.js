@@ -62,8 +62,14 @@ function assertMirrors(win, chatId, taskId, where) {
       'history-chat-collapse',
       'sidebar-item-more',
       'history-chat-actions',
+      'sidebar-item-sub',
     ],
-    'title, fold button, "…" button and its menu ' + where,
+    'title, fold button, "…" button, menu and subtitle ' + where,
+  );
+  assert.strictEqual(
+    btn.querySelector('.sidebar-item-sub').textContent,
+    r.parentElement.querySelector('.sidebar-item-sub').textContent,
+    'the time and machine follow the same task as the icon ' + where,
   );
   assert.strictEqual(
     win.getComputedStyle(h).marginRight,
@@ -96,7 +102,14 @@ function testHeaderShowsLastTaskIcon() {
       startTs: 1_700_000_700_000,
     }),
     // chat C: last task failed, older one running.
-    makeRow({id: 'C', task_id: 4, failed: true, startTs: 1_700_000_600_000}),
+    makeRow({
+      id: 'C',
+      task_id: 4,
+      failed: true,
+      startTs: 1_700_000_600_000,
+      endTs: Date.now() - 90_000,
+      machine: 'worker',
+    }),
     makeRow({
       id: 'C',
       task_id: 5,
@@ -110,6 +123,11 @@ function testHeaderShowsLastTaskIcon() {
   assertMirrors(win, 'A', 1, 'chat A (running)');
   assertMirrors(win, 'B', 3, 'chat B (asking)');
   assertMirrors(win, 'C', 4, 'chat C (failed)');
+  assert.strictEqual(
+    header(win, 'C').querySelector('.sidebar-item-sub').textContent,
+    'failed 1 minute ago · worker',
+    'an older local row cannot relabel a newer remote task',
+  );
   assertMirrors(win, 'D', 6, 'chat D (succeeded)');
   assert.ok(headerMark(win, 'D').classList.contains('status-tick'), 'a tick');
   assert.ok(
@@ -147,6 +165,24 @@ function testHeaderFollowsTaskStatus() {
     }),
   ]);
   assertMirrors(win, 'A', 1, 'while running');
+
+  // A new estimate alone changes the title's second line, not its icon.
+  for (const [etaAt, status] of [
+    [Date.now() + 3_930_000, '1h 6m left'],
+    [Date.now() - 60_000, 'past estimate'],
+    [0, 'time left unknown'],
+  ]) {
+    posted.length = 0;
+    send(win, {type: 'tasks_updated'});
+    sendHistory(win, posted, [
+      makeRow({id: 'A', task_id: 1, is_running: true, etaAt}),
+    ]);
+    assertMirrors(win, 'A', 1, status);
+    assert.strictEqual(
+      header(win, 'A').querySelector('.sidebar-item-sub').textContent,
+      status + ' · this machine',
+    );
+  }
 
   // The task asks a question: the header shows the "?" too.
   posted.length = 0;

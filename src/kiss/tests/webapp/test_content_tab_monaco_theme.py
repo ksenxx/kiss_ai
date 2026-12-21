@@ -147,9 +147,9 @@ class TestContentTabMonacoTheme:
 
     def test_toggle_recolours_open_editors(self, browser, harness) -> None:
         """Light page (the default) -> kiss-light editors in the light
-        palette's colours (canvas #fafafa, selection #cde2fb); toggling to
+        palette's colours (canvas #f8fafc, selection #cde2fb); toggling to
         dark recolours every open editor to kiss-dark in the dark
-        palette's (canvas #0b0b0b, selection #1d3d63), and toggling back
+        palette's (canvas #0b0f14, selection #1d3d63), and toggling back
         restores kiss-light."""
         context, page, _sent = _open_page(browser, harness)
         try:
@@ -170,17 +170,17 @@ class TestContentTabMonacoTheme:
             )
             assert _editor_themes(page) == ["vs", "vs"]
             _assert_editor_matches_palette(
-                page, "rgb(250, 250, 250)", "rgb(205, 226, 251)",
+                page, "rgb(248, 250, 252)", "rgb(205, 226, 251)",
             )
             _toggle_theme(page)
             assert _editor_themes(page) == ["vs-dark", "vs-dark"]
             _assert_editor_matches_palette(
-                page, "rgb(11, 11, 11)", "rgb(29, 61, 99)",
+                page, "rgb(11, 15, 20)", "rgb(29, 61, 99)",
             )
             _toggle_theme(page)
             assert _editor_themes(page) == ["vs", "vs"]
             _assert_editor_matches_palette(
-                page, "rgb(250, 250, 250)", "rgb(205, 226, 251)",
+                page, "rgb(248, 250, 252)", "rgb(205, 226, 251)",
             )
         finally:
             context.close()
@@ -201,7 +201,7 @@ class TestContentTabMonacoTheme:
             _open_editor(page, str(_fresh_file(harness, "theme_c.py")), "lnk-t3")
             assert _editor_themes(page) == ["vs-dark"]
             _assert_editor_matches_palette(
-                page, "rgb(11, 11, 11)", "rgb(29, 61, 99)",
+                page, "rgb(11, 15, 20)", "rgb(29, 61, 99)",
             )
         finally:
             context.close()

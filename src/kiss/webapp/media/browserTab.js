@@ -28,7 +28,9 @@
 //                           -> call back if the last finger's drag to
 //                              the right had nothing to scroll
 //   view.state(ev)          -> apply a browserState event (url, title, history)
-//   view.error(text)        -> show a navigation error in the address bar
+//   view.error(text)        -> show an error under the address bar, in
+//                              place of "Connecting to the browser..."
+//                              ('' ends it, as the next state does)
 //   view.setBadge(name, isDefault, note) -> name the browser in the bar
 //   view.setVisible(bool)   -> start/stop streaming for this surface
 //   view.resubscribe()      -> report the viewport again after a reconnect
@@ -205,6 +207,9 @@
         navigate('go', urlInput.value.trim());
         screen.focus();
       } else if (e.key === 'Escape') {
+        // The key is the address box's: a content pane that fills the
+        // window keeps the window (media/panelExpand.js).
+        e.preventDefault();
         urlInput.value = view.url;
         screen.focus();
       }
@@ -743,12 +748,14 @@
       if (!urlEditing) urlInput.value = view.url;
       backBtn.disabled = !ev.canGoBack;
       fwdBtn.disabled = !ev.canGoForward;
-      errorBar.style.display = 'none';
+      view.error('');
     };
 
     view.error = function (text) {
       errorBar.textContent = text || '';
       errorBar.style.display = text ? '' : 'none';
+      // Never both: the text says why no picture of the page has come.
+      placeholder.style.display = text ? 'none' : '';
     };
 
     view.setBadge = function (browserName, isDefault, note) {

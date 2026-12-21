@@ -4,7 +4,7 @@
 // add your name here
 
 // The status-bar timer (#status-text) is coloured by state, not by
-// alarm: --running-fg (the clay of every running indicator, mixed
+// alarm: --running-fg (the cyan of every running indicator, mixed
 // toward the text colour) while the tab's task runs, the quiet --dim
 // once it is ready or done.  A fresh tab starts dim.  The colour
 // follows the running state of the tab on screen: showing a tab (a
@@ -22,14 +22,14 @@ function statusColor(win) {
   return win.document.getElementById('status-text').style.color;
 }
 
-function testFreshTabIsDimAndRunningIsClay() {
+function testFreshTabIsDimAndRunningIsCyan() {
   const {win} = makePage();
   const tabA = win._testApi.getActiveTabId();
   send(win, {type: 'status', running: true, tabId: tabA, startTs: Date.now()});
   assert.strictEqual(
     statusColor(win),
     'var(--running-fg)',
-    'a running task colours the timer in the running clay, not red',
+    'a running task colours the timer in the running cyan, not red',
   );
 
   win._testApi.endLaunch();
@@ -44,11 +44,11 @@ function testFreshTabIsDimAndRunningIsClay() {
   assert.strictEqual(
     statusColor(win),
     'var(--running-fg)',
-    'switching back to the running tab shows the clay timer again',
+    'switching back to the running tab shows the cyan timer again',
   );
   win.close();
   console.log(
-    '  ok - fresh tab is dim, running tab is clay, survives a switch',
+    '  ok - fresh tab is dim, running tab is cyan, survives a switch',
   );
 }
 
@@ -101,7 +101,7 @@ function testHiddenTabFinishingShowsDim() {
   console.log('  ok - a hidden tab that finished shows the dim timer');
 }
 
-testFreshTabIsDimAndRunningIsClay();
+testFreshTabIsDimAndRunningIsCyan();
 testDoneTabIsDimAfterSwitchingAway();
 testHiddenTabFinishingShowsDim();
 console.log('All statusTimerColours tests passed');

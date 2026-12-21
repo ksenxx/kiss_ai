@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import queue
+import re
 import threading
 import time
 import uuid
@@ -55,7 +56,15 @@ from kiss.agents.sorcar.persistence import (
     _set_chat_project,
     _task_user,
 )
-from kiss.agents.sorcar.run_config import inherited_keys
+from kiss.agents.sorcar.run_config import (
+    clear_user_budget,
+    inherited_keys,
+    set_user_budget,
+    user_budget,
+    valid_budget,
+    with_default_budget,
+    without_budget_marks,
+)
 from kiss.agents.sorcar.sea_apply import (
     NO_TOOLS_PROFILE,
     RUN_CONFIG_FIELD,
@@ -99,12 +108,13 @@ from kiss.core.printer import parse_result_yaml
 from kiss.core.tool_verdict import Verdict
 from kiss.core.user_config import build_model_config, load_config
 from kiss.core.utils import is_root_dir
-from kiss.server import access, agent_state, user_store
+from kiss.server import access, agent_state, drive_home, user_store
 from kiss.server.agent_state import AgentState
 from kiss.server.browser_tab import BrowserTabService
 from kiss.server.json_printer import (
     IdentifiedPrompt,
     JsonPrinter,
+    budget_of,
     continued_task_of,
     epoch_of,
     name_prompts,
@@ -486,7 +496,8 @@ def _pending_message_reruns(state: AgentState) -> list[tuple[str, list[Attachmen
     Consecutive plain messages of one sender (a user, under one epoch
     of their stamp) make one prompt of that
     sender's, joined by blank lines in the order they were typed, with
-    their files combined and under the ids of them all
+    their files combined, under the ids of them all and the budget of
+    the last one sent with a budget
     (:class:`IdentifiedPrompt`); a message of another sender starts a
     re-run of its own, so each is recorded with its sender; a
     ``<task>`` message is a re-run of its own with its own files —
@@ -507,6 +518,7 @@ def _pending_message_reruns(state: AgentState) -> list[tuple[str, list[Attachmen
             prompt, pooled = reruns[-1]
             joined = IdentifiedPrompt(
                 f"{prompt}\n\n{text}", (*prompt_ids_of(prompt), *prompt_ids_of(text)), "", *sender,
+                budget_of(text) or budget_of(prompt),
             )
             reruns[-1] = (joined, pooled + list(files))
         else:
@@ -811,7 +823,11 @@ def _prompt_of(cmd: dict[str, Any]) -> Any:
     value that is no short string is not one, and is not echoed.  A
     text also remembers its sender (``user`` and ``userEpoch``, the
     stamps of ``ServerApi.dispatch``;
-    :func:`~kiss.server.json_printer.sent_by`).
+    :func:`~kiss.server.json_printer.sent_by`), and the budget its
+    sender set by hand for the task it starts: the ``maxBudget`` of an
+    ``appendUserMessage``, which the page's Task Info writes, and of a
+    ``run`` that marks it as the user's
+    (:func:`~kiss.agents.sorcar.run_config.user_budget`).
 
     Args:
         cmd: The command dict.
@@ -826,9 +842,16 @@ def _prompt_of(cmd: dict[str, Any]) -> Any:
         for i in (raw if isinstance(raw, list) else [])
         if isinstance(i, str) and 0 < len(i) <= _MAX_PROMPT_ID_CHARS
     )
+    budget = (
+        valid_budget(cmd.get("maxBudget"))
+        if cmd.get("type") == "appendUserMessage"
+        else user_budget(cmd)
+    )
     user, epoch = cmd.get("user"), cmd.get("userEpoch")
     return sent_by(
-        IdentifiedPrompt(prompt, ids) if ids and isinstance(prompt, str) else prompt,
+        IdentifiedPrompt(prompt, ids, max_budget=budget)
+        if (ids or budget is not None) and isinstance(prompt, str)
+        else prompt,
         user if isinstance(user, str) else "", epoch if isinstance(epoch, str) else "",
     )
 
@@ -1039,7 +1062,8 @@ def decode_attachment(att: object) -> Attachment | None:
     Returns:
         The attachment, or ``None`` for a malformed entry (logged): a
         shape :func:`_well_formed_attachment` rejects, or ``data``
-        that is not base64.
+        that is not base64.  Its ``path`` is the entry's
+        (:func:`_wire_path`).
     """
     if not _well_formed_attachment(att):
         logger.warning("Skipping malformed attachment of type %s", type(att).__name__)
@@ -1049,7 +1073,41 @@ def decode_attachment(att: object) -> Attachment | None:
     except ValueError:
         logger.warning("Skipping malformed attachment", exc_info=True)
         return None
-    return Attachment.from_bytes(data, att.get("mimeType", "application/octet-stream"))
+    decoded = Attachment.from_bytes(data, att.get("mimeType", "application/octet-stream"))
+    decoded.path = _wire_path(att)
+    return decoded
+
+
+_MAX_WIRE_PATH_CHARS = 4096
+# A character that could end or split the line the path is written in.
+_LINE_BREAKING = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _wire_path(att: dict[str, Any]) -> str:
+    """Return the ``path`` of wire entry *att*: the file it is a copy of.
+
+    The page names the file a dragged-in attachment was read from, on
+    the machine the task runs on.  The path is only repeated to the
+    agent (nothing reads it), so a usable one is an absolute path of
+    at most 4096 characters with no control character; any other value
+    (an older client's entry has none) is no path, never a malformed
+    attachment.
+
+    Args:
+        att: A well-formed wire entry (:func:`_well_formed_attachment`).
+
+    Returns:
+        The path, or ``""`` when the entry names no usable one.
+    """
+    path = att.get("path")
+    if (
+        isinstance(path, str)
+        and len(path) <= _MAX_WIRE_PATH_CHARS
+        and os.path.isabs(path)
+        and not _LINE_BREAKING.search(path)
+    ):
+        return path
+    return ""
 
 
 class PendingAttachment(Attachment):
@@ -1070,6 +1128,8 @@ class PendingAttachment(Attachment):
 
     def __init__(self, raw: dict[str, Any]) -> None:
         self._raw = raw
+        # A class attribute (the field's default) would hide it from ``__getattr__``.
+        self.path = _wire_path(raw)
 
     def __getattr__(self, name: str) -> Any:
         if name not in ("data", "mime_type"):
@@ -1365,7 +1425,11 @@ def _in_context_of(viewer: access.Viewer) -> bool:
 def _run_folder(viewer: access.Viewer, requested: str) -> str:
     """Return the folder a task of *viewer* works in when it asks for *requested*.
 
-    The owner's is *requested*.  A guest's is *requested* when it is in
+    The owner's is *requested*, or ``''`` where that is a folder of
+    another user of this machine that was not shared with the owner
+    (:func:`kiss.core.guest.another_users`; never in an installation
+    with one user): the caller then takes the daemon's work folder.  A
+    guest's is *requested* when it is in
     the guest's home or shared with the guest in full mode, else the
     work folder of the guest's home (:func:`kiss.core.guest.work_dir`,
     which reads the guest context of the calling thread).  Blocking for
@@ -1376,7 +1440,7 @@ def _run_folder(viewer: access.Viewer, requested: str) -> str:
         requested: The folder asked for; may be empty.
     """
     if viewer.owner:
-        return requested
+        return "" if requested and guest.another_users(requested) else requested
     return guest.work_dir(requested, access.shared_folders(viewer))
 
 
@@ -1400,7 +1464,7 @@ class _TaskRunnerMixin:
         def revoke(self, grantee: str | None = None) -> None: ...
         def _end_void_writes(self) -> None: ...
         def _publish_chat_project(
-            self, chat_id: str, project_id: str, *, global_events: bool = False,
+            self, chat_id: str, project_id: str, *, left: str = "", global_events: bool = False,
         ) -> None: ...
         def _registry_update_tab(
             self,
@@ -1483,8 +1547,9 @@ class _TaskRunnerMixin:
         ``_run_task``'s outer ``finally``); the layers are applied
         (:func:`apply_sea`); a picker entry a layer's
         ``model`` setting names is resolved to a real model; and the
-        picker's ``on_picked_as_model`` hook runs with the effective
-        work directory.
+        picker's name is left on the run's record (``router``) and its
+        ``on_picked_as_model`` hook runs with the effective work
+        directory.
 
         Args:
             cmd: The ``run`` command, mutated in place.
@@ -1606,6 +1671,10 @@ class _TaskRunnerMixin:
             layers = sea_layers(chosen)
             cmd["model"] = _picker_model(layers, chosen)
         if picked is not None:
+            # ``model`` names the real model by now: the record the run's
+            # ``task_settings`` event is built from keeps the picker's
+            # name, which the Task Info line shows as the task's model.
+            cmd[RUN_CONFIG_FIELD]["router"] = picked[0]
             # Once per run whose model is a picker SEA, with the
             # effective work dir (a ``work_dir`` setting included): the
             # hook's side effects (autorouter's weekly cron job) get up
@@ -1796,6 +1865,9 @@ class _TaskRunnerMixin:
                 )
                 if override_chat_id is not None:
                     self._put_run_on_chat(state, cmd, tab_id, override_chat_id, published)
+            # The run starts on what its user's Drive home holds, where
+            # the user has one, and what it wrote goes there when it ends.
+            drive_home.sync(wait=drive_home.TASK_WAIT_SECONDS)
             # The run reads the API keys and switches of its chat's
             # project instead of the daemon's (``_enter_project``).
             with config_module.run_overlay():
@@ -1849,6 +1921,9 @@ class _TaskRunnerMixin:
                 setup_fail_text = f"Task failed: {type(exc).__name__}: {exc}"
             self._broadcast_early_failure(setup_fail_text, state, tab_id)
         finally:
+            # Whatever becomes of the mirror, the cleanup below runs.
+            with suppress(Exception):
+                drive_home.sync()
             # The channel workspace ``_apply_sea`` entered on this
             # thread is released on every exit path — a script that
             # broke after the hold and a stop during setup included.
@@ -1954,6 +2029,11 @@ class _TaskRunnerMixin:
         ``<task>`` message sent to continue
         a task its sender had loaded as the continuation of that one
         (its own ``continueTaskId``, :func:`continued_task_of`).
+        A message runs under the budget it was sent with
+        (:func:`~kiss.server.json_printer.budget_of`), marked as its
+        user's own; a ``<task>`` message sent without one runs under
+        the defaults, not under the budget the user set by hand for
+        the finished run's task (``run_config.clear_user_budget``).
 
         What the finished run's sender asked of that run is theirs
         alone.  The re-run of a message somebody else sent
@@ -2002,11 +2082,17 @@ class _TaskRunnerMixin:
             continued = continued_task_of(prompt)
             if continued:
                 followup["continueTaskId"] = continued
+            budget = budget_of(prompt)
+            if budget is not None:
+                set_user_budget(followup, budget)
+            elif contains_task_tags(prompt):
+                clear_user_budget(followup)
             followup["attachments"] = [
                 {
                     "name": _sent_name(att),
                     "mimeType": att.mime_type,
                     "data": base64.b64encode(att.data).decode("ascii"),
+                    "path": att.path,
                 }
                 for att in files
             ]
@@ -2763,8 +2849,8 @@ class _TaskRunnerMixin:
         the command's own (``workDir``), else the one picked in its tab,
         else the daemon's.  A task in a project runs in the project's
         default folder, its own or else the daemon's, whatever folder
-        its command names or its tab picked: the folder shown at the
-        top of a chat has no say in a project.  Only a sub-agent
+        its command names or its tab picked: the folder shown in the
+        bottom strip has no say in a project.  Only a sub-agent
         dispatch (``parentTaskId``) keeps the folder its command names,
         the one its calling task sends it to.
 
@@ -2810,7 +2896,7 @@ class _TaskRunnerMixin:
             cmd["workDir"] = folder or self.work_dir
         if not cmd.get("model") and settings.get("default_model"):
             cmd["model"] = settings["default_model"]
-        cmd["workDir"] = _run_folder(self._sender(cmd).viewer, cmd["workDir"])
+        cmd["workDir"] = _run_folder(self._sender(cmd).viewer, cmd["workDir"]) or self.work_dir
 
     @staticmethod
     def _sender_context(viewer: access.Viewer) -> AbstractContextManager[object]:
@@ -3014,11 +3100,12 @@ class _TaskRunnerMixin:
         thread's hold of the publication lock to end and sends the
         event this thread did not.
         """
-        if _chat_project(chat_id) == project_id:
+        left = _chat_project(chat_id)
+        if left == project_id:
             return
         told: list[bool] = []  # filled inside the hand-over, which no Stop cuts
         teller = threading.Thread(
-            target=self._tell_cut_chat_move, args=(chat_id, project_id, told),
+            target=self._tell_cut_chat_move, args=(chat_id, project_id, left, told),
             name="kiss-chat-move", daemon=True,
         )
         tool_interrupt.call_without_injection(teller.start)
@@ -3028,21 +3115,26 @@ class _TaskRunnerMixin:
             moved = False
         if moved:
             tool_interrupt.call_without_injection(
-                self._tell_chat_project, chat_id, project_id, told,
+                self._tell_chat_project, chat_id, project_id, left, told,
             )
 
-    def _tell_chat_project(self, chat_id: str, project_id: str, told: list[bool]) -> None:
+    def _tell_chat_project(
+        self, chat_id: str, project_id: str, left: str, told: list[bool],
+    ) -> None:
         """Hand the ``chatProject`` of a stored move to the printer and note it in *told*.
 
         The events are a ``setChatProject`` command's
-        (``_CommandsMixin._publish_chat_project``), sent as global
+        (``_CommandsMixin._publish_chat_project``, which *left*, the
+        project the chat was in before, is for), sent as global
         events: from the run's thread they would otherwise be copies of
         the run's task, recorded with its events.
         """
-        self._publish_chat_project(chat_id, project_id, global_events=True)
+        self._publish_chat_project(chat_id, project_id, left=left, global_events=True)
         told.append(True)
 
-    def _tell_cut_chat_move(self, chat_id: str, project_id: str, told: list[bool]) -> None:
+    def _tell_cut_chat_move(
+        self, chat_id: str, project_id: str, left: str, told: list[bool],
+    ) -> None:
         """Thread body: send the event of a move whose run was cut before it sent it.
 
         The publication lock is the run's until its move has ended or
@@ -3062,7 +3154,7 @@ class _TaskRunnerMixin:
         try:
             with _PROJECTS_PUBLISH_LOCK:
                 if not told and _chat_project(chat_id) == project_id:
-                    self._tell_chat_project(chat_id, project_id, told)
+                    self._tell_chat_project(chat_id, project_id, left, told)
             self._end_void_writes()
         finally:
             _close_thread_db()
@@ -3145,7 +3237,7 @@ class _TaskRunnerMixin:
         viewer = self._sender(cmd).viewer
         if not _in_context_of(viewer):
             raise guest.Refused("This task was not started as the user who sent it.")
-        work_dir = _run_folder(viewer, cmd.get("workDir") or self.work_dir)
+        work_dir = _run_folder(viewer, cmd.get("workDir") or self.work_dir) or self.work_dir
         active_file = cmd.get("activeFile")
         if not viewer.owner and (
             not isinstance(active_file, str) or guest.readable(active_file, work_dir)
@@ -3485,7 +3577,7 @@ class _TaskRunnerMixin:
             "Task started: tab_id=%s model=%s prompt=%r",
             tab_id,
             model,
-            prompt[:200],
+            user_context.log_text(prompt),
         )
         result_summary = "Agent Failed Abruptly"
         # The agent's own ``finish(suggested_next_task=...)`` proposal;
@@ -3538,6 +3630,13 @@ class _TaskRunnerMixin:
             _cfg_budget = float(_vcfg["max_budget"])
             _cfg_web = _vcfg["use_web_browser"]
             _agent_budget = coerce_budget_override(cmd.get("maxBudget"))
+            # What each subtask may spend, ``None`` for the configured
+            # budget: the run's for the submission's ``<task>`` blocks,
+            # a queued follow-up's own, and for one sent without a
+            # budget the run's again, unless that is the one the user
+            # set by hand for the submission's tasks.
+            subtask_budgets = [_agent_budget] * len(subtasks)
+            _queued_budget = None if user_budget(cmd) is not None else _agent_budget
             _raw_web = cmd.get("useWebTools")
             _agent_web = _raw_web if isinstance(_raw_web, bool) else None
             # Per-run persistent-memory toggle: the ``useMemory`` wire
@@ -3585,6 +3684,18 @@ class _TaskRunnerMixin:
                 "timeout": _raw_timeout if isinstance(_raw_timeout, int | float) else None,
                 "inherited": inherited_keys(cmd.get("provenance")),
             }
+            # The record each subtask is published with: the run's.  What
+            # it says of the budget is not true of every queued
+            # follow-up: one sent with a budget of its own runs under
+            # that, and one sent with none, behind a run whose budget
+            # its user set by hand, under the default.
+            subtask_records = [agent.run_config] * len(subtasks)
+            _own_budget_record = without_budget_marks(agent.run_config)
+            _no_budget_record = (
+                with_default_budget(agent.run_config)
+                if user_budget(cmd) is not None
+                else agent.run_config
+            )
             # Docker image (or ``container:<id>``) the run's shell and
             # file tools execute in; absent or malformed means the host.
             _raw_docker = cmd.get("dockerImage")
@@ -3644,6 +3755,7 @@ class _TaskRunnerMixin:
                 if subtask_parents[subtask_index]:
                     agent.resume_from_task_id(subtask_parents[subtask_index])
                 agent.user = subtask_users[subtask_index]
+                agent.run_config = subtask_records[subtask_index]
                 # Each subtask's row and failure banner carry that
                 # subtask's OWN usage: ``agent.run`` zeroes the
                 # counters in its ``_reset`` anyway, and zeroing here
@@ -3687,7 +3799,11 @@ class _TaskRunnerMixin:
                         attachments=subtask_files[subtask_index],
                         ask_user_question_callback=self._ask_user_question,
                         is_parallel=state.use_parallel,
-                        max_budget=(_agent_budget if _agent_budget is not None else _cfg_budget),
+                        max_budget=(
+                            _cfg_budget
+                            if subtask_budgets[subtask_index] is None
+                            else subtask_budgets[subtask_index]
+                        ),
                         web_tools=(_agent_web if _agent_web is not None else _cfg_web),
                         live_browser=self.browser_tabs,
                         use_memory=_agent_memory,
@@ -3786,7 +3902,7 @@ class _TaskRunnerMixin:
                         "Agent returned: tab_id=%s task_id=%s summary=%r",
                         tab_id,
                         _subtask_row(agent, row_before_run),
-                        result_summary[:200],
+                        user_context.log_text(result_summary),
                     )
                 except KeyboardInterrupt as ki:
                     result_summary, task_end_event = self._cancel_outcome(state)
@@ -3887,6 +4003,13 @@ class _TaskRunnerMixin:
                     subtask_sent.extend(wire_entries(files) for files in queued_files)
                     subtask_parents.extend(continued_task_of(t) for t in queued_followups)
                     subtask_users.extend(user_of(t) for t in queued_followups)
+                    subtask_budgets.extend(
+                        budget_of(t) or _queued_budget for t in queued_followups
+                    )
+                    subtask_records.extend(
+                        _own_budget_record if budget_of(t) else _no_budget_record
+                        for t in queued_followups
+                    )
                     if append_to_prompt:
                         # Same executed-prompt suffix contract as the
                         # pre-loop application to the submitted
@@ -4359,7 +4482,7 @@ class _TaskRunnerMixin:
             logger.info(
                 "Task result persisted: task_id=%s result=%r",
                 task_id,
-                result_summary[:200],
+                user_context.log_text(result_summary),
             )
         except Exception:
             logger.warning(

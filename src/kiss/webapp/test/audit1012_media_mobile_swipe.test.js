@@ -22,8 +22,17 @@
 //     where it started as the finger lifts;
 //   * a selection made during the touch is a selection;
 //   * touchcancel forgets the touch;
+//   * a page that asks (`onDrag`, `onDragEnd`) hears the finger drag
+//     sideways: from DRAG_SLOP_PX (10) on, how far past it, until the
+//     finger lifts (after the swipe, when it was one) or the touch
+//     turns out to be something else;
+//   * a finger that moves what is under it drags nothing: the first
+//     move past the slop is held back (an editor that scrolls by
+//     script does so on that move), and no move counts while a
+//     sideways scroller under the finger has more to show that way;
 //   * bootstrapHtml() carries the detector into a preview document and
-//     that copy posts {kissMobileSwipe} to the parent.
+//     that copy posts {kissMobileSwipe}, {kissMobileDrag} and
+//     {kissMobileDragEnd} to the parent.
 
 const assert = require('assert');
 const fs = require('fs');
@@ -224,14 +233,228 @@ function testIgnoreAndScrollers() {
   assert.deepStrictEqual(swipes, ['left', 'left', 'left'], 'a cleared selection does not block');
 }
 
+function testDragReports() {
+  const win = makePage(
+    '<!DOCTYPE html><body><div id="page"><span id="text">some text</span></div>' +
+      '<div id="wide" style="overflow-x: auto"><span id="inner">x</span></div>' +
+      '<div id="rtl" style="overflow-x: auto; direction: rtl">' +
+      '<span id="rtl-inner">x</span></div>' +
+      '</body>',
+  );
+  const doc = win.document;
+  const page = doc.getElementById('page');
+  const heard = [];
+  let positions = [0];
+  let dragTarget = null;
+  win.MobileSwipe.install(doc, dir => heard.push(dir), {
+    scrollPositions: () => positions.slice(),
+    onDrag: (dx, e) => {
+      heard.push(dx);
+      dragTarget = e.target;
+    },
+    onDragEnd: lifted => heard.push(lifted ? 'lifted' : 'cancelled'),
+  });
+  const move = (x, y) => touchEvent(win, 'touchmove', page, [point(x, y)]);
+  // The finger that is down on the page drags to x: in two moves,
+  // since the first move past the slop is held back.
+  const dragTo = x => {
+    move(x, 100);
+    move(x, 100);
+  };
+  const said = (expected, why) => {
+    assert.deepStrictEqual(heard.splice(0), expected, why);
+  };
+
+  // Within the slop nothing is said, nor on the first move past it;
+  // from the next move on, how far past the slop the finger is, to
+  // either side of where it went down, and 0 back inside the slop.
+  touchEvent(win, 'touchstart', page, [point(100, 100)]);
+  move(108, 100);
+  said([], 'a finger 8px along has not dragged yet');
+  move(140, 100);
+  said([], 'the first move past the slop is held back');
+  move(150, 100);
+  move(130, 102);
+  move(95, 100);
+  move(60, 100);
+  said([40, 20, 0, -30], 'the travel past the slop, signed');
+  assert.strictEqual(dragTarget, page, 'the move event comes with it');
+  // A finger that lifts short of a swipe: the drag is over, no swipe.
+  touchEvent(win, 'touchend', page, [], [point(60, 100)]);
+  said(['lifted'], 'a short drag ends without a swipe');
+
+  // A swipe is said before its drag ends.
+  touchEvent(win, 'touchstart', page, [point(300, 100)]);
+  dragTo(200);
+  touchEvent(win, 'touchend', page, [], [point(200, 100)]);
+  said([-90, 'left', 'lifted'], 'the swipe, then the end of its drag');
+  // A swipe of one move is a swipe with no drag to end.
+  touchEvent(win, 'touchstart', page, [point(300, 100)]);
+  move(200, 100);
+  touchEvent(win, 'touchend', page, [], [point(200, 100)]);
+  said(['left'], 'one move is no drag');
+
+  // A finger that moves up or down more than sideways drags nothing,
+  // and a finger that lifts without having dragged ends nothing...
+  touchEvent(win, 'touchstart', page, [point(100, 100)]);
+  move(130, 140);
+  move(130, 140);
+  touchEvent(win, 'touchend', page, [], [point(130, 140)]);
+  said([], 'a mostly vertical move is not a drag');
+  // ...but a drag that began sideways goes on wherever the finger goes.
+  touchEvent(win, 'touchstart', page, [point(100, 100)]);
+  dragTo(160);
+  move(160, 300);
+  touchEvent(win, 'touchend', page, [], [point(160, 300)]);
+  said([50, 50, 'lifted'], 'a drag keeps to its finger');
+
+  // A second finger, the system taking the finger, or a new touch
+  // while the last one never ended: the drag is cancelled, once.
+  touchEvent(win, 'touchstart', page, [point(100, 100)]);
+  dragTo(150);
+  touchEvent(win, 'touchmove', page, [point(150, 100), point(160, 120)]);
+  touchEvent(win, 'touchend', page, [], [point(150, 100)]);
+  said([40, 'cancelled'], 'a second finger cancels the drag');
+  touchEvent(win, 'touchstart', page, [point(100, 100)]);
+  dragTo(150);
+  touchEvent(win, 'touchcancel', page, []);
+  said([40, 'cancelled'], 'touchcancel cancels the drag');
+  touchEvent(win, 'touchstart', page, [point(100, 100)]);
+  dragTo(150);
+  touchEvent(win, 'touchstart', page, [point(300, 100)]);
+  said([40, 'cancelled'], 'a new touch cancels the drag of a lost one');
+  touchEvent(win, 'touchend', page, [], [point(300, 100)]);
+  said([], 'the new touch has dragged nothing');
+
+  // A finger that scrolls something sideways is not dragging: a drag
+  // under way is cancelled, and the touch reports none after it.
+  touchEvent(win, 'touchstart', page, [point(300, 100)]);
+  dragTo(250);
+  positions = [30];
+  move(200, 100);
+  positions = [0];
+  move(150, 100);
+  touchEvent(win, 'touchend', page, [], [point(150, 100)]);
+  said([-40, 'cancelled'], 'a sideways scroll cancels the drag for good');
+  // An editor that scrolls by script does so in its own listener,
+  // after this one has seen the move.  The first move past the slop is
+  // held back for it: a touch that scrolls from the start drags nothing.
+  touchEvent(win, 'touchstart', page, [point(300, 100)]);
+  move(250, 100);
+  positions = [30];
+  move(200, 100);
+  move(150, 100);
+  touchEvent(win, 'touchend', page, [], [point(150, 100)]);
+  said([], 'a touch that scrolls from its first move drags nothing');
+
+  // Content that scrolls sideways under the finger takes the drag
+  // while it has more to show that way; at its end the finger drags.
+  // (jsdom lays nothing out: the boxes get their widths here.)
+  const dragOn = (target, from, to) => {
+    touchEvent(win, 'touchstart', target, [point(from, 100)]);
+    touchEvent(win, 'touchmove', target, [point(to, 100)]);
+    touchEvent(win, 'touchmove', target, [point(to, 100)]);
+    touchEvent(win, 'touchcancel', target, []);
+    return heard.splice(0);
+  };
+  const dragged = dx => [dx, 'cancelled'];
+  const wide = doc.getElementById('wide');
+  const inner = doc.getElementById('inner');
+  Object.defineProperty(wide, 'scrollWidth', {value: 1000});
+  Object.defineProperty(wide, 'clientWidth', {value: 300});
+  assert.deepStrictEqual(dragOn(inner, 300, 250), [], 'more on the right: it scrolls');
+  assert.deepStrictEqual(dragOn(inner, 100, 150), dragged(40), 'its left end: a drag');
+  wide.scrollLeft = 350;
+  assert.deepStrictEqual(dragOn(inner, 300, 250), [], 'part way it scrolls left');
+  assert.deepStrictEqual(dragOn(inner, 100, 150), [], 'and right');
+  wide.scrollLeft = 700;
+  assert.deepStrictEqual(dragOn(inner, 300, 250), dragged(-40), 'its right end: a drag');
+  assert.deepStrictEqual(dragOn(inner, 100, 150), [], 'more on the left: it scrolls');
+  // What scrolls is under the finger, also where the browser gave the
+  // touch to a control beside it (jsdom lays nothing out: the page
+  // says here what is under the finger).
+  doc.elementFromPoint = () => inner;
+  assert.deepStrictEqual(dragOn(page, 100, 150), [], 'the block under the finger scrolls');
+  doc.elementFromPoint = () => null;
+  assert.deepStrictEqual(dragOn(inner, 100, 150), [], "nothing under it: the target's block");
+  delete doc.elementFromPoint;
+  // A right-to-left box counts scrollLeft down from 0, its right end.
+  const rtl = doc.getElementById('rtl');
+  const rtlInner = doc.getElementById('rtl-inner');
+  Object.defineProperty(rtl, 'scrollWidth', {value: 1000});
+  Object.defineProperty(rtl, 'clientWidth', {value: 300});
+  assert.deepStrictEqual(dragOn(rtlInner, 300, 250), dragged(-40), 'rtl, right end');
+  assert.deepStrictEqual(dragOn(rtlInner, 100, 150), [], 'rtl, more on the left');
+  rtl.scrollLeft = -700;
+  assert.deepStrictEqual(dragOn(rtlInner, 300, 250), [], 'rtl, more on the right');
+  assert.deepStrictEqual(dragOn(rtlInner, 100, 150), dragged(40), 'rtl, left end');
+  // A drag that began at the block's end is the finger's: it goes on
+  // when the finger turns back past where it went down, for as long as
+  // the block stays where it is, and ends the moment the block scrolls.
+  wide.scrollLeft = 0;
+  touchEvent(win, 'touchstart', inner, [point(100, 100)]);
+  touchEvent(win, 'touchmove', inner, [point(150, 100)]);
+  touchEvent(win, 'touchmove', inner, [point(150, 100)]);
+  touchEvent(win, 'touchmove', inner, [point(40, 100)]);
+  wide.scrollLeft = 30;
+  touchEvent(win, 'touchmove', inner, [point(30, 100)]);
+  touchEvent(win, 'touchend', inner, [], [point(30, 100)]);
+  said([40, -50, 'cancelled'], 'the finger keeps its drag until the block scrolls');
+
+  // A finger that selects text is not dragging either, during the
+  // drag...
+  const sel = win.getSelection();
+  const select = node => {
+    const range = doc.createRange();
+    range.selectNodeContents(node);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  };
+  touchEvent(win, 'touchstart', page, [point(300, 100)]);
+  dragTo(250);
+  select(doc.getElementById('text'));
+  move(200, 100);
+  said([-40, 'cancelled'], 'a selection cancels the drag');
+  touchEvent(win, 'touchend', page, [], [point(200, 100)]);
+  // ...or after its last move: the finger lifts from a drag that does
+  // not count.
+  sel.removeAllRanges();
+  touchEvent(win, 'touchstart', page, [point(300, 100)]);
+  dragTo(100);
+  select(doc.getElementById('text'));
+  touchEvent(win, 'touchend', page, [], [point(100, 100)]);
+  said([-190, 'cancelled'], 'a selection made as the finger lifts');
+  sel.removeAllRanges();
+
+  // A page that asks for the drags only (no onDragEnd) is not told
+  // of their end.
+  const quiet = makePage();
+  const drags = [];
+  quiet.MobileSwipe.install(quiet.document, () => {}, {onDrag: dx => drags.push(dx)});
+  const quietPage = quiet.document.getElementById('page');
+  touchEvent(quiet, 'touchstart', quietPage, [point(100, 100)]);
+  touchEvent(quiet, 'touchmove', quietPage, [point(150, 100)]);
+  touchEvent(quiet, 'touchmove', quietPage, [point(150, 100)]);
+  touchEvent(quiet, 'touchend', quietPage, [], [point(150, 100)]);
+  assert.deepStrictEqual(drags, [40]);
+}
+
 function testPreviewBootstrap() {
   const win = makePage();
   const html = win.MobileSwipe.bootstrapHtml().trim();
   assert.ok(html.startsWith('<script'), 'the bootstrap is a script tag');
   // Evaluate that script in a second document whose parent is a sink.
-  const preview = new JSDOM('<!DOCTYPE html><body><p id="p">text</p></body>', {
-    runScripts: 'outside-only',
-  }).window;
+  // Its text lies in a block that scrolls sideways and stands at its
+  // right end, so the copy asks every helper it was shipped with.
+  const preview = new JSDOM(
+    '<!DOCTYPE html><body><div id="wide" style="overflow-x: auto">' +
+      '<p id="p">text</p></div></body>',
+    {runScripts: 'outside-only'},
+  ).window;
+  const wide = preview.document.getElementById('wide');
+  Object.defineProperty(wide, 'scrollWidth', {value: 1000});
+  Object.defineProperty(wide, 'clientWidth', {value: 300});
+  wide.scrollLeft = 700;
   freezeNow(preview);
   const posted = [];
   Object.defineProperty(preview, 'parent', {
@@ -239,14 +462,22 @@ function testPreviewBootstrap() {
   });
   const code = html.replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '');
   preview.eval(code);
-  drag(preview, preview.document.getElementById('p'), 300, 100, 100, 100);
-  // The message is built in the preview realm: compare by value.
+  const p = preview.document.getElementById('p');
+  touchEvent(preview, 'touchstart', p, [point(300, 100)]);
+  touchEvent(preview, 'touchmove', p, [point(200, 100)]);
+  touchEvent(preview, 'touchmove', p, [point(100, 100)]);
+  touchEvent(preview, 'touchend', p, [], [point(100, 100)]);
+  // The messages are built in the preview realm: compare by value.
+  // The drag is posted as it goes, the swipe before the drag's end.
   assert.deepStrictEqual(JSON.parse(JSON.stringify(posted)), [
+    [{kissMobileDrag: -190}, '*'],
     [{kissMobileSwipe: 'left'}, '*'],
+    [{kissMobileDragEnd: true}, '*'],
   ]);
 }
 
 testSwipeRules();
 testIgnoreAndScrollers();
+testDragReports();
 testPreviewBootstrap();
 console.log('audit1012_media_mobile_swipe.test.js passed');

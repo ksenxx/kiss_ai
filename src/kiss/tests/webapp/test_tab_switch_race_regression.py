@@ -782,6 +782,9 @@ class TestSetReadyResetsRunningTabId(unittest.TestCase):
             // setReady() only refocuses the composer on desktop clients
             // (main.js: `if (!isMobileRemote) inp.focus();`).
             var isMobileRemote = false;
+            // The Max budget amounts kept for tasks that are starting:
+            // the end of a tab's run gives that tab's up (setTabRunning).
+            var tabBudgetAsks = new Map([[1, 4], [7, 2.5]]);
             """
             + chat_target_src
             + set_tab_running_src
@@ -791,6 +794,10 @@ class TestSetReadyResetsRunningTabId(unittest.TestCase):
             var bg = getTab(7);
             if (bg.isRunning !== false) {
                 process.stdout.write('FAIL: background tab still running');
+                process.exit(1);
+            }
+            if (tabBudgetAsks.has(7) || tabBudgetAsks.get(1) !== 4) {
+                process.stdout.write('FAIL: kept amounts after the run');
                 process.exit(1);
             }
             if (bg.t0 !== 1000 || bg.endTs !== 5000) {
@@ -992,6 +999,10 @@ class TestPerTabT0(unittest.TestCase):
             // activateAdjacentTab asks the daemon for a transcript it
             // withheld on reconnect; neither tab here has one pending.
             function requestDeferredReplay() {}
+            // switchToTab ends by folding or unfolding a phone's
+            // composer for the chat now on screen; this page is not a
+            // phone's, where the real function returns at once.
+            function syncMobileInputDrawer() {}
             """
             + switch_src
             + "\n"
@@ -1075,6 +1086,8 @@ class TestPerTabT0(unittest.TestCase):
             // `if (!isMobileRemote && !composerFocusWouldSteal() &&
             //      !contentViewHasFocus()) inp.focus();`).
             var isMobileRemote = false;
+            // No Max budget amount is kept for a task that is starting.
+            var tabBudgetAsks = new Map();
             var openSheets = [];
             var POPOVERS = true;
             // Neither menu script is loaded here: the page's own

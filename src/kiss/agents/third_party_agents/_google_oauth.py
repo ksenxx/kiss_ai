@@ -352,6 +352,8 @@ def _store(service: str, session: LoopbackPkceSession, grant: TokenGrant) -> Non
 
     The token record names the client and the token endpoint it was
     issued by, so it keeps refreshing after another client is saved.
+    A client without a secret (a sign-in that renews at KISS Connect,
+    which keeps the secret itself) has none in the record.
 
     Args:
         service: KISS service name.
@@ -360,7 +362,8 @@ def _store(service: str, session: LoopbackPkceSession, grant: TokenGrant) -> Non
     """
     path = _record_path(service)
     credential = grant.vault_credential(session.provider.token_url, session.client_id)
-    credential["client_secret"] = session.client_secret
+    if session.client_secret:
+        credential["client_secret"] = session.client_secret
     if muse_auth_enabled():
         enroll_credential(
             path, {"client_id": session.client_id, "scope": grant.scope}, service, credential
@@ -466,16 +469,14 @@ def _access_token(service: str) -> str:
             raise RuntimeError(f"{service} is not connected; call authenticate_{service}() first")
         if _usable(record):
             return str(record["access_token"])
-        resp = requests.post(
-            record["token_url"],
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": record["refresh_token"],
-                "client_id": record["client_id"],
-                "client_secret": record["client_secret"],
-            },
-            timeout=30,
-        )
+        form = {
+            "grant_type": "refresh_token",
+            "refresh_token": record["refresh_token"],
+            "client_id": record["client_id"],
+        }
+        if record.get("client_secret"):
+            form["client_secret"] = record["client_secret"]
+        resp = requests.post(record["token_url"], data=form, timeout=30)
         if resp.status_code in (400, 401):
             raise SignInExpiredError(
                 f"Google no longer accepts the {service} sign-in (HTTP {resp.status_code}: "

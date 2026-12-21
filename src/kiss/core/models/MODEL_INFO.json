@@ -5351,6 +5351,65 @@
     "gen": false,
     "comment": "still served by the Gemini API (2026-11-13); billed like gemini-embedding-2: $0.20 per 1M text input tokens (openrouter.ai/api/v1/embeddings/models google/gemini-embedding-2-preview)"
   },
+  "gemini-helium": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "NEW",
+    "openrouter_fallback": "openrouter/google/gemini-helium"
+  },
+  "gemini-helium-high": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "NEW",
+    "openrouter_fallback": "openrouter/google/gemini-helium-high",
+    "alias_of": "gemini-helium"
+  },
+  "gemini-helium-low": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "low",
+    "comment": "NEW",
+    "openrouter_fallback": "openrouter/google/gemini-helium-low",
+    "alias_of": "gemini-helium"
+  },
+  "gemini-helium-medium": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "medium",
+    "comment": "NEW",
+    "openrouter_fallback": "openrouter/google/gemini-helium-medium",
+    "alias_of": "gemini-helium"
+  },
+  "gemini-helium-xhigh": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "xhigh",
+    "comment": "NEW",
+    "openrouter_fallback": "openrouter/google/gemini-helium-xhigh",
+    "alias_of": "gemini-helium"
+  },
   "gemini-nano-banana-2.1": {
     "context_length": 65536,
     "input_price_per_1M": 1.5,
@@ -6111,6 +6170,77 @@
     "use_responses_api": true,
     "openrouter_fallback": "openrouter/openai/gpt-6-luna"
   },
+  "gpt-6-luna-healthcare": {
+    "context_length": 400000,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 0.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $0.10 in / $0.50 out, cached input $0.01 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true
+  },
+  "gpt-6-luna-healthcare-high": {
+    "context_length": 400000,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 0.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $0.10 in / $0.50 out, cached input $0.01 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6-luna-healthcare"
+  },
+  "gpt-6-luna-healthcare-low": {
+    "context_length": 400000,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 0.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "low",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $0.10 in / $0.50 out, cached input $0.01 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6-luna-healthcare"
+  },
+  "gpt-6-luna-healthcare-max": {
+    "context_length": 400000,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 0.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "max",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $0.10 in / $0.50 out, cached input $0.01 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6-luna-healthcare"
+  },
+  "gpt-6-luna-healthcare-medium": {
+    "context_length": 400000,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 0.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "medium",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $0.10 in / $0.50 out, cached input $0.01 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6-luna-healthcare"
+  },
+  "gpt-6-luna-healthcare-xhigh": {
+    "context_length": 400000,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 0.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "xhigh",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $0.10 in / $0.50 out, cached input $0.01 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6-luna-healthcare"
+  },
   "gpt-6-luna-high": {
     "context_length": 400000,
     "input_price_per_1M": 0.1,
@@ -6412,6 +6542,77 @@
     "comment": "NEW",
     "use_responses_api": true,
     "openrouter_fallback": "openrouter/openai/gpt-6.1-terra"
+  },
+  "gpt-6.1-terra-healthcare": {
+    "context_length": 400000,
+    "input_price_per_1M": 1.0,
+    "output_price_per_1M": 5.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $1.00 in / $5.00 out, cached input $0.05 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true
+  },
+  "gpt-6.1-terra-healthcare-high": {
+    "context_length": 400000,
+    "input_price_per_1M": 1.0,
+    "output_price_per_1M": 5.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $1.00 in / $5.00 out, cached input $0.05 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.1-terra-healthcare"
+  },
+  "gpt-6.1-terra-healthcare-low": {
+    "context_length": 400000,
+    "input_price_per_1M": 1.0,
+    "output_price_per_1M": 5.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "low",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $1.00 in / $5.00 out, cached input $0.05 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.1-terra-healthcare"
+  },
+  "gpt-6.1-terra-healthcare-max": {
+    "context_length": 400000,
+    "input_price_per_1M": 1.0,
+    "output_price_per_1M": 5.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "max",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $1.00 in / $5.00 out, cached input $0.05 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.1-terra-healthcare"
+  },
+  "gpt-6.1-terra-healthcare-medium": {
+    "context_length": 400000,
+    "input_price_per_1M": 1.0,
+    "output_price_per_1M": 5.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "medium",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $1.00 in / $5.00 out, cached input $0.05 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.1-terra-healthcare"
+  },
+  "gpt-6.1-terra-healthcare-xhigh": {
+    "context_length": 400000,
+    "input_price_per_1M": 1.0,
+    "output_price_per_1M": 5.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "xhigh",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $1.00 in / $5.00 out, cached input $0.05 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.1-terra-healthcare"
   },
   "gpt-6.1-terra-high": {
     "context_length": 500000,
@@ -6786,6 +6987,77 @@
     "use_responses_api": true,
     "openrouter_fallback": "openrouter/openai/gpt-6.3-astra"
   },
+  "gpt-6.3-astra-healthcare": {
+    "context_length": 400000,
+    "input_price_per_1M": 8.0,
+    "output_price_per_1M": 40.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $8.00 in / $40.00 out, cached input $0.40 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true
+  },
+  "gpt-6.3-astra-healthcare-high": {
+    "context_length": 400000,
+    "input_price_per_1M": 8.0,
+    "output_price_per_1M": 40.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $8.00 in / $40.00 out, cached input $0.40 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.3-astra-healthcare"
+  },
+  "gpt-6.3-astra-healthcare-low": {
+    "context_length": 400000,
+    "input_price_per_1M": 8.0,
+    "output_price_per_1M": 40.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "low",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $8.00 in / $40.00 out, cached input $0.40 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.3-astra-healthcare"
+  },
+  "gpt-6.3-astra-healthcare-max": {
+    "context_length": 400000,
+    "input_price_per_1M": 8.0,
+    "output_price_per_1M": 40.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "max",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $8.00 in / $40.00 out, cached input $0.40 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.3-astra-healthcare"
+  },
+  "gpt-6.3-astra-healthcare-medium": {
+    "context_length": 400000,
+    "input_price_per_1M": 8.0,
+    "output_price_per_1M": 40.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "medium",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $8.00 in / $40.00 out, cached input $0.40 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.3-astra-healthcare"
+  },
+  "gpt-6.3-astra-healthcare-xhigh": {
+    "context_length": 400000,
+    "input_price_per_1M": 8.0,
+    "output_price_per_1M": 40.0,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "xhigh",
+    "comment": "developers.openai.com/api/docs/pricing 2026-12-18, Healthcare model configurations: $8.00 in / $40.00 out, cached input $0.40 (promotional pricing at least through 2026-12-31); cache writes and the tier above 272K prompt tokens follow the GPT-6 rules",
+    "use_responses_api": true,
+    "alias_of": "gpt-6.3-astra-healthcare"
+  },
   "gpt-6.3-astra-high": {
     "context_length": 500000,
     "input_price_per_1M": 8.0,
@@ -6991,14 +7263,14 @@
   },
   "openrouter/amazon/ergo-1.0": {
     "context_length": 500000,
-    "input_price_per_1M": 1.0,
-    "output_price_per_1M": 3.0,
+    "input_price_per_1M": 0.78,
+    "output_price_per_1M": 2.34,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.03
+    "cache_read_price_per_1M": 0.02574
   },
   "openrouter/amazon/nova-2-lite-v1": {
     "context_length": 500000,
@@ -8177,7 +8449,7 @@
     "comment": "NEW"
   },
   "openrouter/baseten/groundhog-1": {
-    "context_length": 16384,
+    "context_length": 131072,
     "input_price_per_1M": 0.035,
     "output_price_per_1M": 0.0,
     "fc": false,
@@ -8258,8 +8530,28 @@
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.1
   },
+  "openrouter/celeris/celeris-1.1-decision": {
+    "context_length": 131072,
+    "input_price_per_1M": 0.004,
+    "output_price_per_1M": 0.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
+  },
   "openrouter/cloudflare/clef": {
     "context_length": 65537,
+    "input_price_per_1M": 0.192,
+    "output_price_per_1M": 0.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
+  },
+  "openrouter/cloudflare/clef-2": {
+    "context_length": 65536,
     "input_price_per_1M": 0.24,
     "output_price_per_1M": 0.0,
     "fc": false,
@@ -8346,8 +8638,8 @@
   },
   "openrouter/deepseek/deepseek-chat": {
     "context_length": 163840,
-    "input_price_per_1M": 0.32,
-    "output_price_per_1M": 0.89,
+    "input_price_per_1M": 0.2574,
+    "output_price_per_1M": 1.0287,
     "fc": true,
     "emb": false,
     "gen": true,
@@ -8393,13 +8685,13 @@
   },
   "openrouter/deepseek/deepseek-v3.2": {
     "context_length": 163840,
-    "input_price_per_1M": 0.28,
-    "output_price_per_1M": 0.42,
+    "input_price_per_1M": 0.26,
+    "output_price_per_1M": 0.38,
     "fc": true,
     "emb": false,
     "gen": true,
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.028
+    "cache_read_price_per_1M": 0.13
   },
   "openrouter/deepseek/deepseek-v3.2-exp": {
     "context_length": 163840,
@@ -8445,24 +8737,24 @@
   },
   "openrouter/deepseek/deepseek-v4-pro": {
     "context_length": 500000,
-    "input_price_per_1M": 0.55277,
-    "output_price_per_1M": 1.5439,
+    "input_price_per_1M": 0.881228,
+    "output_price_per_1M": 1.5082,
     "fc": false,
     "emb": false,
     "gen": true,
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.22
+    "cache_read_price_per_1M": 0.2
   },
   "openrouter/deepseek/deepseek-v4-pro-0813": {
     "context_length": 500000,
-    "input_price_per_1M": 0.55,
-    "output_price_per_1M": 2.0,
+    "input_price_per_1M": 0.66,
+    "output_price_per_1M": 1.98,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.3
+    "cache_read_price_per_1M": 0.022
   },
   "openrouter/deepseek/deepseek-v4.1-flash": {
     "context_length": 500000,
@@ -8477,14 +8769,25 @@
   },
   "openrouter/deepseek/deepseek-v4.1-flash-1017": {
     "context_length": 500000,
-    "input_price_per_1M": 0.045,
-    "output_price_per_1M": 0.25,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 0.4,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.0025
+    "cache_read_price_per_1M": 0.002
+  },
+  "openrouter/deepseek/deepseek-v4.1-flash-1214": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.034,
+    "output_price_per_1M": 0.6,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.0165
   },
   "openrouter/elorian/glimpse": {
     "context_length": 262144,
@@ -9117,7 +9420,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0,
     "thinking": "high"
   },
@@ -9131,7 +9433,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0,
     "thinking": "high",
     "alias_of": "openrouter/google/gemini-4-argon"
@@ -9146,7 +9447,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0,
     "thinking": "low",
     "alias_of": "openrouter/google/gemini-4-argon"
@@ -9161,7 +9461,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0,
     "thinking": "medium",
     "alias_of": "openrouter/google/gemini-4-argon"
@@ -9176,7 +9475,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0,
     "thinking": "high"
   },
@@ -9190,7 +9488,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0,
     "thinking": "high",
     "alias_of": "openrouter/google/gemini-4-carbon"
@@ -9205,7 +9502,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0,
     "thinking": "low",
     "alias_of": "openrouter/google/gemini-4-carbon"
@@ -9220,7 +9516,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0,
     "thinking": "medium",
     "alias_of": "openrouter/google/gemini-4-carbon"
@@ -9235,7 +9530,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.075,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 1.5,
     "thinking": "high"
   },
@@ -9249,7 +9543,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.075,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 1.5,
     "thinking": "high",
     "alias_of": "openrouter/google/gemini-4-hydrogen"
@@ -9264,7 +9557,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.075,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 1.5,
     "thinking": "low",
     "alias_of": "openrouter/google/gemini-4-hydrogen"
@@ -9279,7 +9571,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.075,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 1.5,
     "thinking": "medium",
     "alias_of": "openrouter/google/gemini-4-hydrogen"
@@ -9294,7 +9585,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.075,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 1.5,
     "thinking": "xhigh",
     "alias_of": "openrouter/google/gemini-4-hydrogen"
@@ -9309,7 +9599,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.15,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 3.0,
     "thinking": "high"
   },
@@ -9323,7 +9612,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.15,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 3.0,
     "thinking": "high",
     "alias_of": "openrouter/google/gemini-4-neon"
@@ -9338,7 +9626,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.15,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 3.0,
     "thinking": "low",
     "alias_of": "openrouter/google/gemini-4-neon"
@@ -9353,7 +9640,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.15,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 3.0,
     "thinking": "medium",
     "alias_of": "openrouter/google/gemini-4-neon"
@@ -9368,7 +9654,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.15,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 3.0,
     "thinking": "xhigh",
     "alias_of": "openrouter/google/gemini-4-neon"
@@ -9382,6 +9667,85 @@
     "gen": false,
     "dec": true,
     "comment": "NEW"
+  },
+  "openrouter/google/gemini-decision-2": {
+    "context_length": 262144,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 0.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
+  },
+  "openrouter/google/gemini-helium": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.075,
+    "audio_input_price_per_1M": 1.5
+  },
+  "openrouter/google/gemini-helium-high": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "high",
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.075,
+    "audio_input_price_per_1M": 1.5,
+    "alias_of": "openrouter/google/gemini-helium"
+  },
+  "openrouter/google/gemini-helium-low": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "low",
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.075,
+    "audio_input_price_per_1M": 1.5,
+    "alias_of": "openrouter/google/gemini-helium"
+  },
+  "openrouter/google/gemini-helium-medium": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "medium",
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.075,
+    "audio_input_price_per_1M": 1.5,
+    "alias_of": "openrouter/google/gemini-helium"
+  },
+  "openrouter/google/gemini-helium-xhigh": {
+    "context_length": 500000,
+    "input_price_per_1M": 1.5,
+    "output_price_per_1M": 7.5,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "thinking": "xhigh",
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.075,
+    "audio_input_price_per_1M": 1.5,
+    "alias_of": "openrouter/google/gemini-helium"
   },
   "openrouter/google/gemini-nano-banana-3": {
     "context_length": 131072,
@@ -9491,13 +9855,13 @@
   },
   "openrouter/google/gemma-4-26b-a4b-it": {
     "context_length": 262144,
-    "input_price_per_1M": 0.0675,
-    "output_price_per_1M": 0.2025,
+    "input_price_per_1M": 0.032878,
+    "output_price_per_1M": 0.120553,
     "fc": true,
     "emb": false,
     "gen": true,
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.03375
+    "cache_read_price_per_1M": 0.009225
   },
   "openrouter/google/gemma-4-31b-it": {
     "context_length": 262144,
@@ -9575,27 +9939,16 @@
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.0042
   },
-  "openrouter/inclusionai/ling-3.0-flash-vl": {
-    "context_length": 131072,
-    "input_price_per_1M": 0.06,
-    "output_price_per_1M": 0.18,
-    "fc": true,
-    "emb": false,
-    "gen": true,
-    "comment": "NEW",
-    "use_responses_api": true,
-    "cache_read_price_per_1M": 0.012
-  },
   "openrouter/inclusionai/ling-3.1-flash": {
     "context_length": 500000,
-    "input_price_per_1M": 0.3,
-    "output_price_per_1M": 0.9,
+    "input_price_per_1M": 0.075,
+    "output_price_per_1M": 0.225,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.06
+    "cache_read_price_per_1M": 0.015
   },
   "openrouter/inclusionai/ling-3.2-air": {
     "context_length": 262144,
@@ -9662,6 +10015,16 @@
     "dec": true,
     "comment": "NEW"
   },
+  "openrouter/juice/juice-1": {
+    "context_length": 32000,
+    "input_price_per_1M": 3.2,
+    "output_price_per_1M": 17.6,
+    "fc": false,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true
+  },
   "openrouter/kt/midm-k-3.0-pro": {
     "context_length": 261795,
     "input_price_per_1M": 0.2,
@@ -9672,6 +10035,16 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.04
+  },
+  "openrouter/levanto/sage2": {
+    "context_length": 32768,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 1.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
   },
   "openrouter/liquid/d1-ultra": {
     "context_length": 32768,
@@ -9685,6 +10058,16 @@
     "cache_read_price_per_1M": 0.042
   },
   "openrouter/liquid/d1.2": {
+    "context_length": 65536,
+    "input_price_per_1M": 0.02,
+    "output_price_per_1M": 0.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
+  },
+  "openrouter/liquid/d1.3": {
     "context_length": 65536,
     "input_price_per_1M": 0.02,
     "output_price_per_1M": 0.0,
@@ -9800,8 +10183,18 @@
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.004,
-    "cache_write_price_per_1M": 0.125
+    "cache_read_price_per_1M": 0.004
+  },
+  "openrouter/meta/muse-ember-1.1": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.07,
+    "output_price_per_1M": 0.35,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.002
   },
   "openrouter/meta/muse-glimmer-30b": {
     "context_length": 131072,
@@ -9991,6 +10384,28 @@
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.015
   },
+  "openrouter/mistralai/mistral-5-flash": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.084,
+    "output_price_per_1M": 0.24,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.01
+  },
+  "openrouter/mistralai/mistral-5-nano": {
+    "context_length": 500000,
+    "input_price_per_1M": 0.042,
+    "output_price_per_1M": 0.12,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.005
+  },
   "openrouter/mistralai/mistral-large-2512": {
     "context_length": 262144,
     "input_price_per_1M": 0.5,
@@ -10171,14 +10586,14 @@
   },
   "openrouter/moonshotai/kimi-k3.1-pro": {
     "context_length": 500000,
-    "input_price_per_1M": 0.253,
+    "input_price_per_1M": 0.207,
     "output_price_per_1M": 8.1,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.18
+    "cache_read_price_per_1M": 0.155
   },
   "openrouter/morph/morph-v3-fast": {
     "context_length": 262144,
@@ -10242,25 +10657,27 @@
     "comment": "NEW",
     "cache_read_price_per_1M": 0.06
   },
-  "openrouter/nace-ai/drex-v1.5": {
-    "context_length": 131072,
-    "input_price_per_1M": 0.04,
-    "output_price_per_1M": 0.0,
-    "fc": false,
-    "emb": false,
-    "gen": false,
-    "dec": true,
-    "comment": "NEW"
-  },
-  "openrouter/nace-ai/drex-v2.0": {
-    "context_length": 131072,
+  "openrouter/nace-ai/drex-max-v2": {
+    "context_length": 262144,
     "input_price_per_1M": 0.06,
     "output_price_per_1M": 0.0,
     "fc": false,
     "emb": false,
     "gen": false,
     "dec": true,
-    "comment": "NEW"
+    "comment": "NEW",
+    "cache_read_price_per_1M": 0.06
+  },
+  "openrouter/nex-agi/nex-ic": {
+    "context_length": 262144,
+    "input_price_per_1M": 0.6,
+    "output_price_per_1M": 2.4,
+    "fc": true,
+    "emb": false,
+    "gen": true,
+    "comment": "NEW",
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.012
   },
   "openrouter/nousresearch/hermes-4-405b": {
     "context_length": 131072,
@@ -10301,10 +10718,20 @@
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.06
   },
+  "openrouter/nvidia/nemotron-3.5-decision-8b": {
+    "context_length": 131072,
+    "input_price_per_1M": 0.042,
+    "output_price_per_1M": 0.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
+  },
   "openrouter/nvidia/nemotron-3.5-lightning": {
-    "context_length": 500000,
-    "input_price_per_1M": 0.05,
-    "output_price_per_1M": 0.16,
+    "context_length": 262144,
+    "input_price_per_1M": 0.02,
+    "output_price_per_1M": 0.096,
     "fc": false,
     "emb": false,
     "gen": true,
@@ -12345,6 +12772,16 @@
     "comment": "NEW",
     "use_responses_api": true
   },
+  "openrouter/perplexity/guardian-1-decider": {
+    "context_length": 262144,
+    "input_price_per_1M": 0.02,
+    "output_price_per_1M": 0.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
+  },
   "openrouter/perplexity/pplx-decider-flash-v1.2": {
     "context_length": 262144,
     "input_price_per_1M": 0.01,
@@ -12591,13 +13028,14 @@
   },
   "openrouter/qwen/qwen3-next-80b-a3b-instruct": {
     "context_length": 262144,
-    "input_price_per_1M": 0.09,
+    "input_price_per_1M": 0.1,
     "output_price_per_1M": 1.1,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
-    "use_responses_api": true
+    "use_responses_api": true,
+    "cache_read_price_per_1M": 0.07
   },
   "openrouter/qwen/qwen3-vl-235b-a22b-instruct": {
     "context_length": 262144,
@@ -12649,13 +13087,13 @@
   },
   "openrouter/qwen/qwen3.5-35b-a3b": {
     "context_length": 262144,
-    "input_price_per_1M": 0.14,
-    "output_price_per_1M": 1.0,
+    "input_price_per_1M": 0.065,
+    "output_price_per_1M": 0.75,
     "fc": true,
     "emb": false,
     "gen": true,
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.05
+    "cache_read_price_per_1M": 0.0325
   },
   "openrouter/qwen/qwen3.5-397b-a17b": {
     "context_length": 262144,
@@ -12722,13 +13160,13 @@
   },
   "openrouter/qwen/qwen3.6-27b": {
     "context_length": 262144,
-    "input_price_per_1M": 0.249,
-    "output_price_per_1M": 2.43,
+    "input_price_per_1M": 0.45,
+    "output_price_per_1M": 3.2,
     "fc": true,
     "emb": false,
     "gen": true,
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.09462
+    "cache_read_price_per_1M": 0.1
   },
   "openrouter/qwen/qwen3.6-35b-a3b": {
     "context_length": 262144,
@@ -12817,21 +13255,21 @@
   },
   "openrouter/qwen/qwen3.7-plus": {
     "context_length": 500000,
-    "input_price_per_1M": 0.2208,
-    "output_price_per_1M": 0.8808,
+    "input_price_per_1M": 0.32,
+    "output_price_per_1M": 1.28,
     "fc": true,
     "emb": false,
     "gen": true,
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.0448,
-    "cache_write_price_per_1M": 0.2752,
+    "cache_read_price_per_1M": 0.064,
+    "cache_write_price_per_1M": 0.4,
     "prompt_tiers": [
       {
         "min_prompt_tokens": 256000,
-        "input_price_per_1M": 0.6608,
-        "output_price_per_1M": 2.6408,
-        "cache_read_price_per_1M": 0.1328,
-        "cache_write_price_per_1M": 0.8256
+        "input_price_per_1M": 0.96,
+        "output_price_per_1M": 3.84,
+        "cache_read_price_per_1M": 0.192,
+        "cache_write_price_per_1M": 1.2
       }
     ]
   },
@@ -12859,14 +13297,14 @@
   },
   "openrouter/qwen/qwen3.8-flash": {
     "context_length": 500000,
-    "input_price_per_1M": 0.113,
-    "output_price_per_1M": 0.382,
+    "input_price_per_1M": 0.15,
+    "output_price_per_1M": 0.47,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
-    "cache_read_price_per_1M": 0.014,
-    "cache_write_price_per_1M": 0.177
+    "cache_read_price_per_1M": 0.016,
+    "cache_write_price_per_1M": 0.2
   },
   "openrouter/qwen/qwen3.8-max-0902": {
     "context_length": 500000,
@@ -12877,7 +13315,8 @@
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.25
+    "cache_read_price_per_1M": 0.25,
+    "cache_write_price_per_1M": 2.5
   },
   "openrouter/qwen/qwen3.8-max-prime": {
     "context_length": 500000,
@@ -12903,14 +13342,14 @@
   },
   "openrouter/qwen/qwen4-35b-a3b": {
     "context_length": 500000,
-    "input_price_per_1M": 0.024,
-    "output_price_per_1M": 0.144,
+    "input_price_per_1M": 0.06,
+    "output_price_per_1M": 0.36,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.0012
+    "cache_read_price_per_1M": 0.003
   },
   "openrouter/qwen/qwen4-max": {
     "context_length": 500000,
@@ -12926,25 +13365,25 @@
   },
   "openrouter/radixark/daisyrose-27b": {
     "context_length": 262144,
-    "input_price_per_1M": 0.15,
-    "output_price_per_1M": 1.875,
+    "input_price_per_1M": 0.2,
+    "output_price_per_1M": 2.5,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.0375
+    "cache_read_price_per_1M": 0.05
   },
   "openrouter/reflection/beam-1.0-501b-a23b": {
     "context_length": 500000,
-    "input_price_per_1M": 0.3,
-    "output_price_per_1M": 1.0,
+    "input_price_per_1M": 0.125,
+    "output_price_per_1M": 0.4,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.04
+    "cache_read_price_per_1M": 0.015
   },
   "openrouter/rekaai/reka-edge": {
     "context_length": 16384,
@@ -13181,25 +13620,25 @@
   },
   "openrouter/thinkingmachines/inkling": {
     "context_length": 500000,
-    "input_price_per_1M": 1.25,
-    "output_price_per_1M": 5.0625,
+    "input_price_per_1M": 1.2,
+    "output_price_per_1M": 5.0,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.2125
+    "cache_read_price_per_1M": 0.27
   },
   "openrouter/thinkingmachines/inkling-2-mini": {
     "context_length": 500000,
-    "input_price_per_1M": 0.06,
-    "output_price_per_1M": 0.24,
+    "input_price_per_1M": 0.02475,
+    "output_price_per_1M": 0.099,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.012
+    "cache_read_price_per_1M": 0.01176
   },
   "openrouter/thinkingmachines/inkling-2-small": {
     "context_length": 500000,
@@ -13264,6 +13703,16 @@
     "dec": true,
     "comment": "NEW"
   },
+  "openrouter/typesafe/jev-1.16": {
+    "context_length": 262144,
+    "input_price_per_1M": 0.021,
+    "output_price_per_1M": 0.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
+  },
   "openrouter/upstage/solar-decide": {
     "context_length": 524288,
     "input_price_per_1M": 0.05,
@@ -13288,14 +13737,14 @@
   },
   "openrouter/upstage/solar-mini-4-5": {
     "context_length": 524288,
-    "input_price_per_1M": 0.01,
-    "output_price_per_1M": 0.04,
+    "input_price_per_1M": 0.03,
+    "output_price_per_1M": 0.12,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.001
+    "cache_read_price_per_1M": 0.003
   },
   "openrouter/upstage/solar-pro-4-contributor": {
     "context_length": 524288,
@@ -13659,13 +14108,13 @@
   },
   "openrouter/z-ai/glm-4.7": {
     "context_length": 202752,
-    "input_price_per_1M": 0.4,
-    "output_price_per_1M": 1.75,
+    "input_price_per_1M": 0.6,
+    "output_price_per_1M": 2.2,
     "fc": true,
     "emb": false,
     "gen": true,
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.08
+    "cache_read_price_per_1M": 0.11
   },
   "openrouter/z-ai/glm-4.7-flash": {
     "context_length": 131072,
@@ -13698,47 +14147,47 @@
   },
   "openrouter/z-ai/glm-5.1": {
     "context_length": 204800,
-    "input_price_per_1M": 0.9394,
-    "output_price_per_1M": 2.9524,
+    "input_price_per_1M": 1.4,
+    "output_price_per_1M": 4.4,
     "fc": true,
     "emb": false,
     "gen": true,
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.17446
+    "cache_read_price_per_1M": 0.26
   },
   "openrouter/z-ai/glm-5.2": {
     "context_length": 500000,
-    "input_price_per_1M": 0.007,
-    "output_price_per_1M": 5.8,
+    "input_price_per_1M": 0.62,
+    "output_price_per_1M": 2.42,
     "fc": true,
     "emb": false,
     "gen": true,
     "thinking": "high",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.006
+    "cache_read_price_per_1M": 0.14
   },
   "openrouter/z-ai/glm-5.2-high": {
     "context_length": 500000,
-    "input_price_per_1M": 0.007,
-    "output_price_per_1M": 5.8,
+    "input_price_per_1M": 0.62,
+    "output_price_per_1M": 2.42,
     "fc": true,
     "emb": false,
     "gen": true,
     "thinking": "high",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.006,
+    "cache_read_price_per_1M": 0.14,
     "alias_of": "openrouter/z-ai/glm-5.2"
   },
   "openrouter/z-ai/glm-5.2-max": {
     "context_length": 500000,
-    "input_price_per_1M": 0.007,
-    "output_price_per_1M": 5.8,
+    "input_price_per_1M": 0.62,
+    "output_price_per_1M": 2.42,
     "fc": true,
     "emb": false,
     "gen": true,
     "thinking": "max",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.006,
+    "cache_read_price_per_1M": 0.14,
     "alias_of": "openrouter/z-ai/glm-5.2"
   },
   "openrouter/z-ai/glm-5.3": {
@@ -13754,14 +14203,14 @@
   },
   "openrouter/z-ai/glm-5.3-flash": {
     "context_length": 500000,
-    "input_price_per_1M": 0.105,
-    "output_price_per_1M": 0.34,
+    "input_price_per_1M": 0.042,
+    "output_price_per_1M": 0.184,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.02
+    "cache_read_price_per_1M": 0.041
   },
   "openrouter/z-ai/glm-5.3-flashx": {
     "context_length": 500000,
@@ -13874,36 +14323,36 @@
   },
   "openrouter/~deepseek/deepseek-flash-latest": {
     "context_length": 500000,
-    "input_price_per_1M": 0.026,
-    "output_price_per_1M": 0.26,
+    "input_price_per_1M": 0.034,
+    "output_price_per_1M": 0.6,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.0013
+    "cache_read_price_per_1M": 0.0165
   },
   "openrouter/~deepseek/deepseek-pro-latest": {
     "context_length": 500000,
-    "input_price_per_1M": 0.54912,
-    "output_price_per_1M": 1.64736,
+    "input_price_per_1M": 0.66,
+    "output_price_per_1M": 1.98,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.017472
+    "cache_read_price_per_1M": 0.022
   },
   "openrouter/~deepseek/deepseek-v4-flash-latest": {
     "context_length": 500000,
-    "input_price_per_1M": 0.0458,
-    "output_price_per_1M": 0.27,
+    "input_price_per_1M": 0.06,
+    "output_price_per_1M": 0.18,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.035
+    "cache_read_price_per_1M": 0.015
   },
   "openrouter/~google/gemini-carbon-latest": {
     "context_length": 500000,
@@ -13915,8 +14364,17 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0
+  },
+  "openrouter/~google/gemini-decision-latest": {
+    "context_length": 262144,
+    "input_price_per_1M": 0.1,
+    "output_price_per_1M": 0.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
   },
   "openrouter/~google/gemini-flash-latest": {
     "context_length": 500000,
@@ -13927,10 +14385,9 @@
     "gen": true,
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.075,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 1.5
   },
-  "openrouter/~google/gemini-hydrogen-latest": {
+  "openrouter/~google/gemini-helium-latest": {
     "context_length": 500000,
     "input_price_per_1M": 1.5,
     "output_price_per_1M": 7.5,
@@ -13940,7 +14397,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.075,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 1.5
   },
   "openrouter/~google/gemini-neon-latest": {
@@ -13953,7 +14409,6 @@
     "comment": "NEW",
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.15,
-    "cache_write_price_per_1M": 0.083333,
     "audio_input_price_per_1M": 3.0
   },
   "openrouter/~google/gemini-pro-latest": {
@@ -13965,7 +14420,6 @@
     "gen": true,
     "use_responses_api": true,
     "cache_read_price_per_1M": 0.2,
-    "cache_write_price_per_1M": 0.375,
     "audio_input_price_per_1M": 4.0
   },
   "openrouter/~liquid/d1-latest": {
@@ -14000,14 +14454,14 @@
   },
   "openrouter/~moonshotai/kimi-pro-latest": {
     "context_length": 500000,
-    "input_price_per_1M": 0.2403,
-    "output_price_per_1M": 8.1523,
+    "input_price_per_1M": 0.207,
+    "output_price_per_1M": 8.1,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.2
+    "cache_read_price_per_1M": 0.155
   },
   "openrouter/~openai/gpt-astra-latest": {
     "context_length": 500000,
@@ -14567,6 +15021,16 @@
     ],
     "alias_of": "openrouter/~openai/gpt-terra-latest"
   },
+  "openrouter/~perplexity/guardian-decider-latest": {
+    "context_length": 262144,
+    "input_price_per_1M": 0.02,
+    "output_price_per_1M": 0.0,
+    "fc": false,
+    "emb": false,
+    "gen": false,
+    "dec": true,
+    "comment": "NEW"
+  },
   "openrouter/~perplexity/pplx-decider-flash-latest": {
     "context_length": 262144,
     "input_price_per_1M": 0.01,
@@ -14589,7 +15053,7 @@
   },
   "openrouter/~typesafe/jev-latest": {
     "context_length": 262144,
-    "input_price_per_1M": 0.042,
+    "input_price_per_1M": 0.021,
     "output_price_per_1M": 0.0,
     "fc": false,
     "emb": false,
@@ -14623,33 +15087,31 @@
         "min_prompt_tokens": 200000,
         "input_price_per_1M": 4.0,
         "output_price_per_1M": 12.0,
-        "cache_read_price_per_1M": 1.0,
-        "cache_write_price_per_1M": 0.0
+        "cache_read_price_per_1M": 1.0
       }
-    ],
-    "cache_write_price_per_1M": 0.0
+    ]
   },
   "openrouter/~z-ai/glm-flash-latest": {
     "context_length": 500000,
-    "input_price_per_1M": 0.0356,
-    "output_price_per_1M": 0.0784,
+    "input_price_per_1M": 0.042,
+    "output_price_per_1M": 0.184,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.03
+    "cache_read_price_per_1M": 0.041
   },
   "openrouter/~z-ai/glm-latest": {
     "context_length": 500000,
-    "input_price_per_1M": 1.2,
-    "output_price_per_1M": 4.0,
+    "input_price_per_1M": 1.4,
+    "output_price_per_1M": 4.4,
     "fc": true,
     "emb": false,
     "gen": true,
     "comment": "NEW",
     "use_responses_api": true,
-    "cache_read_price_per_1M": 0.22
+    "cache_read_price_per_1M": 0.26
   },
   "text-embedding-3-large": {
     "context_length": 8191,

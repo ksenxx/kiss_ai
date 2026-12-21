@@ -27,6 +27,7 @@ test blocks the CDN on purpose to pin the fallback behavior).
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -38,7 +39,9 @@ from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.webapp.test_content_tab_editing import (
+    _answer,
     _dismiss_toasts,
+    _question,
     _wait_for_disk,
 )
 from kiss.tests.webapp.test_content_tab_file_links import (
@@ -326,14 +329,10 @@ class TestMarkdownHtmlEditSource:
             _type_at_end(page, "\nmine")
             page.wait_for_selector(_DIRTY_TAB, timeout=10000)
             page.keyboard.press("Control+s")
-            page.wait_for_selector(
-                ".kiss-notification-action:has-text('Reload from disk')",
-                timeout=10000,
-            )
+            # The question is asked in the tab, under its Save bar.
+            _question(page, "file-save-conflict").wait_for(timeout=10000)
             assert path.read_text() == "# Rewritten By Agent\n"
-            page.click(
-                ".kiss-notification-action:has-text('Reload from disk')",
-            )
+            _answer(page, "file-save-conflict", "Reload from disk")
             _wait_editor_contains(page, "# Rewritten By Agent")
             assert page.locator(_MODE_BTN).inner_text() == "Preview"
             assert page.locator(_SOURCE_HOLDER).is_visible()
@@ -460,13 +459,15 @@ class TestMarkdownHtmlEditSource:
         "  catch (_e) {}\n"
         "  try { parent.postMessage({kissPreviewSavePort: true}, '*'); }\n"
         "  catch (_e) {}\n"
+        "  // the bridge's hello, by every nonce found in the document\n"
         "  try {\n"
-        "    window.dispatchEvent(new MessageEvent('message',\n"
-        "      {data: {kissPreviewSavePort: true}, source: window.parent,\n"
-        "       ports: (function () {\n"
-        "         try { return [new MessageChannel().port2]; }\n"
-        "         catch (_e) { return []; }\n"
-        "       })()}));\n"
+        "    (document.documentElement.outerHTML.match(/[0-9a-f]{32}/gi)\n"
+        "      || []).concat(['', undefined]).forEach(function (nonce) {\n"
+        "      var channel = new MessageChannel();\n"
+        "      parent.postMessage({kissPreviewSavePort: true, nonce: nonce},\n"
+        "                         '*', [channel.port2]);\n"
+        "      channel.port1.postMessage('save');\n"
+        "    });\n"
         "  } catch (_e) {}\n"
         "  try {\n"
         "    document.dispatchEvent(new KeyboardEvent('keydown',\n"
@@ -481,10 +482,11 @@ class TestMarkdownHtmlEditSource:
     ) -> None:
         """Scripts of the PREVIEWED page run inside the same sandboxed
         iframe as the Ctrl+S bridge, so they try everything: posting
-        the retired kissPreviewSaveKey shape, spoofing the port
-        delivery (synthetic events are not trusted), synthesizing
-        Ctrl+S keydowns (also not trusted), eavesdropping for the
-        port (the bridge hides its delivery event), and poisoning the
+        the retired kissPreviewSaveKey shape, saying the bridge's
+        hello with a port of their own (by a nonce they do not know:
+        the bridge took it out of the document), synthesizing
+        Ctrl+S keydowns (not trusted), eavesdropping for a port (the
+        app hands the frame none), and poisoning the
         KeyboardEvent.prototype getters so a real plain keypress reads
         as Ctrl+S (the bridge uses captured native getters). None of
         it may save; a REAL Ctrl+S inside the same hostile preview
@@ -539,6 +541,67 @@ class TestMarkdownHtmlEditSource:
             saves = [f for f in sent if f.get("type") == "saveFile"]
             assert len(saves) == 1
             assert saves[0]["force"] is False
+        finally:
+            context.close()
+
+    # What a page does in the document it puts in its frame in place
+    # of the app's: it posts 'save' on every port it is handed, and on
+    # ports of its own that it says the bridge's hello with.
+    _FORGER_JS = (
+        "window.addEventListener('message', function (e) {\n"
+        "  (e.ports || []).forEach(function (port) {\n"
+        "    port.postMessage('save');\n"
+        "  });\n"
+        "}, true);\n"
+        "setInterval(function () {\n"
+        "  GUESSES.concat(['', undefined]).forEach(function (nonce) {\n"
+        "    var channel = new MessageChannel();\n"
+        "    parent.postMessage({kissPreviewSavePort: true, nonce: nonce},\n"
+        "                       '*', [channel.port2]);\n"
+        "    channel.port1.postMessage('save');\n"
+        "  });\n"
+        "}, 50);\n"
+    )
+    _LEAVING_HTML = (
+        "<!DOCTYPE html><html><body><h1>Leaving Page</h1><script>\n"
+        "addEventListener('load', function () { setTimeout(function () {\n"
+        "  var found = document.documentElement.outerHTML\n"
+        "    .match(/[0-9a-f]{32}/gi) || [];\n"
+        "  var html = '<h1>Gone Page</h1><script>' +\n"
+        "    " + json.dumps(_FORGER_JS) + "\n"
+        "      .replace('GUESSES', JSON.stringify(found)) + '<\\/script>';\n"
+        "  location.replace(URL.createObjectURL(\n"
+        "    new Blob([html], {type: 'text/html'})));\n"
+        "}); });\n"
+        "</script></body></html>\n"
+    )
+
+    def test_preview_page_that_leaves_its_document_cannot_save(
+        self, browser, harness,
+    ) -> None:
+        """A previewed page may put a document of its own in its frame
+        (it navigates the frame; the Ctrl+S bridge is gone with the
+        document it was in).  The app hands that document nothing: it
+        hears of no port to post a save on, and cannot say the
+        bridge's hello, for the page never learned the nonce."""
+        context, page, sent = _open_page(browser, harness)
+        try:
+            path = _fresh_file(harness, "leaving.html", self._LEAVING_HTML)
+            _open_preview(page, str(path), "lnk-lv")
+            gone = page.frame_locator(_FRAME).locator("h1", has_text="Gone Page")
+            gone.wait_for(timeout=30000)
+            _enter_source_mode(page)
+            _wait_editor_contains(page, "Leaving Page")
+            _type_at_end(page, "<!-- victim edit -->")
+            page.wait_for_selector(_DIRTY_TAB, timeout=10000)
+            _dismiss_toasts(page)
+            page.click(_MODE_BTN)  # preview: the page leaves again
+            gone.wait_for(timeout=30000)
+            # ~24 forgery rounds fire during this window.
+            page.wait_for_timeout(1200)
+            assert not any(f.get("type") == "saveFile" for f in sent)
+            assert page.locator(_DIRTY_TAB).count() == 1
+            assert path.read_text() == self._LEAVING_HTML
         finally:
             context.close()
 

@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""The fast path of the composer's mic: :mod:`kiss.server.dictation`.
+"""How speech becomes text for the pages: :mod:`kiss.server.dictation`.
 
 The real module talks, over real HTTP and WebSocket connections, to
 :class:`SpeechApi`, a local stand-in for the three OpenAI endpoints it
@@ -10,8 +10,8 @@ uses, which answers what a test tells it to and keeps what it was
 asked.  What the models make of real speech is measured, not tested:
 the numbers are in the module's docstring.
 
-Not reachable here: nothing.  The one branch that needs the network to
-fail, a request that cannot be made, is driven by an API that answers
+Not reachable here: nothing.  The branches that need the network to
+fail, a request that cannot be made, are driven by an API that answers
 with an error.
 """
 
@@ -37,6 +37,8 @@ import numpy as np
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.utils import accept_key
 
+from kiss.core import config as config_module
+from kiss.server import dictation
 from kiss.server.dictation import (
     DICTATION_CONTEXT,
     MAX_OPEN_UTTERANCES,
@@ -45,6 +47,8 @@ from kiss.server.dictation import (
     DictationStreams,
     Upsampler,
     transcribe,
+    transcribe_command,
+    transcribe_said,
 )
 from kiss.server.speech import SAMPLE_RATE, trim_trailing_silence
 from kiss.tests.server.test_voice_dual_check import _attached_wav_pcm, _tone_pcm
@@ -88,8 +92,14 @@ class SpeechApi:
     Args:
         heard: The JSON reply of ``/audio/transcriptions``.
         status: The HTTP status of that reply.
-        delay: Seconds that reply is held back.
-        translation: The assistant's reply of ``/chat/completions``.
+        delay: Seconds that reply is held back, or until the API is
+            closed.
+        trickle: Seconds before each of the two halves that reply's
+            body comes in; 0 sends it whole.
+        written: The audio model's reply (``/chat/completions``);
+            ``None`` refuses the request, as a provider does a wrong key.
+        written_delay: Seconds that reply is held back, or until the
+            API is closed.
         words: What a realtime session makes out, a piece for each
             audio message it is sent; ``None`` refuses the sessions.
         events: Other events a session sends before it is ready.
@@ -112,7 +122,9 @@ class SpeechApi:
         heard: dict[str, Any] | None = None,
         status: int = 200,
         delay: float = 0.0,
-        translation: str = "",
+        trickle: float = 0.0,
+        written: str | None = "",
+        written_delay: float = 0.0,
         words: tuple[str, ...] | None = (),
         events: tuple[dict[str, Any], ...] = (),
         ready: bool = True,
@@ -121,12 +133,15 @@ class SpeechApi:
         self.heard = heard or {"text": "", "languages": []}
         self.status = status
         self.delay = delay
-        self.translation = translation
+        self.trickle = trickle
+        self.written = written
+        self.written_delay = written_delay
         self.words = words
         self.events = events
         self.ready = ready
         self.stalls = stalls
         self.stalled = threading.Event()
+        self._closed = threading.Event()
         self.transcriptions: list[dict[str, Any]] = []
         self.chats: list[bytes] = []
         self.sessions: list[dict[str, Any]] = []
@@ -136,22 +151,28 @@ class SpeechApi:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802 — http.server API
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                trickle = 0.0
                 if self.path.endswith("/audio/transcriptions"):
                     fields = _form_fields(self.headers["Content-Type"], body)
                     with wave.open(io.BytesIO(fields["file"][0]), "rb") as wav:
                         assert wav.getframerate() == SAMPLE_RATE
                         pcm = wav.readframes(wav.getnframes())
                     api.transcriptions.append({"fields": fields, "pcm": pcm})
-                    time.sleep(api.delay)
+                    api._closed.wait(api.delay)
                     status, reply = api.status, api.heard
+                    trickle = api.trickle
                 else:
                     api.chats.append(body)
+                    api._closed.wait(api.written_delay)
+                    if api.written is None:
+                        self.send_error(401, "Incorrect API key provided")
+                        return
                     status, reply = 200, {
                         "id": "chatcmpl-canned", "object": "chat.completion",
                         "created": 0, "model": "gpt-audio",
                         "choices": [{
                             "index": 0, "finish_reason": "stop",
-                            "message": {"role": "assistant", "content": api.translation},
+                            "message": {"role": "assistant", "content": api.written},
                         }],
                         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
                     }
@@ -160,7 +181,13 @@ class SpeechApi:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(payload)
+                if not trickle:
+                    self.wfile.write(payload)
+                    return
+                half = len(payload) // 2
+                for piece in (payload[:half], payload[half:]):
+                    api._closed.wait(trickle)
+                    self.wfile.write(piece)
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 — http.server API
                 pass
@@ -260,6 +287,7 @@ class SpeechApi:
 
     def close(self) -> None:
         """Shut the servers down."""
+        self._closed.set()
         asyncio.run_coroutine_threadsafe(self._stop(), self._loop).result(10)
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(timeout=5)
@@ -326,35 +354,36 @@ async def _grown(items: Any, count: int, what: str) -> None:
 
 # Half a second of speech: two of the blocks the daemon judges loudness by.
 SPEECH = _tone_pcm(0.5)
+# gpt-transcribe hears words in it, the audio model writes them down: the transcript.
 FIX = {"text": " Fix the bug. ", "languages": ENGLISH}
+WRITTEN = "en\nFix the bug."
 FIXED = {"text": "Fix the bug.", "language": "en"}
+NO_WORDS: dict[str, Any] = {"text": "", "language": None}
 
 
 class DictationTest(IsolatedAsyncioTestCase):
     """What the composer's mic gets from the daemon, and when."""
 
-    async def test_english_is_typed_as_heard_and_other_speech_is_translated(self) -> None:
+    async def test_the_words_are_typed_as_said_and_noise_types_none(self) -> None:
         spoken = SPEECH + _quiet(1.0)
-        translated = {"text": "Hello.", "language": "fr"}
-        near = "The user can search the source code of the soccer server."
+        said = {"text": "दरवाज़ा बंद करो", "language": "hi"}
         for heard, status, transcript in (
-            (FIX, 200, FIXED),
-            ({"text": near, "languages": ENGLISH}, 200, {"text": near, "language": "en"}),
-            # The product's name, or what may be it: gpt-audio, which is told the name, decides.
-            ({"text": "Tell Sorcar to commit.", "languages": ENGLISH}, 200, translated),
-            ({"text": "Hey Sorcerer, run the tests.", "languages": ENGLISH}, 200, translated),
-            ({"text": "KISS or car is running.", "languages": ENGLISH}, 200, translated),
-            # No words in it: nothing is typed, and gpt-audio is not asked to find some.
-            ({"text": " ", "languages": []}, 200, {"text": "", "language": None}),
-            ({"text": "Bonjour.", "languages": [{"code": "fr"}]}, 200, translated),
-            ({"text": "Bonjour, fix it.", "languages": [{"code": "fr"}, {"code": "en"}]},
-             200, translated),
-            # Named English, written in Devanagari.
-            ({"text": "टेस्ट फेल", "languages": ENGLISH}, 200, translated),
-            ({"error": {"message": "overloaded"}}, 500, translated),
+            # Words, whatever gpt-transcribe took them for: the audio model's are typed.
+            (FIX, 200, said),
+            ({"text": "Darwaza band karo.", "languages": ENGLISH}, 200, said),
+            ({"text": "दरवाज़ा बंद करो", "languages": [{"code": "hi"}]}, 200, said),
+            # No words in it: nothing is typed, whatever the audio model wrote.
+            ({"text": " ", "languages": []}, 200, NO_WORDS),
+            # A reply that cannot be read, one that says nothing of the words (another
+            # endpoint's), a request that failed: they decide nothing.
+            ({"text": "Fix it.", "languages": [None]}, 200, said),
+            ({"object": "chat.completion"}, 200, said),
+            ({"error": {"message": "overloaded"}}, 500, said),
         ):
             with self.subTest(heard=heard):
-                api = use_speech_api(self, heard=heard, status=status, translation="fr\nHello.")
+                api = use_speech_api(
+                    self, heard=heard, status=status, written="hi\nदरवाज़ा बंद करो",
+                )
                 self.assertEqual(await transcribe(spoken), transcript)
                 (asked,) = api.transcriptions
                 self.assertEqual(asked["pcm"], spoken)
@@ -362,17 +391,118 @@ class DictationTest(IsolatedAsyncioTestCase):
                 self.assertEqual(asked["fields"]["prompt"], [DICTATION_CONTEXT.encode()])
                 self.assertEqual(asked["fields"]["keywords[]"], [b"Sorcar"])
                 self.assertEqual(
-                    [_attached_wav_pcm(body) for body in api.chats],
-                    [spoken] if transcript is translated else [],
-                    "gpt-audio is asked only then, and of the same audio",
+                    [_attached_wav_pcm(body) for body in api.chats], [spoken],
+                    "the audio model writes down the same audio",
                 )
-        api = use_speech_api(self, heard=FIX)
-        self.assertEqual(await transcribe(b""), {"text": "", "language": None})
-        self.assertEqual(api.transcriptions, [], "no audio, no request")
+        # A first word that sounds like the wake word is the speaker's.
+        use_speech_api(self, heard=FIX, written="en\nSoccer practice is at five.")
+        self.assertEqual(
+            await transcribe(spoken), {"text": "Soccer practice is at five.", "language": "en"},
+        )
+        api = use_speech_api(self, heard=FIX, written=WRITTEN)
+        self.assertEqual(await transcribe(b""), NO_WORDS)
+        self.assertEqual((api.transcriptions, api.chats), ([], []), "no audio, no request")
+
+    async def test_an_audio_model_that_does_not_answer_types_nothing(self) -> None:
+        use_speech_api(self, heard=FIX, written=None)
+        with self.assertLogs("kiss.server.dictation", "WARNING") as logs:
+            self.assertEqual(await transcribe(SPEECH), NO_WORDS)
+        self.assertIn("dictation transcription failed", logs.records[0].getMessage())
+        # Only the error's kind: a provider's message may quote what was said.
+        self.assertIsNone(logs.records[0].exc_info)
+        self.assertNotIn("Incorrect API key", logs.output[0])
+        # The record of a call or a meeting is told: silence is not what was said.
+        with self.assertRaisesRegex(Exception, "Incorrect API key provided"):
+            transcribe_said(SPEECH)
+        # gpt-transcribe is not asked about a recording that the audio model has failed for
+        # by the time its turn comes.  Of five recordings at once it hears four; the fifth
+        # waits its turn and is not sent.  (The one after them is: five requests, not six.)
+        api = use_speech_api(self, heard=FIX, delay=1.0, written=None)
+        with self.assertLogs("kiss.server.dictation", "WARNING"):
+            failed = await asyncio.gather(*(transcribe(SPEECH) for _ in range(MAX_REQUESTS + 1)))
+        self.assertEqual(failed, [NO_WORDS] * (MAX_REQUESTS + 1))
+        api.written = WRITTEN
+        self.assertEqual(await transcribe(SPEECH), FIXED)
+        self.assertEqual(len(api.transcriptions), MAX_REQUESTS + 1)
+
+    async def test_gpt_transcribe_is_waited_for_no_longer_than_its_time(self) -> None:
+        # Its time is a second here, not fifteen.  Its answer, that it hears no words, comes
+        # in two halves: neither keeps the request standing still for a second, but the
+        # second half comes after it.  Such an answer decides nothing: the words are typed.
+        bound = dictation.TRANSCRIBE_TIMEOUT_SECONDS
+        self.addCleanup(setattr, dictation, "TRANSCRIBE_TIMEOUT_SECONDS", bound)
+        dictation.TRANSCRIBE_TIMEOUT_SECONDS = 1.0
+        use_speech_api(self, trickle=0.6, written=WRITTEN)
+        self.assertEqual(await transcribe(SPEECH), FIXED)
+
+    async def test_a_spoken_command_of_no_listed_language_is_gpt_audios_alone(self) -> None:
+        # Nobody listed English, so gpt-transcribe is not asked whether it heard some.
+        listed = config_module.DEFAULT_CONFIG.voice_languages
+        self.addCleanup(setattr, config_module.DEFAULT_CONFIG, "voice_languages", listed)
+        config_module.DEFAULT_CONFIG.voice_languages = ""
+        api = use_speech_api(self, heard=FIX, written="fr\nBonjour.")
+        self.assertEqual(
+            transcribe_command(SPEECH + _quiet(1.0)), {"text": "Bonjour.", "language": "fr"}
+        )
+        self.assertEqual((len(api.chats), api.transcriptions), (1, []))
+
+    async def test_a_command_in_latin_letters_is_english_when_gpt_transcribe_heard_it_so(
+        self,
+    ) -> None:
+        # The user speaks English and Hindi.  This machine has no key for Gemini, which
+        # would write the words and tell which language was spoken: gpt-audio does both.
+        for name, value in (("voice_languages", "en,hi"), ("GEMINI_API_KEY", "")):
+            self.addCleanup(
+                setattr, config_module.DEFAULT_CONFIG, name,
+                getattr(config_module.DEFAULT_CONFIG, name),
+            )
+            setattr(config_module.DEFAULT_CONFIG, name, value)
+        for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):  # the SDK would take these
+            self.addCleanup(_restore_env, key, os.environ.pop(key, None))
+        command = SPEECH + _quiet(1.0)
+        four = "Go to Delhi tomorrow."
+        for heard, written, language in (
+            # Words in another script are not English, whatever gpt-transcribe heard.
+            (four, "hi\nकल दिल्ली जाओ", "hi"),
+            # Four words of English or more: English, whichever words were written.
+            (four, "hi\nGo to Delhi.", "en"),
+            # Fewer: English when the very same words were written, else not.
+            ("Go to Delhi.", "hi\ngo to Delhi", "en"),
+            ("Go to Delhi.", "hi\nGo to Agra.", "hi"),
+            ("...", "hi\n...", "hi"),
+            # Named English already; and no words written at all.
+            (four, "en\nGo to Delhi.", "en"),
+            (four, "", None),
+        ):
+            with self.subTest(heard=heard, written=written):
+                api = use_speech_api(
+                    self, heard={"text": heard, "languages": ENGLISH}, written=written,
+                    # gpt-transcribe has answered by the time the audio model has.
+                    written_delay=0.3,
+                )
+                self.assertEqual(transcribe_command(command)["language"], language)
+                self.assertEqual([asked["pcm"] for asked in api.transcriptions], [command])
+        # The wake word's audio is not gpt-transcribe's to hear.
+        api = use_speech_api(
+            self,
+            heard={"text": four, "languages": ENGLISH},
+            written="hi\nHey Sorcar, go to Delhi.",
+            written_delay=0.3,
+        )
+        self.assertEqual(
+            transcribe_command(SPEECH + command, expect_wake_prefix=True, wake_samples=8000),
+            {"text": "go to Delhi.", "language": "en"},
+        )
+        self.assertEqual([asked["pcm"] for asked in api.transcriptions], [command])
+        # An answer of gpt-transcribe's that has not come by then is not waited for.
+        use_speech_api(
+            self, heard={"text": four, "languages": ENGLISH}, delay=5.0, written="hi\nGo to Delhi.",
+        )
+        self.assertEqual(transcribe_command(command), {"text": "Go to Delhi.", "language": "hi"})
 
     async def test_the_words_made_out_are_told_while_the_utterance_is_spoken(self) -> None:
         api = use_speech_api(
-            self, heard=FIX, words=("Fix", " the", " bug"),
+            self, heard=FIX, written=WRITTEN, words=("Fix", " the", " bug"),
             events=({"type": "error", "error": {"message": "odd"}}, {"type": "session.created"}),
         )
         page = Page()
@@ -408,7 +538,7 @@ class DictationTest(IsolatedAsyncioTestCase):
         self.assertEqual(len(page.partials), 3)
 
     async def test_the_transcript_is_asked_for_a_second_after_the_last_word(self) -> None:
-        api = use_speech_api(self, heard=FIX, delay=0.3)
+        api = use_speech_api(self, heard=FIX, delay=0.3, written=WRITTEN)
         streams = DictationStreams(Page().take)
         endpoint = object()
         # What the page posts: two seconds of quiet end the utterance.
@@ -423,10 +553,12 @@ class DictationTest(IsolatedAsyncioTestCase):
         self.assertEqual(api.transcriptions[0]["pcm"], kept)
         _feed(streams, endpoint, 1, spoken[len(kept):])
         self.assertEqual(await streams.transcript(endpoint, 1, spoken), FIXED)
-        self.assertEqual(len(api.transcriptions), 1, "the early answer is the transcript")
+        self.assertEqual(
+            (len(api.transcriptions), len(api.chats)), (1, 1), "the early answer is the transcript",
+        )
 
     async def test_an_early_transcript_of_other_audio_is_not_used(self) -> None:
-        api = use_speech_api(self, heard=FIX)
+        api = use_speech_api(self, heard=FIX, written=WRITTEN)
         streams = DictationStreams(Page().take)
         endpoint = object()
         first = SPEECH + _quiet(1.0)
@@ -451,7 +583,7 @@ class DictationTest(IsolatedAsyncioTestCase):
         self.assertEqual(len(api.transcriptions), 6)
 
     async def test_utterances_are_bounded_and_end_with_their_connection(self) -> None:
-        api = use_speech_api(self, heard=FIX)
+        api = use_speech_api(self, heard=FIX, written=WRITTEN)
         streams = DictationStreams(Page().take)
         here, there = object(), object()
         for round_id in range(MAX_OPEN_UTTERANCES + 1):
@@ -485,11 +617,7 @@ class DictationTest(IsolatedAsyncioTestCase):
         await _until(session["closed"].is_set, "gone with the connection")
 
     async def test_nothing_runs_on_for_an_utterance_nobody_waits_for(self) -> None:
-        # French: its transcript takes a second request, of gpt-audio.
-        api = use_speech_api(
-            self, heard={"text": "Bonjour.", "languages": [{"code": "fr"}]}, delay=0.2,
-            translation="fr\nHello.",
-        )
+        api = use_speech_api(self, heard=FIX, delay=0.2, written=WRITTEN)
         streams = DictationStreams(Page().take)
         endpoint = object()
         spoken = SPEECH + _quiet(2.0)
@@ -516,8 +644,7 @@ class DictationTest(IsolatedAsyncioTestCase):
         _feed(streams, endpoint, 3, spoken)
         self.assertEqual(asyncio.all_tasks(), {asyncio.current_task()})
         await asyncio.sleep(0.5)
-        self.assertEqual((len(api.sessions), len(api.transcriptions)), (2, 2))
-        self.assertEqual(api.chats, [], "and no translation is asked for")
+        self.assertEqual((len(api.sessions), len(api.transcriptions), len(api.chats)), (2, 2, 2))
 
     async def test_few_requests_are_under_way_at_once_and_none_for_what_is_given_up(self) -> None:
         api = use_speech_api(self, heard=FIX, delay=1.0)
@@ -563,7 +690,7 @@ class DictationTest(IsolatedAsyncioTestCase):
                 self.assertEqual(asyncio.all_tasks(), {asyncio.current_task()})
 
     async def test_a_preview_that_cannot_be_had_costs_nothing(self) -> None:
-        api = use_speech_api(self, heard=FIX, words=None)
+        api = use_speech_api(self, heard=FIX, written=WRITTEN, words=None)
         page = Page()
         streams = DictationStreams(page.take)
         endpoint = object()

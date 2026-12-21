@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""E2E: the Create pull request button of the task-info strip, pressed in a real browser.
+"""E2E: the Create pull request line of the composer's "..." menu, pressed in a real browser.
 
 Headless Chromium loads the page from the production
 ``RemoteAccessServer`` + daemon of ``ExplorerHarness``, whose work dir
@@ -61,6 +61,14 @@ def _strip_button(page: Page) -> Locator:
     return page.locator("#create-pr-btn")
 
 
+def _press(page: Page) -> None:
+    """Open the composer's "..." menu and press its Create pull request
+    line, which closes the menu."""
+    page.locator("#more-btn").click()
+    _strip_button(page).click()
+    expect(page.locator("#more-menu")).not_to_have_class("open")
+
+
 @pytest.mark.timeout(180)
 def test_a_press_pushes_the_branch_and_reports_it_in_a_toast(
     browser: Browser, daemon: ExplorerHarness,
@@ -88,7 +96,7 @@ def test_a_press_pushes_the_branch_and_reports_it_in_a_toast(
     try:
         button = _strip_button(page)
         with repo_lock(work):
-            button.click()
+            _press(page)
             expect(button).to_be_disabled()
             expect(button).to_have_class(_BUSY)
             expect(button).to_have_attribute("aria-label", "A pull request is being created")
@@ -119,7 +127,7 @@ def test_a_repository_without_a_remote_gets_an_error_toast(
     context, page = _open_page(browser, daemon)
     try:
         button = _strip_button(page)
-        button.click()
+        _press(page)
         toast = page.locator(_OUTCOME_TOAST)
         expect(toast.locator(".kiss-notification-message")).to_have_text(
             "This repository has no remote to push to.", timeout=60000,

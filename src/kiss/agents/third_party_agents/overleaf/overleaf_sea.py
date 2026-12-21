@@ -48,6 +48,7 @@ from urllib.parse import quote
 import requests
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.sorcar.git_worktree import _guarded
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
@@ -73,14 +74,28 @@ _EXPIRED = (
     "Overleaf session expired or invalid; run authenticate_overleaf with a "
     "fresh overleaf_session2 cookie"
 )
-_NO_GIT_TOKEN = json.dumps(
-    {
-        "ok": False,
-        "error": "git_token not configured: create a Git authentication token at "
-        "https://www.overleaf.com/user/settings (Git integration section; premium "
-        "feature) and pass it to authenticate_overleaf(session_cookie=..., git_token=...)",
-    }
-)
+_GIT_TOKEN_PAGE = "https://www.overleaf.com/user/settings"
+
+
+def _no_git_token() -> str:
+    """Answer a Git-bridge call made without a git token, with its settings page opened.
+
+    Returns:
+        JSON with ``ok`` false, the error, and the
+        :func:`~kiss.core.browser_handoff.portal_handoff` instructions
+        for the page where the token is created.
+    """
+    return json.dumps(
+        {
+            "ok": False,
+            "error": "git_token not configured: create a Git authentication token at "
+            f"{_GIT_TOKEN_PAGE} (Git integration section; premium feature) and pass "
+            "it to authenticate_overleaf(session_cookie=..., git_token=...)",
+            "instructions": portal_handoff(_GIT_TOKEN_PAGE),
+        }
+    )
+
+
 # action -> (HTTP method, path template) for overleaf_set_project_state.
 _STATE_ACTIONS = {
     "archive": ("POST", "/Project/{}/archive"),
@@ -1539,7 +1554,7 @@ class OverleafChannelBackend(ToolMethodBackend):
             return f"https://git.overleaf.com/{_seg(project_id)}"
         return f"{self._host}/git/{_seg(project_id)}"
 
-    def _git(self, args: list[str], cwd: str) -> tuple[int, str]:
+    def _git(self, args: list[str], cwd: str, lands_in: str = "") -> tuple[int, str]:
         """Run git with the Git token as a Basic auth header.
 
         The header is passed through ``GIT_CONFIG_*`` environment
@@ -1549,7 +1564,14 @@ class OverleafChannelBackend(ToolMethodBackend):
         A guest's git is a program run for the guest: it runs in the
         guest's sandbox (:func:`kiss.core.guest.command`) with *cwd* as
         its work folder, and gets the token variables from the sandbox
-        launcher instead of the daemon's environment.
+        launcher instead of the daemon's environment.  On a machine
+        with guests, a clone that another user can write gets none of
+        its hooks or filters run, and no pull or push, which would
+        carry the token to the address that user wrote into it; nor is
+        a clone made in a folder that user can write, who could put a
+        hook into it meanwhile
+        (:func:`kiss.agents.sorcar.git_worktree._guarded`, which is
+        asked without the token: no command it lets run there needs it).
 
         Git runs in a process group of its own
         (:func:`kiss.core.processes.run_process_group`): after 300
@@ -1559,6 +1581,7 @@ class OverleafChannelBackend(ToolMethodBackend):
         Args:
             args: git arguments, e.g. ``["push"]``.
             cwd: Working directory.
+            lands_in: The folder a clone is made in, which is not *cwd*.
 
         Returns:
             ``(returncode, stdout followed by stderr)``.
@@ -1567,6 +1590,8 @@ class OverleafChannelBackend(ToolMethodBackend):
             kiss.core.guest.Refused: For a guest of the machine, when
                 *cwd* is not a folder the guest may write or the machine
                 cannot run a program in the sandbox.
+            PermissionError: The command is not run where another user
+                of the machine can write.
             subprocess.TimeoutExpired: Git ran for 300 seconds.
             RuntimeError: The task was stopped while git ran.
         """
@@ -1582,7 +1607,9 @@ class OverleafChannelBackend(ToolMethodBackend):
             refusal = guest.writable(cwd, "")
             if refusal:
                 raise guest.Refused(refusal)
-        argv, env = guest.command(["git", *args], cwd, extra_env=token_env)
+        command = ["git", *args]
+        guarded = _guarded(command, lands_in or cwd, child_environ(), None)
+        argv, env = guarded or guest.command(command, cwd, extra_env=token_env)
         # A git that ends within one slice is never asked between slices:
         # the next step of a task that was stopped is not started.
         _raise_if_stopped()
@@ -1608,7 +1635,7 @@ class OverleafChannelBackend(ToolMethodBackend):
             JSON string with ok status and git's output.
         """
         if not self._git_token:
-            return _NO_GIT_TOKEN
+            return _no_git_token()
         try:
             dest = str(_local_file(dest_dir))
             target, cwd = dest, "."
@@ -1617,7 +1644,8 @@ class OverleafChannelBackend(ToolMethodBackend):
                 # target is named whole: a relative one would be looked up there again.
                 target = os.path.abspath(dest)
                 cwd = os.path.dirname(target)
-            rc, out = self._git(["clone", self._git_remote_url(project_id), target], cwd)
+            clone = ["clone", self._git_remote_url(project_id), target]
+            rc, out = self._git(clone, cwd, lands_in=os.path.abspath(dest))
             return json.dumps({"ok": rc == 0, "path": dest, "output": out[-_MAX_OUTPUT:]})
         except Exception as e:
             return _error(str(e))
@@ -1633,7 +1661,7 @@ class OverleafChannelBackend(ToolMethodBackend):
             JSON string with ok status and each step's return code and output.
         """
         if not self._git_token:
-            return _NO_GIT_TOKEN
+            return _no_git_token()
         try:
             cwd = str(_local_file(repo_dir))
             # The git directory of the work tree *cwd* is in: a folder inside a clone

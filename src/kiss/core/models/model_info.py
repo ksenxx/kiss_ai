@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from kiss.core import config as config_module
+from kiss.core import model_access
 from kiss.core.brand import HOME_DIR
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_error import KISSError
@@ -103,6 +104,12 @@ class ModelInfo:
         # does not list) was loaded from; ``None`` for a catalog model (set
         # by _load_catalog_file; see _loaded_model_info).
         self.registry_entry: dict[str, Any] | None = None
+        # The catalog's own entry of a catalog name that ``MY_MODELS.json``
+        # overrides (the name itself, or the base a generated alias mirrors):
+        # what a caller kept from the registry's endpoint under the name is
+        # billed and sized by; ``None`` for every other model (set by
+        # _load_catalog_file; see _loaded_model_info).
+        self.catalog_own: ModelInfo | None = None
 
 
 PACKAGE_MODEL_INFO_PATH = Path(__file__).parent / "MODEL_INFO.json"
@@ -595,7 +602,37 @@ def delete_custom_model(name: str) -> str | None:
     return None
 
 
-def custom_model_config(model_name: str) -> dict[str, Any] | None:
+def _registered_endpoint(
+    model_name: str, my_models: dict[str, dict[str, Any]]
+) -> tuple[str, dict[str, Any]] | None:
+    """Return the registry key and entry whose endpoint *model_name* runs on.
+
+    The one rule of :func:`custom_model_config`, which routes a call by
+    it, and :func:`_loaded_model_info`, which prices the call by it: the
+    entry of the name itself, else the entry of the base that a generated
+    ``-{level}`` thinking alias has.
+
+    Args:
+        model_name: A model name.
+        my_models: The registry as the caller read it.
+
+    Returns:
+        ``None`` when neither name is registered or the entry has no
+        ``endpoint``.
+    """
+    listed = model_name
+    entry = my_models.get(model_name)
+    if entry is None:
+        listed = _strip_thinking_alias(model_name, my_models)
+        entry = my_models.get(listed) if listed != model_name else None
+    if entry is None or not _entry_str(entry, "endpoint"):
+        return None
+    return listed, entry
+
+
+def custom_model_config(
+    model_name: str, registered: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     """Return the ``model_config`` stored for *model_name*, if any.
 
     Looks the name up in ``~/.kiss/MY_MODELS.json`` and, when the entry
@@ -618,26 +655,24 @@ def custom_model_config(model_name: str) -> dict[str, Any] | None:
     Args:
         model_name: The model name to look up (the exact JSON key, or a
             generated thinking alias of one).
+        registered: The registry as the caller read it; read here when
+            omitted.
 
     Returns:
         The ``model_config`` dict, or ``None`` when the name has no
-        entry or the entry has no endpoint.
+        entry, the entry has no endpoint, or the caller is a guest of
+        the machine the entry is not shared with
+        (:func:`kiss.core.model_access.custom_model_usable`).
     """
     from kiss.core.user_config import _parse_custom_headers
 
-    my_models = _read_my_models()
-    entry = my_models.get(model_name)
-    if entry is None:
-        base = _strip_thinking_alias(model_name, my_models)
-        if base == model_name:
-            return None
-        entry = my_models.get(base)
-        if entry is None:
-            return None
-    endpoint = _entry_str(entry, "endpoint")
-    if not endpoint:
+    if registered is None:
+        registered = _read_my_models()
+    found = _registered_endpoint(model_name, registered)
+    if found is None or not model_access.custom_model_usable(found[0]):
         return None
-    result: dict[str, Any] = {"base_url": endpoint}
+    entry = found[1]
+    result: dict[str, Any] = {"base_url": _entry_str(entry, "endpoint")}
     api_key = _entry_str(entry, "api_key")
     if api_key:
         result["api_key"] = api_key
@@ -957,6 +992,41 @@ def _sync_alias_transport_flags(raw: dict[str, Any], user_keys: set[str]) -> Non
                 entry[field] = base[field]
 
 
+def _catalog_under_registry(raw: dict[str, Any], user_keys: set[str]) -> dict[str, ModelInfo]:
+    """Return the catalog's own entries of the names the registry overrides.
+
+    A ``MY_MODELS.json`` entry under the name of a catalog model replaces
+    that model's entry, and the prices of each generated alias of it
+    without a registry entry of its own
+    (:func:`_sync_alias_transport_flags`).  Where the entry has an
+    ``endpoint``, those are the endpoint's prices; a caller the endpoint
+    is withheld from (:func:`custom_model_config`) reaches the provider
+    the name routes to instead, which charges what the catalog says: the
+    entries returned here, read before the merge replaces them.
+
+    Args:
+        raw: The catalog as read, before the registry is merged into it.
+        user_keys: The registry keys the merge applies.
+
+    Returns:
+        The catalog's own entry by model name.  A catalog value that is
+        no entry, or one that cannot be built, is left out: the registry
+        entry rescued the name, and there is nothing else to bill it by.
+    """
+    found: dict[str, ModelInfo] = {}
+    for name, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue
+        base = entry.get("alias_of")
+        if name not in user_keys and not (isinstance(base, str) and base in user_keys):
+            continue
+        try:
+            found[name] = _build_model_info_entry(entry)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return found
+
+
 def _load_model_info() -> dict[str, ModelInfo]:
     """Load ``MODEL_INFO`` from JSON, applying cache-pricing defaults.
 
@@ -1048,13 +1118,17 @@ def _load_catalog_file(catalog_path: Path) -> dict[str, ModelInfo]:
         else:
             if name not in raw:
                 built[name].registry_entry = user_entries[name]
+    catalog_own = _catalog_under_registry(raw, set(user_entries))
     raw.update(user_entries)
     # Mutates only non-user aliases, so the user entries built above stay current.
     _sync_alias_transport_flags(raw, set(user_entries))
-    return {
+    table = {
         name: built[name] if name in built else _build_model_info_entry(entry)
         for name, entry in raw.items()
     }
+    for name, own in catalog_own.items():
+        table[name].catalog_own = own
+    return table
 
 
 _OPENAI_PREFIXES = ("gpt", "text-embedding", "o1", "o3", "o4", "codex", "computer-use")
@@ -1224,7 +1298,9 @@ def bedrock_credentials_configured() -> bool:
     web-identity token as on EKS/IRSA, ECS container credentials, a
     profile in the shared ``~/.aws`` files, ...) counts too.  Only the
     EC2 instance-metadata source goes undetected: its probe is a network
-    round-trip per call.
+    round-trip per call.  The chain is the machine's: it counts for a
+    guest of the machine only where the owner shared Bedrock with them
+    (:func:`kiss.core.model_access.machine_credentials_usable`).
 
     Returns:
         True when one of the credential forms is available.
@@ -1233,7 +1309,10 @@ def bedrock_credentials_configured() -> bool:
     return (
         bool(keys.AWS_BEARER_TOKEN_BEDROCK)
         or bool(keys.AWS_ACCESS_KEY_ID and keys.AWS_SECRET_ACCESS_KEY)
-        or _ambient_aws_credentials_configured()
+        or (
+            model_access.machine_credentials_usable("bedrock")
+            and _ambient_aws_credentials_configured()
+        )
     )
 
 
@@ -1606,6 +1685,51 @@ def _strip_thinking_alias(bare: str, registered: dict[str, Any] | None = None) -
         alias_of = (registered.get(bare) or {}).get("alias_of")
         return alias_of if alias_of and isinstance(alias_of, str) else bare
     return bare
+
+
+def gemini_top_thinking_level(model_name: str, registered: dict[str, Any] | None = None) -> str:
+    """Return the highest ``thinking_level`` the Gemini model *model_name* accepts.
+
+    The Gemini adapter sends it for ``xhigh`` and ``max``, which have no
+    Gemini level of their own.  ``xhigh`` when the catalog lists an
+    ``-xhigh`` alias of the model (``update_models.py`` writes one for a
+    model that answered at ``xhigh``, e.g. ``gemini-4-neon``), else
+    ``high``: Gemini refuses ``xhigh`` with HTTP 400 on the models that
+    lack it.  The alias is looked up as every entry is
+    (:func:`_lookup_model_info`), so one added to ``MY_MODELS.json``
+    since the start counts for the adapter as it does for the sub-agent
+    dispatch check.
+
+    Args:
+        model_name: A direct Gemini model name, with or without a
+            thinking-level alias suffix.
+        registered: The registry as the caller read it; read here, for a
+            name the catalog does not list, when omitted.
+    """
+    base = _strip_thinking_alias(model_name, registered)
+    top = _lookup_model_info(f"{base}{_XHIGH_SUFFIX}", registered)
+    return "xhigh" if top is not None and top.thinking == "xhigh" else "high"
+
+
+def run_effort(info: ModelInfo | None, model_config: dict[str, Any] | None) -> str:
+    """Return the reasoning effort the turns of a run are made at, or ``""`` when it names none.
+
+    The ``run_effort`` of the model configuration (a SEA's, as ``/eta``
+    sets ``low``), which outranks the configuration's own
+    ``reasoning_effort`` and the level of the model's name.  It applies
+    only to a model whose entry carries a ``thinking`` level (one that
+    accepts an effort parameter).  The one rule of the agent that sends
+    the effort (``KISSAgent._turn_effort``) and of the sub-agent
+    dispatch check that compares it
+    (:func:`~kiss.core.models.model_families.same_model_and_effort`).
+
+    Args:
+        info: The entry the model is built with, or ``None``.
+        model_config: The model configuration of the run, if any.
+    """
+    if info is None or not info.thinking or not model_config:
+        return ""
+    return str(model_config.get("run_effort") or "")
 
 
 def _is_registered_model_id(name: str, registered: dict[str, Any] | None = None) -> bool:
@@ -2249,9 +2373,11 @@ def _provider_cache_defaults(
         # served by third parties that publish no cache discount.  Gemini 4
         # discounts cached input by 95% instead (ai.google.dev/gemini-api/
         # docs/pricing, 2026-12-01: Carbon and Argon $4.00 -> $0.20, Hydrogen
-        # $1.50 -> $0.075); the updater adds new Gemini models without a
-        # cache price, so the rule has to know it.
-        read_mult = 0.05 if name.rsplit("/", 1)[-1].startswith("gemini-4-") else 0.1
+        # $1.50 -> $0.075), and so does Gemini Helium, Hydrogen's successor
+        # whose id has no "4" (2026-12-18: $1.50 -> $0.075); the updater adds
+        # new Gemini models without a cache price, so the rule has to know it.
+        discounted_95 = ("gemini-4-", "gemini-helium")
+        read_mult = 0.05 if name.rsplit("/", 1)[-1].startswith(discounted_95) else 0.1
         return _derived_price(inp, read_mult), None, None
     return None
 
@@ -2351,7 +2477,7 @@ def _with_derived_tier_prices(
     return tuple(completed)
 
 
-def _apply_bedrock_premium(name: str, info: ModelInfo) -> None:
+def _apply_bedrock_premium(name: str, info: ModelInfo, shipped: bool = False) -> None:
     """Reprice a registry ``bedrock/`` entry seeded at the global rate.
 
     Before the geographic premium was accounted for,
@@ -2366,6 +2492,10 @@ def _apply_bedrock_premium(name: str, info: ModelInfo) -> None:
     Args:
         name: The MODEL_INFO key.
         info: The ModelInfo to mutate in place.
+        shipped: *info* is the catalog's own entry of a name the registry
+            overrides (:attr:`ModelInfo.catalog_own`), measured against
+            the catalog's own ``claude-*`` entry: the registry's prices
+            for that name say nothing about what the catalog ships.
     """
     factor = bedrock_price_factor(name)
     if factor == 1.0:
@@ -2374,6 +2504,8 @@ def _apply_bedrock_premium(name: str, info: ModelInfo) -> None:
     # whose OpenRouter-twin fallback uses a helper defined further down
     # this module while the loop below runs at import).
     catalog = MODEL_INFO.get(bedrock_claude_name(name) or "")
+    if shipped and catalog is not None and catalog.catalog_own is not None:
+        catalog = catalog.catalog_own
     if catalog is None or catalog is info:
         return
     if (info.input_price_per_1M, info.output_price_per_1M) != (
@@ -2387,19 +2519,23 @@ def _apply_bedrock_premium(name: str, info: ModelInfo) -> None:
     info.prompt_tiers = scaled.prompt_tiers
 
 
-def _normalize_entry(name: str, info: ModelInfo) -> None:
+def _normalize_entry(name: str, info: ModelInfo, shipped: bool = False) -> None:
     """Apply the load-time price rules to one catalog entry (in place).
 
     Provider cache prices (:func:`_apply_cache_pricing`), then the
-    Bedrock geographic premium (:func:`_apply_bedrock_premium`): run for
-    every entry at import and for a registry entry looked up after start.
+    Bedrock geographic premium (:func:`_apply_bedrock_premium`, which
+    *shipped* is for): run for every entry at import, for the catalog's
+    own entry of a name the registry overrides, and for a registry entry
+    looked up after start.
     """
     _apply_cache_pricing(name, info)
-    _apply_bedrock_premium(name, info)
+    _apply_bedrock_premium(name, info, shipped)
 
 
 for _name, _info in MODEL_INFO.items():
     _normalize_entry(_name, _info)
+    if _info.catalog_own is not None:
+        _normalize_entry(_name, _info.catalog_own, shipped=True)
 
 
 def _strip_provider_prefix(model_name: str) -> str:
@@ -2444,7 +2580,13 @@ def _loaded_model_info(
     name: the loaded table kept a removed model selectable until the next
     start, and a task then ran it against the vendor its name routes to.
     An entry of the catalog, overridden by the registry or not, is the
-    one loaded at start.
+    one loaded at start; where the registry, as it is NOW, gives the name
+    to an endpoint that is withheld from the caller
+    (:func:`_registered_endpoint`,
+    :func:`kiss.core.model_access.custom_model_usable`), it is the
+    catalog's own (:func:`_catalog_under_registry`): the call goes to the
+    provider the name routes to, which does not charge the prices the
+    registry states for the endpoint.
 
     The panel can also edit the model, or give its name to another one (a
     delete, then a rename onto it).  What the name is registered as is
@@ -2465,10 +2607,15 @@ def _loaded_model_info(
         The loaded :class:`ModelInfo`, or ``None``.
     """
     info = MODEL_INFO.get(name)
-    if info is None or info.registry_entry is None:
+    if info is None or (info.registry_entry is None and info.catalog_own is None):
         return info
     if registered is None:
         registered = _read_my_models()
+    if info.catalog_own is not None:
+        found = _registered_endpoint(name, registered)
+        if found is not None and not model_access.custom_model_usable(found[0]):
+            return info.catalog_own
+        return info
     entry = registered.get(name)
     if entry is None or (unchanged and entry != info.registry_entry):
         return None
@@ -2767,6 +2914,56 @@ def _registered_provider_for_exact_base_url(
     return None
 
 
+def _builds_responses_adapter(
+    model_name: str,
+    info: ModelInfo | None,
+    registered: dict[str, Any],
+    model_config: dict[str, Any] | None,
+) -> bool:
+    """Decide whether an OpenAI-compatible model is built as the Responses (v2) adapter.
+
+    The one transport rule of the :func:`model` factory, which the
+    sub-agent dispatch check reads too (the two APIs spell the effort
+    differently, see
+    :func:`~kiss.core.models.model_families.same_model_and_effort`).
+
+    An explicit config flag always decides the transport.  Without an
+    endpoint of the caller's (``base_url``) the catalog's live-verified
+    flag decides (:func:`_wants_responses_api`).  With one, that flag
+    applies only when the override IS the default endpoint of the SAME
+    vendor the model name routes to (e.g. a model switch that carries
+    the provider base_url along to preserve a per-task API key): the
+    probe verified that exact model/endpoint pair.  Any other endpoint
+    (a custom gateway, or a different vendor's default URL) has
+    unverified /v1/responses support for this model and stays on the v1
+    adapter; that holds for a ``MY_MODELS.json`` entry of a
+    vendor-routed name too, whose seeded flag is a copy of the catalog's
+    (see :func:`_seed_new_custom_entry`).  A name no vendor routes has no
+    catalog but its own entry, so that entry's flag, written by the user
+    for the endpoint it names, decides there.
+
+    Args:
+        model_name: The name as :func:`model` resolved it.
+        info: Its registration; ``None`` for an unknown name.
+        registered: The registry as the caller read it.
+        model_config: The caller-supplied model configuration, if any.
+    """
+    if not model_config or "base_url" not in model_config:
+        return _wants_responses_api(info, model_config)
+    flag = model_config.get("use_responses_api")
+    if flag is not None:
+        return bool(flag)
+    vendor = _match_openai_compatible_provider(model_name)
+    own_endpoint = vendor is None and _is_registered_endpoint_model(model_name, registered)
+    if own_endpoint and info is not None:
+        return bool(info.use_responses_api)
+    return (
+        vendor is not None
+        and _registered_provider_for_exact_base_url(model_config["base_url"]) is vendor
+        and _wants_responses_api(info, None)
+    )
+
+
 KEYLESS_ENDPOINT_TOKEN = "no-key"
 """Bearer token sent to a ``base_url`` override when no API key is configured.
 
@@ -2851,6 +3048,9 @@ def model(
     # entry of the model: an edit that lands meanwhile cannot leave a
     # gateway's id billed at the prices of its bundled twin.
     registered = _read_my_models()
+    # Spaces around a name are not part of it: untrimmed, the name matched no
+    # entry (no effort, no prices) and was sent to the provider as it stood.
+    model_name = model_name.strip()
     bare = _strip_provider_prefix(model_name)
     if (
         bare != model_name
@@ -2875,12 +3075,16 @@ def model(
     # one recorded with the entry (see bedrock_rebill_for_region).
     aws_region = config_module.DEFAULT_CONFIG.AWS_REGION
     info = _lookup_model_info(model_name, registered, aws_region)
+    # What _build_model asks model_access about, as it is before an adapter
+    # takes its own fields out of the configuration (see Model._reuse_client).
+    access = (model_name, None if model_config is None else dict(model_config))
     built = _build_model(
         model_name, info, registered, model_config, token_callback, thinking_callback
     )
     # What the model is billed and sized by from here on (see _name_and_info).
     built.info = info
     built.info_aws_region = aws_region
+    built.access = access
     return built
 
 
@@ -2995,8 +3199,14 @@ def _build_model(
         Model: The adapter instance.
 
     Raises:
-        KISSError: If no route takes the name.
+        KISSError: If no route takes the name, or the caller is a guest
+            of the machine who has no key for the call
+            (:func:`kiss.core.model_access.model_refusal`): no adapter
+            is built then, so no SDK looks for a key of its own.
     """
+    refusal = model_access.model_refusal(model_name, model_config)
+    if refusal:
+        raise KISSError(refusal)
     if info is not None and info.is_decisions_supported:
         # Typed-decision models (``"dec": true``) speak a different
         # protocol from every text transport below, so the catalog flag
@@ -3006,34 +3216,6 @@ def _build_model(
         base_url = model_config["base_url"]
         api_key = model_config.get("api_key") or _endpoint_api_key(base_url)
         filtered = {k: v for k, v in model_config.items() if k not in ("base_url", "api_key")}
-        # An explicit config flag always decides the transport.  The
-        # catalog's live-verified flag applies only when the override IS
-        # the default endpoint of the SAME vendor the model name routes to
-        # (e.g. a model switch that carries the provider base_url along to
-        # preserve a per-task API key) — the probe verified that exact
-        # model/endpoint pair.  Any other endpoint (a custom gateway, or a
-        # different vendor's default URL) has unverified /v1/responses
-        # support for this model and stays on the v1 adapter; that holds
-        # for a ``MY_MODELS.json`` entry of a vendor-routed name too, whose
-        # seeded flag is a copy of the catalog's (see
-        # :func:`_seed_new_custom_entry`).  A name no vendor routes has no
-        # catalog but its own entry, so that entry's flag — written by the
-        # user for the endpoint it names — decides there.
-        use_v2 = model_config.get("use_responses_api")
-        if use_v2 is None:
-            vendor = _match_openai_compatible_provider(model_name)
-            if (
-                vendor is None
-                and info is not None
-                and _is_registered_endpoint_model(model_name, registered)
-            ):
-                use_v2 = info.use_responses_api
-            else:
-                use_v2 = (
-                    vendor is not None
-                    and _registered_provider_for_exact_base_url(base_url) is vendor
-                    and _wants_responses_api(info, None)
-                )
         return _openai_compatible(
             model_name,
             base_url,
@@ -3041,7 +3223,7 @@ def _build_model(
             filtered or None,
             token_callback,
             thinking_callback,
-            use_responses_api=bool(use_v2),
+            use_responses_api=_builds_responses_adapter(model_name, info, registered, model_config),
             registered=registered,
         )
     keys = config_module.DEFAULT_CONFIG
@@ -3054,7 +3236,7 @@ def _build_model(
             model_config,
             token_callback,
             thinking_callback,
-            use_responses_api=_wants_responses_api(info, model_config),
+            use_responses_api=_builds_responses_adapter(model_name, info, registered, model_config),
             registered=registered,
         )
     native = _native_provider(model_name)
@@ -3148,7 +3330,8 @@ def _configured_providers() -> dict[str, bool]:
     Returns:
         Mapping of provider label to whether it is usable right now — an
         API key for HTTP providers, the executable on ``PATH`` for the
-        subscription CLIs.
+        subscription CLIs, whose login is the machine's
+        (:func:`kiss.core.model_access.machine_credentials_usable`).
     """
     import shutil
 
@@ -3156,8 +3339,14 @@ def _configured_providers() -> dict[str, bool]:
 
     keys = config_module.DEFAULT_CONFIG
     configured = {
-        "Claude Code CLI": shutil.which("claude") is not None,
-        "Codex CLI": find_codex_executable() is not None,
+        "Claude Code CLI": (
+            model_access.machine_credentials_usable("claude code cli")
+            and shutil.which("claude") is not None
+        ),
+        "Codex CLI": (
+            model_access.machine_credentials_usable("codex cli")
+            and find_codex_executable() is not None
+        ),
         "Bedrock": bedrock_credentials_configured(),
     }
     for provider in OPENAI_COMPATIBLE_PROVIDERS:

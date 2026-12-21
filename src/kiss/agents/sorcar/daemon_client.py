@@ -1481,6 +1481,11 @@ def run_command(
     return cmd
 
 
+def new_tab_id() -> str:
+    """Return a fresh id for the tab a run is shown under (:func:`run`'s *tab_id*)."""
+    return f"api-{uuid.uuid4().hex}"
+
+
 def run(
     prompt: str,
     *,
@@ -1523,6 +1528,7 @@ def run(
     budget_cap: float | None = None,
     model_owns_endpoint: bool | None = None,
     reconnect_seconds: float = 300.0,
+    tab_id: str = "",
 ) -> TaskResult:
     """Run *prompt* as a task on the local Sorcar daemon and block until done.
 
@@ -1958,6 +1964,8 @@ def run(
             re-attach to) is not resumed either.  ``0`` keeps the
             pre-reconnect behaviour: the first close raises
             :class:`ConnectionLostError` at once.
+        tab_id: The tab the run is shown under, when the caller chose
+            it (:func:`new_tab_id`); empty for a fresh one.
 
     Returns:
         A :class:`TaskResult` with the result text, success flag, cost
@@ -2034,7 +2042,7 @@ def run(
     if cron_job is None:
         cron_job = scheduled
     sea_file = resolve_sea_path(sea_path)
-    tab_id = f"api-{uuid.uuid4().hex}"
+    tab_id = tab_id or new_tab_id()
     # Client-minted per-submission run token.  Echoed on the run's
     # ``status`` events, and — critically — sent with the
     # abort-cascade ``stop`` below so the daemon only stops THIS run:

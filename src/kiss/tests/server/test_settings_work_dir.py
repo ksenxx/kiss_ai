@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""The daemon side of the chat header's working directory drop-down.
+"""The daemon side of the bottom strip's working directory drop-down.
 
 Tested against a real ``RemoteAccessServer`` over its local endpoint:
 
@@ -17,7 +17,7 @@ Tested against a real ``RemoteAccessServer`` over its local endpoint:
   directory field -- leaves the persisted value alone.
 
 The chat page half (the Settings form never carries ``work_dir``; every
-client picks through the chat header's drop-down) is covered by the real DOM tests in
+client picks through the bottom strip's drop-down) is covered by the real DOM tests in
 ``webapp/test/settingsWorkDirField.test.js`` and
 ``webapp/test/chatWorkDirSelect.test.js``.
 """
@@ -178,7 +178,7 @@ class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
         the user always sees which machine the agent runs on.  It is the
         name the machine registry gives the local daemon (not
         ``platform.node()``, which carries the domain on cloud hosts), so
-        the status bar and the chat header's machine drop-down agree."""
+        the status bar and the bottom strip's machine drop-down agree."""
         from kiss.agents.sorcar.machines import local_machine_name
 
         reader, writer = await self._connect()
@@ -192,7 +192,7 @@ class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
     async def test_set_work_dir_replaces_persisted_value_for_everyone(
         self,
     ) -> None:
-        """A ``setWorkDir`` (a chat-header drop-down pick) replaces
+        """A ``setWorkDir`` (a bottom-strip drop-down pick) replaces
         the persisted work_dir: ``getConfig`` reports the new directory
         both to the picking connection and to a connection opened
         afterwards that announced nothing, and ``config.json`` holds it."""

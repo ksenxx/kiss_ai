@@ -4,8 +4,15 @@
 // add your name here
 //
 // The Machines pane (window.MachinesPane): every machine the daemon's
-// `machines` events list, this machine first, each with its address,
-// its state and, behind a disclosure, the fingerprint of its key.
+// `machines` events list, this machine first, each on one line: its
+// name, its state, a fold button and, for a registered machine, its
+// Delete button.  The fold button unfolds the rest under the line:
+// the machine's address, why it is not reached, the fingerprint of
+// its key behind a disclosure, its load (the processors, the memory
+// and the busiest disk over the last minutes, asked of the machine's
+// daemon with `getMachineLoad` every few seconds while it shows and
+// answered with `machineLoad`), and the buttons that rename and
+// reboot it.
 // The owner renames a registered machine in place, restarts the
 // operating system of a machine and deletes a registered machine,
 // each asked for inline in the machine's row, and adds a machine with
@@ -72,22 +79,85 @@
   const AWAY = 'Not sent: the daemon of this machine is away.';
   const LOST = 'The daemon of this machine went away before it answered.';
 
-  // A machine's row.  What is the machine's own goes in as text.
+  // The chevron of a row's fold button and the bin of its Delete
+  // button, as the Chats sidebar draws them (main.js
+  // SIDEBAR_COLLAPSE_SVG and SIDEBAR_DELETE_SVG).  A button's label
+  // says what it does: its picture is none to a screen reader.
+  const STROKES =
+    ' viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"' +
+    ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+  const CHEVRON =
+    '<svg width="12" height="12"' +
+    STROKES +
+    '<polyline points="6 9 12 15 18 9"/></svg>';
+  const BIN =
+    '<svg width="11" height="12"' +
+    STROKES +
+    '<path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>' +
+    '<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>' +
+    '<path d="M10 11v6"/><path d="M14 11v6"/></svg>';
+
+  // The figures of a machine's load, in the order a sample of a
+  // `machineLoad` has them after its time ([time, cpu, memory, io],
+  // each in percent): what the graph's line and the legend's entry of
+  // each are filed under, and what the figure is called.
+  const SERIES = [
+    ['cpu', 'CPU'],
+    ['memory', 'Memory'],
+    ['io', 'I/O'],
+  ];
+
+  // How often the load of an unfolded machine is asked, in
+  // milliseconds: as often as its daemon takes a sample.
+  const LOAD_POLL_MS = 3000;
+
+  // The load of a machine: a line each for its processors, its memory
+  // and its busiest disk over the last minutes (the graph is 100
+  // percent high, the newest sample at its right edge), the latest
+  // figure of each under them and, while there is no sample, why.
+  // The picture is a little higher than the 100 percent, so a line at
+  // 0 or at 100 is drawn whole.
+  const LOAD =
+    '<div class="machines-load" role="group" aria-label="Load">' +
+    '<div class="machines-load-chart">' +
+    '<svg class="machines-load-graph" viewBox="0 -4 100 108"' +
+    ' preserveAspectRatio="none" aria-hidden="true">' +
+    '<path d="M0 25H100M0 50H100M0 75H100"/>' +
+    '<polyline data-series="cpu"/><polyline data-series="memory"/>' +
+    '<polyline data-series="io"/></svg>' +
+    '<div class="machines-load-legend">' +
+    '<span data-series="cpu"></span><span data-series="memory"></span>' +
+    '<span data-series="io"></span>' +
+    '<span class="machines-load-span"></span></div></div>' +
+    '<div class="machines-load-note sidebar-panel-sub"></div></div>';
+
+  // A machine's row: its line, what the fold button unfolds under it
+  // (.machines-details), and what the row asks and answers.  What is
+  // the machine's own goes in as text.
   const ROW =
     '<div class="sidebar-panel-row-top">' +
     '<span class="machines-name sidebar-panel-name"></span>' +
     '<input class="machines-rename-input" type="text" maxlength="63"' +
     ' autocomplete="off" autocapitalize="off" spellcheck="false">' +
-    '<span class="machines-state sidebar-panel-badge"></span></div>' +
+    '<span class="machines-state sidebar-panel-badge"></span>' +
+    '<button type="button" class="sidebar-item-collapse" data-act="more"' +
+    ' data-tooltip="Details">' +
+    CHEVRON +
+    '</button>' +
+    '<button type="button" class="sidebar-item-delete" data-act="remove"' +
+    ' data-tooltip="Delete">' +
+    BIN +
+    '</button></div>' +
+    '<div class="machines-details">' +
     '<div class="machines-address sidebar-panel-sub"></div>' +
     '<div class="machines-reason sidebar-panel-sub"></div>' +
     '<details class="machines-key"><summary>Key</summary>' +
     '<code class="machines-fingerprint"></code></details>' +
+    LOAD +
     '<div class="machines-actions">' +
     '<button type="button" class="sidebar-confirm-no" data-act="rename">Rename</button>' +
     '<button type="button" class="sidebar-confirm-no" data-act="reboot">Reboot</button>' +
-    '<button type="button" class="sidebar-confirm-no" data-act="remove">Delete</button>' +
-    '</div>' +
+    '</div></div>' +
     '<div class="machines-question">' +
     '<span class="machines-question-text"></span>' +
     '<button type="button" class="sidebar-confirm-yes" data-act="yes"></button>' +
@@ -173,19 +243,24 @@
    *     list and the examples, and no button that changes anything);
    *     `insertPrompt` puts a text into the chat's text box.
    * @returns {{machines: function(Object): void,
+   *     load: function(Object): void,
    *     disconnected: function(): void}} `machines(ev)` takes every
-   *     `machines` event of the daemon; `disconnected()` says that the
-   *     daemon is away: nothing is sent until its next event.
+   *     `machines` event of the daemon and `load(ev)` every
+   *     `machineLoad` one; `disconnected()` says that the daemon is
+   *     away: nothing is sent until its next `machines` event.
    */
   function create(opts) {
     const {el, send, canManage, insertPrompt} = opts;
     const doc = el.ownerDocument;
     // The row of each listed machine by its key (the machine's name,
-    // LOCAL for this machine): {key, el, machine, editing, busy,
-    // error, note, rebooted}.  `editing` is what the row asks
-    // ('rename', 'reboot', 'remove'), `busy` what it says while its
-    // answer is awaited.
+    // LOCAL for this machine): {key, el, machine, open, load, editing,
+    // busy, error, note, rebooted}.  `open` says whether the row is
+    // unfolded, `load` is the machine's last `machineLoad`, `editing`
+    // what the row asks ('rename', 'reboot', 'remove'), `busy` what it
+    // says while its answer is awaited.
     let rows = new Map();
+    // The timer that asks for the load of the unfolded machines.
+    let loadTimer = 0;
     // Who awaits the answer to which command (a row, or the form), by
     // the number the command is sent with (`generation`), which the
     // daemon repeats in every answer to it; a row renamed meanwhile is
@@ -249,12 +324,71 @@
         key,
         el: rowEl,
         machine: null,
+        open: false,
+        load: {samples: [], error: ''},
         editing: '',
         busy: '',
         error: '',
         note: '',
         rebooted: null,
       };
+    }
+
+    /**
+     * Whether `row` shows the load of its machine: it is unfolded, the
+     * page's user is the machine's owner (the daemon tells no one
+     * else) and the machine answers.
+     *
+     * @param {Object} row The row.
+     * @returns {boolean} True while the load shows.
+     */
+    function loadShown(row) {
+      return row.open && canManage() && row.machine.status === 'reachable';
+    }
+
+    /**
+     * Paint the load of the machine of `row` from its last
+     * `machineLoad`: a line per figure over the seconds the machine
+     * keeps, the newest sample at the right edge and a figure the
+     * machine does not have left out, and the latest figures under
+     * them; without a sample, why there is none, or that the first is
+     * awaited.
+     *
+     * @param {Object} row The row.
+     */
+    function paintLoad(row) {
+      const part = selector =>
+        row.el.querySelector('.machines-load ' + selector);
+      const {samples, window: seconds, error} = row.load;
+      const newest = samples[samples.length - 1];
+      row.el.querySelector('.machines-load').hidden = !loadShown(row);
+      part('.machines-load-chart').hidden = !newest;
+      say(
+        part('.machines-load-note'),
+        error || (newest ? '' : 'Measuring\u2026'),
+      );
+      if (!newest) return;
+      // Where a sample is across the graph, in percent of its width:
+      // one that is `seconds` older than the newest is at the left edge.
+      const at = sample => 100 - (100 * (newest[0] - sample[0])) / seconds;
+      const drawn = samples.filter(sample => at(sample) >= 0);
+      SERIES.forEach(([key, label], i) => {
+        const figure = newest[i + 1];
+        part('span[data-series="' + key + '"]').textContent =
+          label + ' ' + (figure === null ? 'n/a' : Math.round(figure) + '%');
+        part('polyline[data-series="' + key + '"]').setAttribute(
+          'points',
+          drawn
+            .filter(sample => sample[i + 1] !== null)
+            .map(
+              sample =>
+                at(sample).toFixed(1) + ',' + (100 - sample[i + 1]).toFixed(1),
+            )
+            .join(' '),
+        );
+      });
+      part('.machines-load-span').textContent =
+        'last ' + Math.round(seconds / 60) + ' min';
     }
 
     /**
@@ -267,6 +401,9 @@
       const part = selector => row.el.querySelector(selector);
       const renaming = row.editing === 'rename';
       const [yes, question] = QUESTIONS[row.editing] || ['', ''];
+      // The row offers what is done to its machine, unless it is
+      // asking for one of them.
+      const offers = canManage() && !row.editing;
       row.el.classList.toggle('busy', !!row.busy);
       row.el.classList.toggle('down', m.status === 'unreachable');
       row.el.setAttribute('aria-busy', String(!!row.busy));
@@ -281,16 +418,26 @@
       part('.machines-state').textContent = m.local
         ? 'this machine'
         : STATES[m.status];
+      part('[data-act="more"]').setAttribute('aria-expanded', String(row.open));
+      part('[data-act="more"]').setAttribute(
+        'aria-label',
+        'Details of ' + m.name,
+      );
+      part('.machines-details').hidden = !row.open;
       part('.machines-address').textContent = m.address;
       say(part('.machines-reason'), m.error);
       part('.machines-fingerprint').textContent = m.fingerprint;
       part('.machines-key').hidden = !m.fingerprint;
-      part('.machines-actions').hidden = !canManage() || !!row.editing;
-      for (const btn of row.el.querySelectorAll('.machines-actions button')) {
+      paintLoad(row);
+      part('.machines-actions').hidden = !offers;
+      for (const [act, [label]] of Object.entries(QUESTIONS)) {
+        const btn = part('[data-act="' + act + '"]');
         // This machine has no name to change here and is not removed.
-        btn.hidden = m.local && btn.dataset.act !== 'reboot';
+        // While the row asks, the Delete button keeps its place on
+        // the line, off show (main.css): the fold buttons stay put.
+        btn.hidden = !canManage() || (m.local && act !== 'reboot');
         btn.disabled = !!row.busy;
-        btn.setAttribute('aria-label', btn.textContent + ' ' + m.name);
+        btn.setAttribute('aria-label', label + ' ' + m.name);
       }
       part('.machines-question').hidden = !row.editing;
       say(
@@ -376,7 +523,8 @@
 
     /**
      * Take back what `row` asks; the keyboard returns to the button
-     * that asked.
+     * that asked, or to the fold button when that one was folded away
+     * meanwhile.
      *
      * @param {Object} row The row.
      */
@@ -384,7 +532,52 @@
       const opener = row.el.querySelector('[data-act="' + row.editing + '"]');
       row.editing = '';
       paintRow(row);
-      opener.focus();
+      (opener.closest('[hidden]')
+        ? row.el.querySelector('[data-act="more"]')
+        : opener
+      ).focus();
+    }
+
+    /**
+     * Ask the daemon for the load of every machine whose row shows
+     * it: the daemon itself for this machine, and for a registered
+     * one with its name, which the daemon passes on to the machine.
+     * Nothing is asked while the daemon is away, the page is in the
+     * background or the pane is out of sight: it has no box (another
+     * tab of its section is picked, or its section or panel is
+     * closed), or it is in a part of the page that is out of reach
+     * (`inert`: the closed drawer of a narrow page keeps its box, off
+     * screen).  Called every LOAD_POLL_MS while a row is unfolded;
+     * once none is, the calls end.
+     */
+    function askLoads() {
+      const open = Array.from(rows.values()).filter(row => row.open);
+      if (!open.length) clearInterval(loadTimer);
+      const unseen = !el.getClientRects().length || el.closest('[inert]');
+      if (away || doc.hidden || unseen) return;
+      for (const row of open.filter(loadShown)) {
+        send(
+          row.key === LOCAL
+            ? {type: 'getMachineLoad'}
+            : {type: 'getMachineLoad', machine: row.key},
+        );
+      }
+    }
+
+    /**
+     * Unfold `row`, or fold it: the rest of what is known of its
+     * machine and of what is done to it shows under its line.  The
+     * load of the unfolded machines is asked now and every
+     * LOAD_POLL_MS from now on.
+     *
+     * @param {Object} row The row.
+     */
+    function toggleRow(row) {
+      row.open = !row.open;
+      paintRow(row);
+      clearInterval(loadTimer);
+      loadTimer = setInterval(askLoads, LOAD_POLL_MS);
+      askLoads();
     }
 
     /**
@@ -430,6 +623,7 @@
       const row = rows.get(btn.closest('.machines-row').dataset.machine);
       if (btn.dataset.act === 'yes') confirmRow(row);
       else if (btn.dataset.act === 'no') closeRow(row);
+      else if (btn.dataset.act === 'more') toggleRow(row);
       else openRow(row, btn.dataset.act);
     }
 
@@ -633,6 +827,24 @@
     }
 
     /**
+     * Take a `machineLoad` event of the daemon: the load of the
+     * machine it names, of this machine when it names none.  One for
+     * a machine that is listed no more is dropped.
+     *
+     * @param {{machine?: string, samples: Array<Array<?number>>,
+     *     window?: number, error: string}} ev The event: its samples
+     *     ([time, cpu, memory, io] each, the oldest first, a figure the
+     *     machine does not have null), the seconds they span at most,
+     *     and why there is none.
+     */
+    function load(ev) {
+      const row = rows.get(ev.machine || LOCAL);
+      if (!row) return;
+      row.load = ev;
+      paintLoad(row);
+    }
+
+    /**
      * The daemon is away: whoever waits for an answer stops waiting
      * and says so, and nothing is sent until the next event.  No
      * answer comes over the connection that is gone, the second one
@@ -660,7 +872,7 @@
       .addEventListener('click', closeAdder);
     examples.addEventListener('click', onExampleClick);
     paintAdder();
-    return {machines, disconnected};
+    return {machines, load, disconnected};
   }
 
   window.MachinesPane = {create};

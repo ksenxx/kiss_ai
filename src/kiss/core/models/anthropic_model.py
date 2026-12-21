@@ -373,6 +373,56 @@ def _supports_extended_thinking(profile: ClaudeProfile) -> bool:
     return family in _THINKING_FAMILIES and major >= 4
 
 
+def thinking_and_max_tokens(
+    catalog_model_name: str, model_config: dict[str, Any]
+) -> tuple[dict[str, Any] | None, int]:
+    """Return the ``thinking`` parameter and the ``max_tokens`` of a Claude model's requests.
+
+    An explicit ``model_config["thinking"]`` goes out as is; a thinking
+    model without one gets the default: adaptive thinking on the models
+    that use it, otherwise a budget of up to 10000 tokens under
+    ``max_tokens`` (none when fewer than 1024 remain).  ``max_tokens``
+    is the configured one (``max_tokens`` or ``max_completion_tokens``),
+    16384 by default, raised to the model's output cap when the default
+    thinking is on.  ``None`` as the parameter means the request carries
+    none.  What the adapter sends and what the sub-agent dispatch check
+    compares (:func:`~kiss.core.models.model_families.same_model_and_effort`).
+
+    Args:
+        catalog_model_name: The ``claude-*`` catalog key of the model.
+        model_config: The model configuration of the requests.
+    """
+    max_tokens = model_config.get("max_tokens")
+    if max_tokens is None:
+        max_tokens = model_config.get("max_completion_tokens")
+    user_set_max_tokens = max_tokens is not None
+    if max_tokens is None:
+        max_tokens = 16384
+    if "thinking" in model_config:
+        return model_config["thinking"], max_tokens
+    profile = _claude_profile(catalog_model_name)
+    if not _supports_extended_thinking(profile):
+        return None, max_tokens
+    if not user_set_max_tokens:
+        version = profile[1]
+        # Opus 4.6+ allows 65536 output tokens; Opus 4.5 (like
+        # every Sonnet) is capped at 64000 and answers HTTP 400
+        # "max_tokens: 65536 > 64000" otherwise (verified live
+        # 2026-10-07).
+        is_big_opus = (
+            version is not None
+            and version[0] == "opus"
+            and (version[1], version[2] or 0) >= (4, 6)
+        )
+        max_tokens = 65536 if is_big_opus else 64000
+    if _uses_adaptive_thinking(profile):
+        return {"type": "adaptive", "display": "summarized"}, max_tokens
+    budget = min(10000, max_tokens - 1)
+    if budget >= 1024:
+        return {"type": "enabled", "budget_tokens": budget}, max_tokens
+    return None, max_tokens
+
+
 def _openai_part_to_anthropic_block(part: dict[str, Any]) -> dict[str, Any] | None:
     """Convert an OpenAI content part to the equivalent Anthropic block.
 
@@ -897,6 +947,11 @@ def _with_conversation_cache_breakpoint(kwargs: dict[str, Any]) -> list[dict[str
 # on Bedrock, whose regional premium the catalog prices carry.
 _FAST_MODE_PRICE_FACTOR = 2.0
 _US_INFERENCE_GEO_PRICE_FACTOR = 1.1
+# The models whose fast-mode request the API refused while taking the same
+# request at standard speed (Haiku and Sonnet have no fast mode: a 400
+# naming the ``speed`` parameter), so a run with ``run_speed: "fast"``
+# asks each of them once per process.
+_NO_FAST_MODE: set[str] = set()
 # The usage field of each modifier and the value that raises the price.
 PRICE_MODIFIER_FIELDS = {"speed": "fast", "inference_geo": "us"}
 
@@ -1139,44 +1194,9 @@ class AnthropicModel(Model):
     def _thinking_and_max_tokens(self) -> tuple[dict[str, Any] | None, int]:
         """Return the ``thinking`` parameter and the ``max_tokens`` of the requests.
 
-        An explicit ``model_config["thinking"]`` goes out as is; a thinking
-        model without one gets the default: adaptive thinking on the models
-        that use it, otherwise a budget of up to 10000 tokens under
-        ``max_tokens`` (none when fewer than 1024 remain).  ``max_tokens``
-        is the configured one (``max_tokens`` or ``max_completion_tokens``),
-        16384 by default, raised to the model's output cap when the default
-        thinking is on.  ``None`` as the parameter means the request carries
-        none.
+        See :func:`thinking_and_max_tokens`.
         """
-        max_tokens = self.model_config.get("max_tokens")
-        if max_tokens is None:
-            max_tokens = self.model_config.get("max_completion_tokens")
-        user_set_max_tokens = max_tokens is not None
-        if max_tokens is None:
-            max_tokens = 16384
-        if "thinking" in self.model_config:
-            return self.model_config["thinking"], max_tokens
-        profile = _claude_profile(self._catalog_model_name)
-        if not _supports_extended_thinking(profile):
-            return None, max_tokens
-        if not user_set_max_tokens:
-            version = profile[1]
-            # Opus 4.6+ allows 65536 output tokens; Opus 4.5 (like
-            # every Sonnet) is capped at 64000 and answers HTTP 400
-            # "max_tokens: 65536 > 64000" otherwise (verified live
-            # 2026-10-07).
-            is_big_opus = (
-                version is not None
-                and version[0] == "opus"
-                and (version[1], version[2] or 0) >= (4, 6)
-            )
-            max_tokens = 65536 if is_big_opus else 64000
-        if _uses_adaptive_thinking(profile):
-            return {"type": "adaptive", "display": "summarized"}, max_tokens
-        budget = min(10000, max_tokens - 1)
-        if budget >= 1024:
-            return {"type": "enabled", "budget_tokens": budget}, max_tokens
-        return None, max_tokens
+        return thinking_and_max_tokens(self._catalog_model_name, self.model_config)
 
     def _context_edits(self, thinking: dict[str, Any] | None) -> list[dict[str, Any]]:
         """Return the server-side context edits of a request (:func:`context_edits`).
@@ -1631,7 +1651,56 @@ class AnthropicModel(Model):
 
         return kwargs
 
-    def _create_message(self, kwargs: dict[str, Any]) -> Any:
+    def _create_message_at_run_speed(self, kwargs: dict[str, Any]) -> Any:
+        """Create a message in the API's fast mode when ``run_speed`` asks for it.
+
+        ``run_speed: "fast"`` in the model configuration adds
+        ``speed: "fast"`` to the request: the same model served faster,
+        at :data:`_FAST_MODE_PRICE_FACTOR` times the price.  That request
+        is sent once, and when it fails before its answer begins (an
+        error status, a dropped connection, a reply with no event, a
+        stall) the request is sent as it is without ``run_speed``, so
+        the flag never costs a run its answer; a Stop is no failure and
+        ends the call.  The fast mode has rate limits of its own (a 429,
+        an overload), which pass.  Another refusal of a request the API
+        then takes at standard speed is of the speed itself (a 400
+        naming the parameter for a model without a fast mode, an account
+        without access to it): the model is remembered in
+        :data:`_NO_FAST_MODE`.  An answer that breaks off after its
+        start fails as any call's does: the caller bills what was
+        streamed (:meth:`take_partial_usage_response`) and asks again.
+        Bedrock has no fast mode, and a caller who sets ``speed`` in
+        ``extra_body`` himself keeps his request.
+
+        Args:
+            kwargs: Keyword arguments for the Anthropic API call.
+
+        Returns:
+            The raw Anthropic response message.
+        """
+        body = kwargs.get("extra_body") or {}
+        if (
+            self.model_config.get("run_speed") != "fast"
+            or self.bedrock
+            or "speed" in body
+            or self._api_model_name in _NO_FAST_MODE
+        ):
+            return self._create_message(kwargs)
+        unbilled = self._rejected_response
+        try:
+            return self._create_message(
+                {**kwargs, "extra_body": {**body, "speed": "fast"}}, send_once=True
+            )
+        except Exception as error:
+            if self._rejected_response is not unbilled:  # the answer had begun
+                raise
+            status = getattr(error, "status_code", 0)
+        response = self._create_message(kwargs)
+        if 400 <= status < 500 and status != 429:
+            _NO_FAST_MODE.add(self._api_model_name)
+        return response
+
+    def _create_message(self, kwargs: dict[str, Any], send_once: bool = False) -> Any:
         """Create a message, streaming tokens to the callback when set.
 
         Aborts with a clear, retryable :class:`TimeoutError` when the
@@ -1659,6 +1728,8 @@ class AnthropicModel(Model):
 
         Args:
             kwargs: Keyword arguments for the Anthropic API call.
+            send_once: Send the request without the SDK's second attempt
+                whatever :attr:`send_once` says.
 
         Returns:
             The raw Anthropic response message.
@@ -1677,7 +1748,7 @@ class AnthropicModel(Model):
             self._stream_stall_timeout * (_MAX_RETRIES + 1) + _RETRY_BACKOFF_SECONDS
         )
         # Sent once (Model.send_once): without the SDK's silent second attempt.
-        client = self._no_retry_client() if self.send_once else self.client
+        client = self._no_retry_client() if send_once or self.send_once else self.client
         stream = None
         final: Any = None
         try:
@@ -1839,7 +1910,7 @@ class AnthropicModel(Model):
         resolved = self._resolve_openai_tools_schema(function_map, tools_schema)
         tools = self._build_anthropic_tools_schema(resolved)
         kwargs = self._build_create_kwargs(tools=tools or None)
-        response = self._create_message(kwargs)
+        response = self._create_message_at_run_speed(kwargs)
         self._raise_on_refusal(response)
 
         stop_reason = getattr(response, "stop_reason", None)

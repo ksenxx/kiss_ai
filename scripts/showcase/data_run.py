@@ -44,9 +44,9 @@ HOST = f"{world.MACHINE}.local"
 # The offsite task's sub-agents: task id -> the task ``run_parallel`` gives it.
 FLIGHTS, HOTELS, VENUE = (world.OFFSITE_TASK_ID + n for n in (1, 2, 3))
 SUBAGENTS = {
-    FLIGHTS: "Flights SFO and JFK to LIS",
-    HOTELS: "Hotels near Alfama under $220",
-    VENUE: "Meeting room, dinners and local transport",
+    FLIGHTS: "Flights to Lisbon",
+    HOTELS: "Hotels near Alfama",
+    VENUE: "Venue and dinners",
 }
 
 # Fares, prices and counts of the offsite; every text below quotes these.

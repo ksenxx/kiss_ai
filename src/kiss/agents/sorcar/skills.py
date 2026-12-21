@@ -53,12 +53,13 @@ import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from xml.sax.saxutils import escape as xml_escape
 
 import yaml
 
 from kiss.agents.sorcar.useful_tools import _open_regular, _unstopped
+from kiss.core import guest
 from kiss.core.config import machine_home
 
 logger = logging.getLogger(__name__)
@@ -173,7 +174,7 @@ class _FrontmatterLoader(yaml.SafeLoader):
 
 
 @_unstopped
-def _read_regular_file(path: Path) -> str:
+def _read_regular_file(path: Path, work_dir: str = "") -> str:
     """Return the UTF-8 text of *path*, which must be a regular file.
 
     ``Path.read_text`` on a FIFO (or a device) named ``SKILL.md``
@@ -185,11 +186,17 @@ def _read_regular_file(path: Path) -> str:
     refused; the descriptor is held where no Stop can part it from its
     close (:func:`~kiss.agents.sorcar.useful_tools._unstopped`).
 
+    Args:
+        path: The file to read.
+        work_dir: The work folder the read is one of, for a guest of the
+            machine (:func:`_guest_work_dir`); ``""`` for none.
+
     Raises:
-        OSError: *path* is missing, unreadable or not a regular file.
+        OSError: *path* is missing, unreadable or not a regular file
+            (``PermissionError`` for one a guest may not read).
         UnicodeDecodeError: The content is not UTF-8.
     """
-    fd = _open_regular(path, os.O_RDONLY)
+    fd = _open_regular(path, os.O_RDONLY, work_dir)
     if fd is None:
         raise OSError(errno.EINVAL, "not a regular file", str(path))
     with open(fd, encoding="utf-8-sig") as file:
@@ -211,7 +218,7 @@ def _frontmatter_block(text: str) -> re.Match[str] | None:
 
 
 def parse_frontmatter(
-    path: Path, budget: ReadBudget | None = None,
+    path: Path, budget: ReadBudget | None = None, work_dir: str = "",
 ) -> tuple[dict[str, Any], str] | None:
     """Read *path* and split its YAML frontmatter from the Markdown body.
 
@@ -220,6 +227,8 @@ def parse_frontmatter(
         budget: What the frontmatter block may take to load, when the
             file is one of a package's; its steps are taken, and a
             block that needs more than it has is empty metadata.
+        work_dir: The work folder the read is one of, for a guest of the
+            machine (:func:`_guest_work_dir`); ``""`` for none.
 
     Returns:
         A ``(meta, body)`` pair — *meta* is the frontmatter mapping
@@ -229,7 +238,7 @@ def parse_frontmatter(
         the file is unreadable.
     """
     try:
-        text = _read_regular_file(path)
+        text = _read_regular_file(path, work_dir)
     except (OSError, UnicodeDecodeError):
         logger.debug("unreadable definition file: %s", path, exc_info=True)
         return None
@@ -379,6 +388,24 @@ def skill_dirs(work_dir: str) -> dict[str, Path]:
     return directories
 
 
+def _guest_work_dir(source: str, work_dir: str) -> str:
+    """Return the work folder a read of a skill of *source* is one of: *work_dir* for a project's.
+
+    Only a guest of the machine is asked about it
+    (:func:`kiss.core.guest.open_file`): a file of the run's work folder
+    is theirs to read when the read names that folder and the folder is
+    their own or one shared with them.  Every other skill is read with
+    no work folder, as a file of the guest's home or of the installed
+    programs; the user-level skills are the owner's, which no guest
+    reads.
+
+    Args:
+        source: The source of the skill (:attr:`Skill.source`).
+        work_dir: The folder the agent works in.
+    """
+    return work_dir if source.endswith("project") else ""
+
+
 def _description(raw: object, body: str) -> str:
     """Return a definition's one-line description: *raw*, else the first paragraph of *body*.
 
@@ -401,7 +428,7 @@ def _description(raw: object, body: str) -> str:
     return description or collapse_whitespace(body.strip().split("\n\n", 1)[0])
 
 
-def _parse_skill_file(path: Path, name: str, source: str) -> Skill | None:
+def _parse_skill_file(path: Path, name: str, source: str, work_dir: str = "") -> Skill | None:
     """Parse one ``SKILL.md`` file into a :class:`Skill`.
 
     Validation is deliberately lenient (per the Agent Skills
@@ -414,12 +441,14 @@ def _parse_skill_file(path: Path, name: str, source: str) -> Skill | None:
         path: The ``SKILL.md`` file to parse.
         name: The skill name derived from the directory layout.
         source: Discovery source label (e.g. ``"user"``).
+        work_dir: The work folder the read is one of, for a guest of the
+            machine (:func:`_guest_work_dir`); ``""`` for none.
 
     Returns:
         The parsed skill, or ``None`` when the file is unreadable or
         has no description.
     """
-    parsed = parse_frontmatter(path)
+    parsed = parse_frontmatter(path, work_dir=work_dir)
     if parsed is None:
         return None
     meta, body = parsed
@@ -436,14 +465,14 @@ def _parse_skill_file(path: Path, name: str, source: str) -> Skill | None:
 
 
 def _load_skill_files(
-    root: Path, pattern: str, name_of: Callable[[Path], str], source: str
+    root: Path, pattern: str, name_of: Callable[[Path], str], source: str, work_dir: str = "",
 ) -> dict[str, Skill]:
     """Parse every ``SKILL.md`` matching *pattern* under *root*, named by *name_of*."""
     skills: dict[str, Skill] = {}
     if not root.is_dir():
         return skills
     for skill_md in sorted(root.glob(pattern)):
-        skill = _parse_skill_file(skill_md, name_of(skill_md), source)
+        skill = _parse_skill_file(skill_md, name_of(skill_md), source, work_dir)
         if skill is not None:
             skills[skill.name] = skill
     return skills
@@ -463,9 +492,9 @@ def _bundled_skill_name(skill_md: Path) -> str:
     return f"{skill_md.parent.parent.parent.name}:{skill_md.parent.name}"
 
 
-def _load_skills_dir(root: Path, source: str) -> dict[str, Skill]:
+def _load_skills_dir(root: Path, source: str, work_dir: str = "") -> dict[str, Skill]:
     """Load every ``<name>/SKILL.md`` directly under *root*."""
-    return _load_skill_files(root, "*/SKILL.md", _dir_skill_name, source)
+    return _load_skill_files(root, "*/SKILL.md", _dir_skill_name, source, work_dir)
 
 
 def _load_bundled_skills(root: Path) -> dict[str, Skill]:
@@ -554,7 +583,7 @@ def discover_skills(work_dir: str) -> dict[str, Skill]:
     skills = _load_bundled_skills(bundled_skills_dir())
     skills.update(package_skills())
     for source, root in skill_dirs(work_dir).items():
-        skills.update(_load_skills_dir(root, source))
+        skills.update(_load_skills_dir(root, source, _guest_work_dir(source, work_dir)))
     rules = load_permission_rules("skill_permissions")
     if rules:
         skills = {
@@ -577,7 +606,15 @@ def _catalog_xml(skills: dict[str, Skill]) -> str:
     return "\n".join(lines)
 
 
-def _walk_resources(root: Path, resources: list[str]) -> bool:
+class _Resource(NamedTuple):
+    """An entry of a skill's folder, as :func:`_walk_resources` takes it."""
+
+    path: Path
+    is_dir: bool  #: a folder itself (a link to one is not): the walk enters it
+    is_file: bool  #: a file to list
+
+
+def _walk_resources(root: Path, resources: list[str], work_dir: str = "") -> bool:
     """Append the resource files under *root* to *resources*; return whether the cap cut one.
 
     Files are listed — never read — so the agent can load specific
@@ -596,21 +633,81 @@ def _walk_resources(root: Path, resources: list[str]) -> bool:
     examined (a looping symlink) is skipped so the rest still lists.
     The directories being read are a stack, not a recursion: a tree may
     be deeper than the interpreter's recursion limit.
+
+    For a guest of the machine the files listed are those of folders
+    the guest may read with *work_dir* as the work folder (as for
+    :func:`_read_regular_file`), and no link is followed or listed
+    (:func:`_guest_resources`).
     """
-    pending = [_sorted_entries(root)]
+    pending = [_resources_in(root, work_dir)]
     while pending:
         entry = next(pending[-1], None)
         if entry is None:
             pending.pop()
-        elif entry.name in _RESOURCE_SKIP_DIRS:
+        elif entry.path.name in _RESOURCE_SKIP_DIRS:
             continue
-        elif entry.is_dir(follow_symlinks=False):
-            pending.append(_sorted_entries(Path(entry.path)))
-        elif entry.name != "SKILL.md" and _is_resource_file(entry):
+        elif entry.is_dir:
+            pending.append(_resources_in(entry.path, work_dir))
+        elif entry.path.name != "SKILL.md" and entry.is_file:
             if len(resources) >= _MAX_RESOURCE_LISTING:
                 return True
-            resources.append(Path(entry.path).relative_to(root).as_posix())  # docs use '/'
+            resources.append(entry.path.relative_to(root).as_posix())  # docs use '/'
     return False
+
+
+def _resources_in(directory: Path, work_dir: str) -> Iterator[_Resource]:
+    """Return the entries of *directory* in name order, for whoever is current.
+
+    None when it cannot be read, nor, for a guest of the machine, when
+    it is not a folder the guest may read.
+    """
+    if not guest.active():
+        return map(_resource_of, _sorted_entries(directory))
+    try:
+        return iter(_guest_resources(directory, work_dir))
+    except OSError:
+        logger.debug("could not list resources in %s", directory, exc_info=True)
+        return iter(())
+
+
+def _resource_of(entry: os.DirEntry[str]) -> _Resource:
+    """Return *entry* as the owner's listing takes it: a link to a file is a file to list."""
+    is_dir = entry.is_dir(follow_symlinks=False)
+    return _Resource(Path(entry.path), is_dir, not is_dir and _is_resource_file(entry))
+
+
+@_unstopped
+def _guest_resources(directory: Path, work_dir: str) -> list[_Resource]:
+    """Return the entries of *directory* in name order for a guest: of the folder really opened.
+
+    The folder is one the guest may read (:func:`kiss.core.guest.open_file`,
+    with *work_dir* as the work folder), and its entries are told apart
+    through its descriptor, a link never followed.  So a link that a
+    program of the guest puts in the folder, or in the folder's place,
+    gets nothing of another user's listed: no name of their folders,
+    nor whether a file of theirs exists.
+
+    Raises:
+        OSError: When the folder cannot be opened (``PermissionError``
+            for one the guest may not read) or read.
+    """
+    try:
+        fd = guest.open_file(directory, os.O_RDONLY | os.O_DIRECTORY, work_dir)
+    except guest.Refused as e:
+        raise PermissionError(str(e)) from e
+    try:
+        # An entry is examined through ``fd``, not the copy ``scandir`` reads: before the close.
+        with os.scandir(fd) as entries:
+            return [
+                _Resource(
+                    directory / entry.name,
+                    entry.is_dir(follow_symlinks=False),
+                    entry.is_file(follow_symlinks=False),
+                )
+                for entry in sorted(entries, key=_entry_name)
+            ]
+    finally:
+        os.close(fd)
 
 
 def _sorted_entries(directory: Path) -> Iterator[os.DirEntry[str]]:
@@ -675,7 +772,8 @@ def load_skill_content(skill: Skill, work_dir: str = "") -> str:
 
     if skill.part != "skill":
         return load_part(skill, work_dir)
-    parsed = parse_frontmatter(Path(skill.path))
+    guest_dir = _guest_work_dir(skill.source, work_dir)
+    parsed = parse_frontmatter(Path(skill.path), work_dir=guest_dir)
     if parsed is None:
         return f"Error: skill file is no longer readable: {skill.path}"
     body = parsed[1].strip()
@@ -688,7 +786,7 @@ def load_skill_content(skill: Skill, work_dir: str = "") -> str:
         "Relative paths in this skill are relative to the skill directory."
     )
     resources: list[str] = []
-    truncated = _walk_resources(skill_dir, resources)
+    truncated = _walk_resources(skill_dir, resources, guest_dir)
     if resources:
         parts.append("<skill_resources>")
         parts.extend(f"<file>{xml_escape(r)}</file>" for r in resources)

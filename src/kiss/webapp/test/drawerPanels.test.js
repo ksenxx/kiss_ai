@@ -373,7 +373,8 @@ function testDrawerStateSurvivesTaskChurn() {
 }
 
 // While the text box shows, the button is a small handle on the top
-// edge of the composer box.  In the button bar (the composer folded)
+// edge of the composer box, lifted 2px so that it ends where the first
+// line of the text begins.  In the button bar (the composer folded)
 // it is the round twin of Send: the rules of Send's size, shape,
 // colours and hover name it too, so the two look alike, and on a phone
 // a finger gets 40px of it.
@@ -382,7 +383,7 @@ function testDrawerButtonIsTheTwinOfSend() {
   const handle = cs(win, 'input-drawer-btn');
   assert.deepStrictEqual(
     [handle.position, handle.top, handle.width, handle.height, handle.borderRadius],
-    ['absolute', '0px', '44px', '20px', '999px'],
+    ['absolute', '-2px', '44px', '20px', '999px'],
     'over an open composer the button is a pill on its top edge',
   );
   click(win, 'input-drawer-btn');
@@ -562,19 +563,38 @@ function testMobileRemoteFollowsRunningState() {
   win.close();
 }
 
-// A running task restored by the launch replay counts too: the registry
-// snapshot opens the tab and the replayed `status` reports it running.
-function testMobileRemoteRunningSnapshotFoldsComposer() {
+// A page opened on a task already running shows the whole composer: the
+// launch replay's `status` marks the run `attached` (one the page did
+// not see start), and nothing folds.  Only the chat on screen counts: a
+// task this page started in another chat folds nothing here, and its
+// own chat is folded again when the user goes back to it.
+function testMobileRemoteOpenedOnRunningTaskShowsComposer() {
   const {win} = makePage({userAgent: UA_ANDROID});
   assertInputDrawer(win, OPEN, 'nothing running yet');
   send(win, {
     type: 'tabs_state',
     tabs: [
       {tabId: 'tab-live', chatId: 'chat-live', title: 'live', workDir: ''},
+      {tabId: 'tab-idle', chatId: 'chat-idle', title: 'idle', workDir: ''},
     ],
   });
-  send(win, {type: 'status', running: true, tabId: 'tab-live', startTs: 1000});
-  assertInputDrawer(win, PHONE_FOLD, 'the launch replay says a task runs');
+  win._testApi.switchToTab('tab-live');
+  send(win, {
+    type: 'status',
+    running: true,
+    attached: true,
+    tabId: 'tab-live',
+    startTs: 1000,
+  });
+  assertInputDrawer(win, OPEN, 'the app opened on a run already going');
+  // The run ends; the next one, which the page sees start, folds it.
+  send(win, {type: 'status', running: false, tabId: 'tab-live'});
+  send(win, {type: 'status', running: true, tabId: 'tab-live', startTs: 2000});
+  assertInputDrawer(win, PHONE_FOLD, 'a run seen to start folds it');
+  win._testApi.switchToTab('tab-idle');
+  assertInputDrawer(win, OPEN, 'another chat on screen: nothing folds');
+  win._testApi.switchToTab('tab-live');
+  assertInputDrawer(win, PHONE_FOLD, 'back on the running chat');
   win.close();
 }
 
@@ -940,7 +960,7 @@ async function runTests() {
     testMissingDrawerButtonsGracefulBoot,
     testMobileRemoteIdleShowsComposer,
     testMobileRemoteFollowsRunningState,
-    testMobileRemoteRunningSnapshotFoldsComposer,
+    testMobileRemoteOpenedOnRunningTaskShowsComposer,
     testDesktopRemoteDefaults,
     testUserAgentDataMobileRemote,
     testIpadMasqueradeRemote,

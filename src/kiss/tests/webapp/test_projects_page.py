@@ -5,7 +5,7 @@
 """E2E tests of the Projects page in a real browser (``media/projects.js``).
 
 * A new project that is saved, or cancelled, closes the Projects tab and
-  takes the content window off the screen; the chat header then offers the
+  takes the content window off the screen; the bottom strip then offers the
   saved project after ``Default``, the choice of a chat in no project.
 * The pin of a project's panel looks like the pin of a project's page in
   Claude Code Desktop: a 28px ghost icon button with an 8px corner, no
@@ -62,7 +62,7 @@ _PANE_OPEN_JS = "() => document.body.classList.contains('content-pane-open')"
 _HEADER_PROJECTS_JS = """() => ({
   hidden: document.getElementById('chat-project-wrap').hidden,
   options: Array.from(document.getElementById('chat-project').options, o => o.textContent),
-  label: document.querySelector('#chat-project-wrap .chat-header-select-label').textContent,
+  label: document.querySelector('#chat-project-wrap .strip-select-label').textContent,
 })"""
 _PANEL_ID_JS = """(name) => Array.from(
   document.querySelectorAll('.projects-list .project-panel')

@@ -139,7 +139,7 @@ class TestRetryVariesAudio(unittest.TestCase):
     """``transcribe_pcm`` against a scripted local API."""
 
     def _transcribe(
-        self, replies: list[str], pcm: bytes,
+        self, replies: list[str], pcm: bytes, **kwargs: Any,
     ) -> tuple[dict[str, Any], ScriptedOpenAiServer]:
         server = ScriptedOpenAiServer(replies)
         overrides = {
@@ -150,7 +150,7 @@ class TestRetryVariesAudio(unittest.TestCase):
         saved = {key: os.environ.get(key) for key in overrides}
         os.environ.update(overrides)
         try:
-            return transcribe_pcm(pcm), server
+            return transcribe_pcm(pcm, **kwargs), server
         finally:
             for key, value in saved.items():
                 if value is None:
@@ -181,6 +181,69 @@ class TestRetryVariesAudio(unittest.TestCase):
         result, server = self._transcribe([TRANSCRIPT, REFUSAL], _sine_pcm(1.0))
         self.assertEqual(result["text"], "Open the readme file.")
         self.assertEqual(len(server.request_bodies), 1)
+
+    def test_words_in_their_own_script_are_not_asked_for_again(self) -> None:
+        """Speech is written down as it was said, so a reply in another
+        script is the answer: one request, and no line of it is dropped."""
+        said = "दरवाज़ा बंद करो"
+        result, server = self._transcribe([f"hi\n{said}", REFUSAL], _sine_pcm(1.0))
+        self.assertEqual(result, {"text": said, "language": "hi"})
+        self.assertEqual(len(server.request_bodies), 1)
+        result, server = self._transcribe(
+            [f"hi\n{said}\nClose the door.", REFUSAL], _sine_pcm(1.0),
+        )
+        self.assertEqual(result, {"text": f"{said}\nClose the door.", "language": "hi"})
+        self.assertEqual(len(server.request_bodies), 1)
+        # After the wake word too: the word is cut, the command stays Hindi.
+        result, server = self._transcribe(
+            [f"hi\nHey Sorcar, {said}", REFUSAL], _sine_pcm(1.0), expect_wake_prefix=True,
+        )
+        self.assertEqual(result, {"text": said, "language": "hi"})
+        self.assertEqual(len(server.request_bodies), 1)
+
+    def test_labeled_reply_lines_lose_their_labels(self) -> None:
+        """gpt-audio's "The language tag is: hi" reply about Hindi parses as
+        the two-line shape; a label naming no tag is the user's text."""
+        result, _server = self._transcribe(
+            ["The language tag is: hi\nThe English text is: Close the door."],
+            _sine_pcm(1.0),
+        )
+        self.assertEqual(result, {"text": "Close the door.", "language": "hi"})
+        result, _server = self._transcribe(
+            ["The language tag is: hi\nPlease write the English translation: Open."],
+            _sine_pcm(1.0),
+        )
+        self.assertEqual(
+            result, {"text": "Please write the English translation: Open.", "language": "hi"}
+        )
+        # The numbered wording, and the labeled lines under a plain tag
+        # line, which they at times follow, in either wording.
+        for labeled in (
+            "line 1: hi\nline 2: Close the door.",
+            "hi\nThe language tag is: hi\nThe English text is: Close the door.",
+            "hi\nline 1: hi\nline 2: Close the door.",
+        ):
+            result, _server = self._transcribe([labeled], _sine_pcm(1.0))
+            self.assertEqual(result, {"text": "Close the door.", "language": "hi"})
+        result, _server = self._transcribe(["en\nLine 1: Python is fun"], _sine_pcm(1.0))
+        self.assertEqual(result, {"text": "Line 1: Python is fun", "language": "en"})
+        # Under a tag line, labeled lines that name another tag are the
+        # user's words, however much like a tag the first of them ends.
+        for dictated in ("Line 1: foo\nLine 2: bar", "Language: Go\nis nice"):
+            result, _server = self._transcribe([f"en\n{dictated}"], _sine_pcm(1.0))
+            self.assertEqual(result, {"text": dictated, "language": "en"})
+        result, _server = self._transcribe(["Language: Python\nis my pick"], _sine_pcm(1.0))
+        self.assertEqual(result, {"text": "Language: Python\nis my pick", "language": None})
+
+    def test_a_failing_first_model_is_retried_on_gpt_audio(self) -> None:
+        """A model other than gpt-audio that fails (Gemini blocks some
+        harmless speech outright) leaves the retry to gpt-audio."""
+        result, server = self._transcribe(
+            [TRANSCRIPT], _sine_pcm(1.0), audio_model="gemini-0-no-such-model",
+        )
+        self.assertEqual(result, {"text": "Open the readme file.", "language": "en"})
+        self.assertEqual(len(server.request_bodies), 1)
+        self.assertEqual(json.loads(server.request_bodies[0])["model"], "gpt-audio")
 
 
 if __name__ == "__main__":

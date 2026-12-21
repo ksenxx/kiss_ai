@@ -21,6 +21,7 @@ const {
   readyTabId,
   typeInto,
   ofType,
+  recordTimers,
 } = require('./simplify2_harness');
 const {makeRunner, key} = require('./ui_antipattern_harness');
 const {paste, settle, typeAndSend} = require('./attachment_helpers');
@@ -820,13 +821,20 @@ test('the parked prompt and the answer in progress both survive a reload', () =>
 
 // Paste a HEIC photo whose decode (the createImageBitmap the page asks
 // the browser for) is parked forever, so its attachment chip stays busy.
+// The page gives up on a photo after 60 s (main.js's
+// ATTACH_PREPARE_TIMEOUT_MS); that deadline is recorded, never armed.
+// An async test goes on only once the tests registered after it have
+// run, which takes over 60 s on a busy host: the photo had failed by
+// then, and the Enter meant to wait for it sent at once.
 async function pasteHeic(win) {
   win.createImageBitmap = () => new Promise(() => {});
+  const deadlines = recordTimers(win, 60 * 1000);
   const inp = win.document.getElementById('task-input');
   const heic = new win.File([new Uint8Array([1, 2, 3])], 'IMG_0001.HEIC', {
     type: 'image/heic',
   });
   paste(win, heic);
+  assert.strictEqual(deadlines.length, 1, 'main.js armed the deadline');
   await settle(() => win.document.querySelector('.file-chip'));
   return {inp, heic};
 }

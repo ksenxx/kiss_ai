@@ -19,6 +19,8 @@ rest of the text.  They stop at a backquote as at the other separators.
 from __future__ import annotations
 
 import time
+import timeit
+from functools import partial
 
 from kiss.agents.sorcar.shell_guards import (
     DESTRUCTIVE_VERDICT,
@@ -28,12 +30,21 @@ from kiss.agents.sorcar.shell_guards import (
 )
 
 
-def _guard_seconds(command: str) -> float:
-    """The CPU time the two guards take on *command*: wall time also counts the wait for a core."""
-    started = time.thread_time()
+def _run_guards(command: str) -> None:
+    """Run the two guards on *command*."""
     destructive_command_guard(command, "/work")
     lift_install_timeout(command, 30)
-    return time.thread_time() - started
+
+
+def _guard_seconds(command: str) -> float:
+    """The CPU time the two guards take on *command*, as ``timeit`` takes it: the collector off.
+
+    Wall time also counts the wait for a core.  And a full collection that lands in a
+    sample takes CPU time in proportion to the test process's heap, not to the command
+    (full run 2026-12-16: 0.17 s in a sample of 0.34 s); in the sample of the doubled
+    command it made a linear guard read as a quadratic one.
+    """
+    return timeit.timeit(partial(_run_guards, command), timer=time.thread_time, number=1)
 
 
 def guards_stay_linear(command: str, bound: float) -> bool:

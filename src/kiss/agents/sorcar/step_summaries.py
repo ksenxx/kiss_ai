@@ -62,6 +62,7 @@ from kiss.core.models.model_info import (
     custom_model_config,
     get_fast_model_for,
     get_model_prices,
+    is_known_model,
     share_client,
 )
 from kiss.core.tool_verdict import ALLOW, Verdict
@@ -78,26 +79,51 @@ SUMMARY_MAX_TOKENS = 1500
 """Output cap of a summary call: its text (:data:`SUMMARY_CHARS`) and what little it reasons."""
 TASK_CHARS = 600
 """Characters of the task text shown to the writing model."""
-DIGEST_CHARS = 24_000
-"""Characters of the steps' digest shown to the writing model (some 6k tokens), the newest kept."""
+DIGEST_CHARS = 60_000
+"""Characters of the steps' digest shown to the writing model (some 15k tokens), the newest kept."""
+OPENROUTER_OPENAI_SMALL_MODEL = "openrouter/openai/gpt-6-luna-medium"
+"""The small model of a GPT task on OpenRouter, whose fast model is a Claude model."""
 
 SUMMARY_PROMPT = """\
 An AI agent is working on the task below and is not done. The record below holds its steps \
 since its last progress summary (earlier steps, if any, were summarized before). Write the \
 progress summary of these steps, for the user who watches the task and for the agent's own \
-later reference: at most 6 short Markdown bullets saying what was done and what was found \
-(file paths, values, errors, decisions), in the order it happened. Group the steps that \
-belong together instead of listing them one by one. Use only the record and write about \
+later reference: at most 5 short Markdown bullets, 700 characters in all at most, in the \
+order things happened. Say what the steps established and what they changed: what was found, \
+what was added or changed in which file and what the change does, what a test or check run \
+reported (its counts, its errors), what was decided. Leave out how the tools were used: which \
+command read which file, an edit that was retried, a call that was refused and issued again, \
+the paths of scratch and worktree directories. Group the steps that belong together instead \
+of listing them one by one, and say of several files or commands together only what the \
+record shows for each of them. Report figures, names and paths only as the record states \
+them, each for the command or the file it belongs to: add up, count, compare and conclude \
+nothing yourself. A step's words were written before its calls ran: a count or a total in \
+them is the state before that step, and is reported as such or left out. The middle of a \
+long argument or result is left out of the record: say nothing about the record itself, \
+neither what it leaves out nor what it does not show. Use only the record and write about \
 nothing else: not about steps it does not hold, not about what remains to be done. Write the \
 bullets alone: no heading, no advice, no closing remark.
 
 ## Task
 {task}
 
-## Record of the steps (the agent's words, its tool calls, the start of each result)
+## Record of the steps (the agent's words, its tool calls, the start and the end of each result)
 {steps}
 """
-"""The writing model's whole prompt: the task's opening text and the digest of the steps."""
+"""The writing model's whole prompt: the task's opening text and the digest of the steps.
+
+It asks for what the steps established, not for how the tools were
+used.  Nine runs of the shared bench (2026-12-19, opus-5.5-high, three
+summaries of each by ``claude-haiku-5.5``, graded blind against the
+complete record by ``gpt-6.2-sol-high`` and by
+``gemini-4-hydrogen-high``): with the prompt and the record of the
+revision before this one the summaries scored 4.7 and 3.7 of 10 where
+the task model's own scored 8.0 and 8.1, and 42% of their text was of
+no use to a reader; with this prompt and the record of
+:func:`~kiss.agents.sorcar.handoff_digest.steps_digest` as it is now,
+7.4 and 6.9 against 7.3 and 8.1.  Two in three still hold a statement
+the record does not support, one in three of the task model's own.
+"""
 
 
 def note_costs_the_cache(task_model: str) -> bool:
@@ -125,8 +151,8 @@ def usable_small_model(task_model: str, base_url: str | None) -> str:
 
     The fast model of the provider *task_model*'s name routes to
     (:func:`~kiss.core.models.model_info.get_fast_model_for`), when the
-    same vendor trained it, nobody registered it at an endpoint of its
-    own (``MY_MODELS.json``) and its name routes to the endpoint the
+    same vendor trained it, the catalog still lists it, nobody registered
+    it at an endpoint of its own (``MY_MODELS.json``) and its name routes to the endpoint the
     task's own calls go to: a task's steps are sent to no vendor and to
     no endpoint that does not already receive them.  The task's
     endpoint is the *base_url* it runs with, else where its name
@@ -144,7 +170,14 @@ def usable_small_model(task_model: str, base_url: str | None) -> str:
     from kiss.agents.sorcar.sorcar_agent import _endpoint_of
 
     small = get_fast_model_for(task_model)
-    if not small or family_of(small) != family_of(task_model) or custom_model_config(small):
+    if small.startswith("openrouter/") and family_of(task_model) == "openai":
+        small = OPENROUTER_OPENAI_SMALL_MODEL
+    if (
+        not small
+        or not is_known_model(small)
+        or family_of(small) != family_of(task_model)
+        or custom_model_config(small)
+    ):
         return ""
     return small if _endpoint_of(small, None) == _endpoint_of(task_model, base_url) else ""
 

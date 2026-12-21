@@ -1721,6 +1721,23 @@ class MCPManager:
             if manager is not None:
                 manager.disconnect_all()
 
+    @classmethod
+    def disconnect_guest(cls, store: Path) -> None:
+        """Disconnect the servers of the guest whose store is *store*; never create a manager.
+
+        For the module that seals a guest's store: a server that was
+        left connected is a program that runs for the guest, with the
+        guest's files open, and the store is not sealed under one.  A
+        later call of a tool of the guest connects its server again.
+
+        Args:
+            store: The guest's store, as their context names it.
+        """
+        with cls._instance_lock:
+            manager = cls._guests.get(store)
+        if manager is not None:
+            manager.disconnect_all()
+
     def connect(self, config: MCPServerConfig) -> _Connection:
         """Connect to *config* (reusing a live connection when possible).
 

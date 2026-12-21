@@ -84,7 +84,15 @@ class TestDeleteTaskPersistence(_DbTest):
         assert _count("SELECT COUNT(*) FROM events WHERE task_id = ?", other) == 2
         assert _count("SELECT COUNT(*) FROM events") == 2
         # The chat lives on with its remaining task.
-        assert _count("SELECT COUNT(*) FROM chat_summaries WHERE chat_id = ?", chat_id) >= 0
+        th._set_chat_summary(chat_id, "My chat")
+        assert _count("SELECT COUNT(*) FROM chat_summaries WHERE chat_id = ?", chat_id) == 1
+        assert _count("SELECT COUNT(*) FROM deleted_chats WHERE chat_id = ?", chat_id) == 0
+
+        # Deleting its last task deletes the chat as deleteChat would.
+        assert th._delete_task(other) == 1
+        assert _count("SELECT COUNT(*) FROM task_history") == 0
+        assert _count("SELECT COUNT(*) FROM chat_summaries WHERE chat_id = ?", chat_id) == 0
+        assert _count("SELECT COUNT(*) FROM deleted_chats WHERE chat_id = ?", chat_id) == 1
 
     def test_unknown_or_empty_task_is_a_noop(self) -> None:
         th._add_task("keep")
@@ -145,6 +153,11 @@ def _notices(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [e for e in events if e.get("type") == "notice"]
 
 
+def _interrupt() -> int:
+    """A SQLite progress handler that interrupts the statement it is asked about."""
+    return 1
+
+
 class TestDeleteCommands(_DbTest):
     def test_delete_task_command_removes_the_row_and_nudges(self) -> None:
         task_id, _ = th._add_task("doomed")
@@ -169,6 +182,35 @@ class TestDeleteCommands(_DbTest):
         assert _count("SELECT COUNT(*) FROM task_history WHERE chat_id = ?", chat_id) == 0
         assert _count("SELECT COUNT(*) FROM task_history") == 1
         assert {"type": "tasks_updated"} in events
+
+    def test_a_delete_that_was_done_is_not_answered_as_refused(self) -> None:
+        """Nothing of the history is read once the delete is committed.
+
+        The chat a deleted last task empties was looked up after the
+        commit.  A read that failed there (here the statement after the
+        COMMIT is interrupted) answered a delete that was done as
+        refused, and no page was told that the rows went.
+        """
+        task_id, _ = th._add_task("the last of its chat")
+        server, events = make_capturing_server()
+        db = th._get_db()
+
+        def interrupt_after_commit(statement: str) -> None:
+            if statement.startswith("COMMIT"):
+                db.set_progress_handler(_interrupt, 1)
+
+        db.set_trace_callback(interrupt_after_commit)
+        try:
+            server._cmd_delete_task(
+                {"taskId": task_id, "tabId": "tab-1", "connId": "c1", "generation": 3},
+            )
+        finally:
+            db.set_trace_callback(None)
+            db.set_progress_handler(None, 1)
+        assert _notices(events) == []
+        assert {"type": "tasks_updated"} in events
+        assert next(e for e in events if e["type"] == "historyDeleted")["refused"] == ""
+        assert _count("SELECT COUNT(*) FROM task_history") == 0
 
     def test_missing_ids_do_nothing(self) -> None:
         th._add_task("stays")

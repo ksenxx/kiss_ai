@@ -162,15 +162,22 @@ async function testAddressBarAndState() {
   fwd.click();
   assert.strictEqual(sent.pop().action, 'forward');
 
-  // The error bar shows a navigation error until the next state.
+  // The error bar shows a navigation error until the next state, and
+  // while it does "Connecting to the browser..." is not shown with it.
   const errorBar = view.el.querySelector('.browser-error');
+  const placeholder = view.el.querySelector('.browser-placeholder');
   view.error('net::ERR_NAME_NOT_RESOLVED');
   assert.strictEqual(errorBar.style.display, '');
   assert.strictEqual(errorBar.textContent, 'net::ERR_NAME_NOT_RESOLVED');
+  assert.strictEqual(placeholder.style.display, 'none');
   view.state({url: 'https://c.test/'});
   assert.strictEqual(errorBar.style.display, 'none');
+  assert.strictEqual(placeholder.style.display, '');
+  view.error('Cannot access a chrome:// URL');
+  assert.strictEqual(placeholder.style.display, 'none');
   view.error('');
   assert.strictEqual(errorBar.style.display, 'none');
+  assert.strictEqual(placeholder.style.display, '');
 
   // The first frame replaces the placeholder and records the page size.
   assert.ok(view.el.querySelector('.browser-placeholder'));

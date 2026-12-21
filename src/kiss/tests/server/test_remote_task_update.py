@@ -6,7 +6,7 @@
 
 A real local daemon, a real remote daemon ("box") answering a fake
 OpenAI endpoint and a real local client (the harness of
-:mod:`kiss.tests.server.test_remote_tabs`).  The task-info panel polls
+:mod:`kiss.tests.server.test_remote_tabs`).  The Task Info line polls
 ``getTaskUpdate`` for the task running in the visible tab; a tab bound
 to a registered machine runs its task there, so the page stamps the
 poll ``machine`` and the daemon forwards it to that machine's daemon
@@ -18,7 +18,7 @@ owns the update.  Checked here:
   progress stayed hidden for every remote task); the reply keeps the
   poll's ``tabId`` and ``token`` and is stamped ``machine``;
 * the task's first poll has the machine's daemon run its first update
-  at once (``running: true``), and the next one is due five minutes
+  at once (``running: true``), and the next one is due thirty minutes
   after that one ended (the model answers the update while it holds
   the task's own call, so its endpoint serves calls side by side);
 * the full protocol round-trips: a poll naming the ``sig`` of the
@@ -77,7 +77,7 @@ class TestRemoteTaskUpdate(RemoteTabsHarness):
             self.assertEqual((reply["updatedAt"], reply["dueAt"]), (0, 0))
 
             # The update's one model call is answered at once, beside the
-            # held one; the next update is due five minutes after it ended.
+            # held one; the next automatic update is due half an hour later.
             done = reply
             async with asyncio.timeout(90):
                 while done["running"]:
@@ -86,7 +86,7 @@ class TestRemoteTaskUpdate(RemoteTabsHarness):
                         "type": "getTaskUpdate", "tabId": tab, "token": "t1", "machine": "box",
                     }, "taskUpdate")
             self.assertEqual((done["content"], done["error"]), (SUMMARY, ""))
-            self.assertAlmostEqual(done["dueAt"] - done["updatedAt"], 300_000, delta=1)
+            self.assertEqual(done["dueAt"] - done["updatedAt"], 30 * 60_000)
 
             again = await self._ask({
                 "type": "getTaskUpdate", "tabId": tab, "token": "t2",

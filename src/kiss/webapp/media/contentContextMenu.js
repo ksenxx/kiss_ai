@@ -36,7 +36,7 @@
     MENU_ID +
     '{position:fixed;z-index:2147483647;min-width:180px;' +
     'padding:var(--space-1,4px);margin:0;' +
-    'background:var(--menu-bg,#1f1f1f);color:var(--fg,#f0efec);' +
+    'background:var(--menu-bg,#1a212b);color:var(--fg,#e7edf3);' +
     'border:1px solid var(--border,#ffffff1a);' +
     'border-radius:var(--radius-lg,8px);' +
     'box-shadow:var(--shadow-lg,0 12px 40px #00000073);' +
@@ -62,7 +62,7 @@
     'pointer-events:none}' +
     '#' +
     MENU_ID +
-    ' .sorcar-ctx-key{color:var(--faint,#898781);font-size:.85em}';
+    ' .sorcar-ctx-key{color:var(--faint,#8391a0);font-size:.85em}';
 
   /** True when *el* is an `<input>`/`<textarea>` with a text cursor. */
   function isTextField(el) {

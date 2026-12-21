@@ -203,6 +203,12 @@ def test_step_footer_reports_the_generation_cost_not_the_last_pings(
     tool_results = str([r for r in requests if r.get("stream")][1]["messages"][-1])
     assert f"This step's model call: ${step_one_cost:.4f}," in tool_results
     assert f"This step's model call: ${ping_cost:.4f}," not in tool_results
+    # The context is the conversation's size after the step's reply too, not
+    # the size of the last ping: the compaction and hand-off rules read it.
+    ping_tokens = sum(anthropic_server.PING_USAGE.values())
+    assert ping_tokens != script[0]["prompt_tokens"] + 30
+    assert f"Context: {script[0]['prompt_tokens'] + 30:,}/" in tool_results
+    assert f"Context: {ping_tokens:,}/" not in tool_results
 
 
 def test_short_tool_call_gets_no_ping(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -514,3 +520,39 @@ def test_a_stop_as_the_keepalive_sets_its_stop_event_ends_the_run(
     assert [type(e) for e in outcome] == [KeyboardInterrupt]
     pingers = [t for t in threading.enumerate() if t.name == "prompt-cache-keepalive"]
     assert not [t for t in pingers if t not in known], "the ping thread outlived the run"
+
+
+def _stop_as_a_ping_is_billed(
+    agents: list[KISSAgent], frame: FrameType | None, event: str, arg: Any
+) -> None:
+    """Profile hook: a Stop lands where the agent emits the ``llm_call`` event of a ping."""
+    if (
+        event == "call"
+        and frame is not None
+        and frame.f_code is KISSAgent._print_llm_call.__code__
+        and frame.f_back is not None
+        and frame.f_back.f_code is KISSAgent._execute_tool_keeping_cache_warm.__code__
+    ):
+        agents.append(frame.f_locals["self"])
+        sys.setprofile(None)
+        tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+
+
+def test_a_stop_as_a_ping_is_billed_leaves_the_steps_usage_and_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The step's usage and context size are restored when a Stop ends the pings' billing:
+    restored after the loop that bills them, they stayed those of the ping being billed."""
+    monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.3)
+    agents: list[KISSAgent] = []
+    outcome: list[BaseException] = []
+    hook = functools.partial(_stop_as_a_ping_is_billed, agents)
+    with anthropic_server.serve(_script(600)) as (url, _requests):
+        _run_stopped_agent(monkeypatch, url, hook, outcome)
+    assert [type(e) for e in outcome] == [KeyboardInterrupt]
+    (agent,) = agents
+    assert agent.context_tokens_used == 20_000 + 30
+    assert agent.last_call_usage is not None
+    step_cost = calculate_cost(anthropic_server.MODEL, 20_000, 30)
+    assert agent.last_call_usage["cost"] == pytest.approx(step_cost)
+    assert step_cost != pytest.approx(_ping_cost())

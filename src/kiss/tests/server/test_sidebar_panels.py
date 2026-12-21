@@ -91,6 +91,7 @@ from kiss.tests.agents.sorcar.test_history_date_range import (
     _set_timestamp,
 )
 from kiss.tests.local_ws import open_local_connection
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 from kiss.tests.server.pause import Pause, on_thread
 
 
@@ -228,6 +229,45 @@ class TestCronJobsReport(_StoreTestCase):
         self.assertEqual([r["id"] for r in rows], ["fine", "endless", "broken"])
         self.assertEqual([(r["nextRunAt"], r["lastRunAt"]) for r in rows[1:]], [(0, 0), (0, 0)])
         self.assertEqual(rows[2]["lastStatus"], "error")
+
+    def test_a_row_says_when_its_last_run_ended_and_names_that_runs_chat(self) -> None:
+        """The Schedule row's "last run" line and its link to the run's chat.
+
+        ``lastEndedAt`` is when the outcome was recorded; an outcome
+        from before the store kept that time falls back on the start of
+        the last scheduled run, and a job without an outcome has none.
+        ``lastTaskId`` / ``lastChatId`` name the daemon task of the run
+        and its chat, as the history holds them: a command job has no
+        task, and a task deleted since leaves both empty.
+        """
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # The restore closes what this process holds open in the folder: its database, and
+        # the marker of the tasks it owns, which Windows would not let the cleanup delete.
+        self.addCleanup(restore_persistence, redirect_persistence(tmp.name))
+        task_id, chat_id = th._add_task("summarize email", chat_id="chat-of-the-digest")
+        now = time.time()
+        job = {"schedule": "every 1h", "prompt": "summarize email", "next_run_at": now + 60}
+        cron_agent.save_jobs([
+            {**job, "id": "a-ran", "last_status": "ok", "last_run_at": now - 600,
+             "last_finished_at": now - 540, "last_task_id": task_id},
+            {**job, "id": "b-old", "last_status": "error", "last_run_at": now - 900},
+            {**job, "id": "c-gone", "last_status": "silent", "last_run_at": now - 300,
+             "last_finished_at": now - 200, "last_task_id": "no-such-task"},
+            {**job, "id": "d-new", "last_run_at": now - 5, "last_finished_at": now - 1},
+        ])
+        rows = {row["id"]: row for row in sidebar_panels.cron_jobs_report()}
+        self.assertEqual(
+            {name: (row["lastEndedAt"], row["lastTaskId"], row["lastChatId"])
+             for name, row in rows.items()},
+            {
+                "a-ran": (int((now - 540) * 1000), task_id, chat_id),
+                "b-old": (int((now - 900) * 1000), "", ""),
+                "c-gone": (int((now - 200) * 1000), "", ""),
+                "d-new": (0, "", ""),
+            },
+        )
+        self.assertEqual(chat_id, "chat-of-the-digest")
 
     def test_empty_store(self) -> None:
         cron_agent.save_jobs([])
@@ -914,9 +954,10 @@ class TestAppsStatus(_StoreTestCase):
 
     def test_simultaneous_refreshes_share_one_probe(self) -> None:
         # Refreshes that overlap (the refresh buttons of several pages)
-        # are all answered by the one probe that finishes after they
+        # are all answered by the one probe that starts after they
         # asked: none probes again behind it, so a popup's action waits
-        # for one probe, not for one each.
+        # for one probe, not for one each.  They all ask while a reading
+        # holds the apps.
         self.write_brave_key()
         before = sidebar_panels.apps_reply()
         _brave_config().unlink()
@@ -926,8 +967,10 @@ class TestAppsStatus(_StoreTestCase):
             threading.Thread(target=_refresh_apps_together, args=(gate, replies))
             for _ in range(4)
         ]
-        for caller in callers:
-            caller.start()
+        with sidebar_panels._apps_lock:
+            for caller in callers:
+                caller.start()
+            time.sleep(0.3)
         for caller in callers:
             caller.join()
         cron_agent.save_jobs([
@@ -954,6 +997,21 @@ class TestAppsStatus(_StoreTestCase):
             {"chats": ["C1"], "error": ""},
         )
 
+    def test_a_refresh_is_not_answered_by_a_probe_that_started_before_it(self) -> None:
+        # A poll's probe is under way when a sign-in changes (a sync of
+        # KISS Connect wrote or removed it) and the page asks again: the
+        # probe read the sign-ins before the change, so the refresh
+        # probes again and shows it.
+        self.write_brave_key()
+        _expire_apps_cache()
+        poll = threading.Thread(target=sidebar_panels.apps_status)
+        poll.start()
+        time.sleep(0.1)
+        _brave_config().unlink()
+        reply = sidebar_panels.apps_reply(refresh=True)
+        poll.join()
+        self.assertIs({a["name"]: a for a in reply["apps"]}["brave"]["authenticated"], False)
+
     def test_a_probe_that_fails_keeps_the_apps_and_is_shared_too(self) -> None:
         # No interpreter starts from this PYTHONHOME, so the subprocess
         # of the probe (and of a disconnect) dies before it prints
@@ -972,8 +1030,10 @@ class TestAppsStatus(_StoreTestCase):
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv("PYTHONHOME", os.devnull)
             started = time.monotonic()
-            for caller in callers:
-                caller.start()
+            with sidebar_panels._apps_lock:
+                for caller in callers:
+                    caller.start()
+                time.sleep(0.3)
             for caller in callers:
                 caller.join()
             probed_at = sidebar_panels._apps_attempted_at

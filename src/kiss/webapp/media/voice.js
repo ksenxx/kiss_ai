@@ -598,9 +598,11 @@
 
   /**
    * Whether the composer may take the words of an utterance spoken into
-   * the conversation `owner`, which it is made to show first.
+   * the conversation `owner`, which it is made to show first, unless
+   * the screen must stay as it is (`kept`: another text box of the
+   * page is dictated into, see "Dictation" below).
    */
-  function composerTakes(owner) {
+  function composerTakes(owner, kept) {
     // tableak-coverage:start
     // The user switched tasks while speaking: the words belong to the
     // conversation that was on screen when the utterance began, and that
@@ -608,6 +610,12 @@
     // instead of typing it into a stranger's conversation.
     if (!ownerStands(owner)) return false;
     // tableak-coverage:end
+    // Another text box is dictated into: the chat is not brought back
+    // over what is on screen in its place (a file, or the page of that
+    // text box; main.js flags the body), and the words are dropped.
+    if (kept && document.body.classList.contains('content-tab-open')) {
+      return false;
+    }
     // The composer read and written by the caller must be this
     // conversation's.  While a file is on screen the composer is hidden,
     // so main.js brings the chat the file screen stands for
@@ -631,7 +639,7 @@
     if (!keepFlash) flash(null);
     const spoken = text.trim();
     if (!spoken) return;
-    let translated = spoken;
+    let message = spoken;
     if (
       typeof speaker === 'number' &&
       isFinite(speaker) &&
@@ -639,7 +647,7 @@
       Math.floor(speaker) === speaker
     ) {
       const lang = typeof language === 'string' ? language.trim() : '';
-      translated = lang
+      message = lang
         ? 'Speaker #' +
           speaker +
           ' says in the language ' +
@@ -655,13 +663,13 @@
     // An answer to a pending question is always submitted: the agent is
     // waiting on it.
     if (!autoSubmit && !answeringQuestion()) {
-      insertAtCursor(spoken);
+      insertAtCursor(inp, spoken);
       return;
     }
     if (!inp.value) {
-      inp.value = translated;
+      inp.value = message;
     } else {
-      inp.value = inp.value + ' ' + translated;
+      inp.value = inp.value + ' ' + message;
     }
     inp.dispatchEvent(new Event('input', {bubbles: true}));
     try {
@@ -673,29 +681,37 @@
     speakWorkingOnIt();
   }
 
-  function insertAtCursor(text) {
-    const current = inp.value;
+  /**
+   * Type `text` where the cursor of the text box `input` is.  The text
+   * box gets the focus, unless the focus must stay where it is (`kept`:
+   * another text box of the page is dictated into, see "Dictation"
+   * below).
+   */
+  function insertAtCursor(input, text, kept) {
+    const current = input.value;
     const start =
-      typeof inp.selectionStart === 'number'
-        ? inp.selectionStart
+      typeof input.selectionStart === 'number'
+        ? input.selectionStart
         : current.length;
     const end =
-      typeof inp.selectionEnd === 'number' ? inp.selectionEnd : current.length;
+      typeof input.selectionEnd === 'number'
+        ? input.selectionEnd
+        : current.length;
     const before = current.slice(0, start);
     const after = current.slice(end);
     const leadPad = before.length === 0 || /\s$/.test(before) ? '' : ' ';
     const trailPad = after.length === 0 || /^\s/.test(after) ? '' : ' ';
     const injected = leadPad + text + trailPad;
-    inp.value = before + injected + after;
+    input.value = before + injected + after;
     // Restore the caret before notifying listeners: assigning `value` parks
     // the selection at the end, and main.js reads `selectionStart` inside its
     // synchronous `input` handler to decide whether to request a completion.
     const caret = start + leadPad.length + text.length;
     try {
-      inp.focus();
-      inp.setSelectionRange(caret, caret);
+      if (!kept) input.focus();
+      input.setSelectionRange(caret, caret);
     } catch (_e) {}
-    inp.dispatchEvent(new Event('input', {bubbles: true}));
+    input.dispatchEvent(new Event('input', {bubbles: true}));
   }
 
   function speakWorkingOnIt() {
@@ -834,7 +850,7 @@
       wakeSamples: wakeSamples,
       // Every capture starts from heardWake, i.e. both recognizers heard
       // the word; the server needs this to accept a non-English
-      // transcript that lost the word in translation.
+      // transcript whose wake word is written in another script.
       wakeAgreed: true,
       // The daemon echoes the tag on the transcript (see retireRound).
       round: done.round.id,
@@ -1528,16 +1544,18 @@
   }
 
   // dictation-coverage:start
-  // Dictation: the composer's mic (#dictate-btn).
+  // Dictation: the mic of a text box, the composer's (#dictate-btn) or
+  // that of a text box the page has of its own (window.KissDictation).
   //
   // While the mic is on, what the user says is typed at the cursor of
-  // the text box, in English.  No wake word is involved: an utterance
+  // the text box, in the language it is said in.  No wake word is
+  // involved: an utterance
   // starts with the first loud block of audio and ends like the speech
   // after a wake word does (CAPTURE_END_SILENCE_MS of silence, or
   // CAPTURE_MAX_MS of speech).  Its audio goes to the daemon in the same
   // `voiceTranscribe` command, marked `dictation` instead of carrying the
-  // wake word's fields, and the answer is its English transcript.
-  // Nothing is ever submitted.
+  // wake word's fields, and the answer is its transcript, the words as
+  // they were said.  Nothing is ever submitted.
   //
   // The daemon also gets the audio while the utterance is recorded
   // (`voiceStream`): it starts on the transcript before the utterance is
@@ -1547,7 +1565,8 @@
   // Dictation and the voice trigger never listen together, or the same
   // words would be typed twice: the mic pauses a trigger that is on and
   // turns it on again when dictation ends, and turning the trigger on
-  // ends dictation.
+  // ends dictation.  One text box is dictated into at a time: the mic
+  // of another takes the microphone.
 
   // An utterance takes the audio heard just before its first loud block
   // along: the start of a word is often too soft to count as loud.
@@ -1563,50 +1582,114 @@
   // How long a transcript may take before its round is given up.
   const DICTATION_REPLY_TIMEOUT_MS = 60000;
 
-  // What the dictation that is on holds, null while the mic is off: the
-  // microphone and its audio graph (`stream`, `context`, `source`,
-  // `processor`, each null until the start has it), the ring of the
-  // audio heard before an utterance (`leadIn`) and the utterance being
-  // recorded (`utterance`, or null).  A start in flight keeps the object
-  // it began with and stands down once this is another: the mic was
-  // toggled since.
+  /** How tall main.js lets the composer's text box get, in pixels. */
+  function composerMaxHeight() {
+    return window.innerHeight / 2;
+  }
+
+  /** The conversation on screen: what the composer shows. */
+  function composerOwner() {
+    return currentOwner() || UNSCOPED;
+  }
+
+  /**
+   * The composer has one place for what is said into it, whichever
+   * conversation it is said to: its mic stays on from one conversation
+   * to the next and tells of the transcript of every utterance, and
+   * the words made out so far are those of one utterance at a time.
+   */
+  function composerPlace() {
+    return 'composer';
+  }
+
+  // A text box that is dictated into, as `{button, input, preview,
+  // maxHeight, owner, place, stands, takes}`: its mic `button`,
+  // painted here; the `input` the words are typed into; the `preview`
+  // that shows the words made out so far, which lies over the input in
+  // the element that holds both; `maxHeight()`, how tall the input may
+  // get; `owner()`, what the box shows now, which an utterance is
+  // spoken to; `place(owner)`, the place in the box of what is said to
+  // `owner`: the box keeps the words made out so far apart for each
+  // place, those of one utterance at a time, and its button tells of
+  // the transcripts awaited for the place of what it shows now;
+  // `stands(owner)`, whether the box shows that now: the words made
+  // out of what was said to it are seen in the box then;
+  // `takes(owner, kept)`, whether the words spoken to it may be typed
+  // now, where `kept` says that the screen must stay as it is for them
+  // (another text box is dictated into; the composer has its
+  // conversation brought back first otherwise).  This is the composer;
+  // the page hands its other text boxes in likewise.
+  const COMPOSER_BOX = {
+    button: dictateBtn,
+    input: inp,
+    preview: document.getElementById('dictation-preview'),
+    maxHeight: composerMaxHeight,
+    owner: composerOwner,
+    place: composerPlace,
+    stands: ownerStands,
+    takes: composerTakes,
+  };
+
+  // What the dictation that is on holds, null while no mic is on: the
+  // text box that is dictated into (`box`), the microphone and its audio
+  // graph (`stream`, `context`, `source`, `processor`, each null until
+  // the start has it), the ring of the audio heard before an utterance
+  // (`leadIn`) and the utterance being recorded (`utterance`, or null).
+  // A start in flight keeps the object it began with and stands down
+  // once this is another: a mic was toggled since.
   let dictation = null;
-  // Why dictation failed, in plain language, until it is turned on again.
+  // Why dictation failed, in plain language, and the text box whose mic
+  // says so, as `{box, text}`, until a mic is turned on again; null
+  // otherwise.
   let dictationError = null;
   // The utterances awaiting their transcript, oldest first, as `{id,
-  // owner, timer}`: the tag the daemon echoes, the conversation that was
-  // on screen when the utterance began (see `rounds`) and the timer that
+  // owner, box, timer}`: the tag the daemon echoes, what the text box
+  // `box` showed when the utterance began (for the composer, the
+  // conversation that was on screen: see `rounds`) and the timer that
   // gives the round up.  They outlive the mic: what was said before it
   // was turned off is still typed.
   const dictationRounds = [];
-  // The words made out so far of an utterance whose transcript is not
-  // typed yet, as `{round, owner, text}`, or null.
-  let preview = null;
-  const previewOverlay = document.getElementById('dictation-preview');
+  // The words made out so far of the utterances whose transcript is not
+  // typed yet, as `{box, place, round, owner, text}`: the words the
+  // daemon told last of an utterance said into the text box `box` to
+  // `owner`, whatever was on screen then.  A box has one such for each
+  // of its places (`box.place(owner)`): words that come take the place
+  // of those kept there.
+  const previews = [];
+  // The timers that lay the words kept for a text box out again, by
+  // text box: a box no words are kept for has none.
+  const previewTimers = new Map();
   // The box changes under the words shown (other text, another caret),
-  // so they are laid out again this often, and at once when the box is
-  // given to another conversation (see the `kiss-tab-restored` listener).
+  // so they are laid out again this often, and at once when the box
+  // shows something else: the composer when it is given to another
+  // conversation (see the `kiss-tab-restored` listener), a text box of
+  // the page's own when the page says so (KissDictation.paint).
   const PREVIEW_REFRESH_MS = 120;
-  let previewTimer = null;
 
   /**
-   * Show the words of `preview` dimmed after the text of the box, where
-   * their transcript will be typed, or none: they are not part of the
-   * text.  Words spoken to a conversation that is not on screen are not
-   * shown, nor are words that would be typed in the middle of the text,
-   * over what follows them.
+   * Show the words kept for what the text box `box` shows now (see
+   * `previews`) dimmed after its text, where their transcript will be
+   * typed, or none: they are not part of the text.  Words spoken to
+   * what the box does not show now (a conversation that is not on
+   * screen) are not shown, nor are words that would be typed in the
+   * middle of the text, over what follows them.
    */
-  function renderPreview() {
-    clearTimeout(previewTimer);
-    previewTimer =
-      preview === null ? null : setTimeout(renderPreview, PREVIEW_REFRESH_MS);
-    const composer = previewOverlay.parentElement;
-    const caret = inp.selectionStart;
-    const shown =
-      preview !== null &&
-      ownerStands(preview.owner) &&
-      !inp.value.slice(caret).trim();
-    previewOverlay.textContent = '';
+  function renderPreview(box) {
+    clearTimeout(previewTimers.get(box));
+    previewTimers.delete(box);
+    if (previews.some(entry => entry.box === box)) {
+      previewTimers.set(
+        box,
+        setTimeout(renderPreview, PREVIEW_REFRESH_MS, box),
+      );
+    }
+    const kept = previews.find(
+      entry => entry.box === box && box.stands(entry.owner),
+    );
+    const composer = box.preview.parentElement;
+    const caret = box.input.selectionStart;
+    const shown = kept !== undefined && !box.input.value.slice(caret).trim();
+    box.preview.textContent = '';
     composer.classList.toggle('dictating', shown);
     if (!shown) {
       composer.style.minHeight = '';
@@ -1614,72 +1697,131 @@
     }
     // The overlay's own text is invisible: it puts the words where a
     // word typed at the caret would start (see insertAtCursor).
-    const before = inp.value.slice(0, caret);
+    const before = box.input.value.slice(0, caret);
     const words = document.createElement('span');
     words.className = 'dictation-words';
-    words.textContent = preview.text;
-    previewOverlay.append(
+    words.textContent = kept.text;
+    box.preview.append(
       before && !/\s$/.test(before) ? before + ' ' : before,
       words,
     );
     // Room for the words, up to the height the text box may have.  The
-    // text box itself keeps the height main.js gives it for its text.
+    // text box itself keeps the height its page gives it for its text.
     composer.style.minHeight =
-      Math.min(previewOverlay.scrollHeight, window.innerHeight / 2) + 'px';
-    previewOverlay.scrollTop = inp.scrollTop;
-  }
-
-  /** Forget the words shown for the utterance tagged `id`, if any are. */
-  function dropPreview(id) {
-    if (preview === null || preview.round !== id) return;
-    preview = null;
-    renderPreview();
+      Math.min(box.preview.scrollHeight, box.maxHeight()) + 'px';
+    box.preview.scrollTop = box.input.scrollTop;
   }
 
   /**
-   * The conversation the utterance tagged `id` is spoken to, while it is
-   * recorded or its transcript awaited; null for any other tag.
+   * Keep `text` as the words made out so far of the utterance tagged
+   * `id`, which `said` holds (see utteranceTagged): they take the
+   * place of the words kept in their place of its text box, which is
+   * shown as it is then.
    */
-  function utteranceOwner(id) {
-    const said = dictation && dictation.utterance;
-    if (said && said.round === id) return said.owner;
-    const round = dictationRounds.find(r => r.id === id);
-    return round ? round.owner : null;
+  function keepPreview(said, id, text) {
+    const box = said.box;
+    const place = box.place(said.owner);
+    const at = previews.findIndex(
+      entry => entry.box === box && entry.place === place,
+    );
+    if (at !== -1) previews.splice(at, 1);
+    previews.push({box, place, round: id, owner: said.owner, text});
+    renderPreview(box);
   }
 
-  /** Paint the mic button from what dictation is doing. */
-  function renderDictation() {
-    const on = dictation !== null;
+  /**
+   * Forget the words kept of the utterance tagged `id`, which was said
+   * into the text box `box`, if any are.
+   */
+  function dropPreview(box, id) {
+    const at = previews.findIndex(entry => entry.round === id);
+    if (at === -1) return;
+    previews.splice(at, 1);
+    renderPreview(box);
+  }
+
+  /**
+   * What holds the text box and the owner the utterance tagged `id` is
+   * spoken to (`box`, `owner`): the utterance while it is recorded, its
+   * round while its transcript is awaited; null for any other tag.
+   */
+  function utteranceTagged(id) {
+    const said = dictation && dictation.utterance;
+    if (said && said.round === id) return said;
+    return dictationRounds.find(r => r.id === id) || null;
+  }
+
+  /** Whether the mic that is on is that of the text box `box`. */
+  function dictatesInto(box) {
+    return dictation !== null && dictation.box === box;
+  }
+
+  /**
+   * Paint the mic button of the text box `box` from what dictation is
+   * doing there and what the box shows now.
+   */
+  function paintMic(box) {
+    const on = dictatesInto(box);
     const listening = on && dictation.processor !== null;
     const hearing = listening && dictation.utterance !== null;
+    const failed = dictationError !== null && dictationError.box === box;
     let tip =
-      'Dictate: speak and your words are typed at the cursor, in English';
-    if (dictationError) {
-      tip = 'Dictation error: ' + dictationError;
+      'Dictate: speak and your words are typed at the cursor, in the ' +
+      'language you speak';
+    if (failed) {
+      tip = 'Dictation error: ' + dictationError.text;
     } else if (listening) {
       tip =
-        'Dictation on: your words are typed at the cursor, in English ' +
-        '(click to turn off)';
+        'Dictation on: your words are typed at the cursor, in the ' +
+        'language you speak (click to turn off)';
     } else if (on) {
       tip = 'Dictation: starting ...';
     }
-    dictateBtn.classList.toggle('dictate-loading', on && !listening);
-    dictateBtn.classList.toggle('active', listening);
-    dictateBtn.classList.toggle('dictate-hearing', hearing);
-    dictateBtn.classList.toggle(
+    const button = box.button;
+    const place = box.place(box.owner());
+    button.classList.toggle('dictate-loading', on && !listening);
+    button.classList.toggle('active', listening);
+    button.classList.toggle('dictate-hearing', hearing);
+    button.classList.toggle(
       'dictate-transcribing',
-      !hearing && dictationRounds.length > 0,
+      !hearing &&
+        dictationRounds.some(
+          round => round.box === box && box.place(round.owner) === place,
+        ),
     );
-    dictateBtn.classList.toggle('dictate-error', dictationError !== null);
-    dictateBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    dictateBtn.setAttribute('data-tooltip', tip);
+    button.classList.toggle('dictate-error', failed);
+    button.setAttribute('aria-pressed', on ? 'true' : 'false');
+    button.setAttribute('data-tooltip', tip);
+  }
+
+  /**
+   * Dictation changed what the mic of the text box `box` does: paint
+   * its button and tell the page (`kiss-dictation`, which bubbles from
+   * the button).
+   */
+  function renderDictation(box) {
+    paintMic(box);
+    box.button.dispatchEvent(
+      new CustomEvent('kiss-dictation', {bubbles: true}),
+    );
+  }
+
+  /**
+   * Paint the text box `box` from what it shows now: its mic button
+   * and the words seen in it.  The page calls this for a box it has
+   * made and whenever a box shows something else (another owner,
+   * another text), and is told nothing of it.
+   */
+  function paintBox(box) {
+    paintMic(box);
+    renderPreview(box);
   }
 
   /** Give the dictation round `round` up: no transcript came in time. */
   function expireDictationRound(round) {
     dictationRounds.splice(dictationRounds.indexOf(round), 1);
-    dropPreview(round.id);
-    renderDictation();
+    dropPreview(round.box, round.id);
+    renderDictation(round.box);
   }
 
   /**
@@ -1692,8 +1834,8 @@
     if (at === -1) return null;
     const round = dictationRounds.splice(at, 1)[0];
     clearTimeout(round.timer);
-    dropPreview(id);
-    renderDictation();
+    dropPreview(round.box, id);
+    renderDictation(round.box);
     return round;
   }
 
@@ -1722,7 +1864,12 @@
     held.utterance = null;
     if (said.loudMs >= DICTATION_MIN_SPEECH_MS) {
       // The tag its audio was streamed under (see streamUtterance).
-      const round = {id: said.round, owner: said.owner, timer: null};
+      const round = {
+        id: said.round,
+        owner: said.owner,
+        box: held.box,
+        timer: null,
+      };
       round.timer = setTimeout(
         expireDictationRound,
         DICTATION_REPLY_TIMEOUT_MS,
@@ -1739,7 +1886,7 @@
         round: round.id,
       });
     }
-    renderDictation();
+    renderDictation(held.box);
   }
 
   /** Take one block of microphone audio for the dictation `held`. */
@@ -1751,10 +1898,12 @@
         rememberAudio(held.leadIn, samples, rate, blockMs);
         return;
       }
-      // What feedCapture keeps of a capture, with the conversation the
-      // words are spoken to and how much of the audio is loud.
+      // What feedCapture keeps of a capture, with the text box the
+      // words are spoken to, what it shows (for the composer, the
+      // conversation on screen) and how much of the audio is loud.
       held.utterance = {
-        owner: currentOwner() || UNSCOPED,
+        box: held.box,
+        owner: held.box.owner(),
         chunks: takeAudio(held.leadIn),
         sinceWakeMs: 0,
         elapsedMs: 0,
@@ -1766,7 +1915,7 @@
         round: null,
         sent: 0,
       };
-      renderDictation();
+      renderDictation(held.box);
     }
     const said = held.utterance;
     if (loud) said.loudMs += blockMs;
@@ -1779,16 +1928,16 @@
   }
 
   /**
-   * Turn the mic off.  What was being said is still sent for its
-   * transcript, and a voice trigger that dictation paused is turned on
-   * again.
+   * Turn the mic that is on off.  What was being said is still sent for
+   * its transcript, and a voice trigger that dictation paused is turned
+   * on again.
    */
   function stopDictation() {
     const held = dictation;
     dictation = null;
     if (held.utterance) endUtterance(held);
     releaseAudio(held.processor, held.source, held.stream, held.context);
-    renderDictation();
+    renderDictation(held.box);
     if (wakePaused) {
       wakePaused = false;
       setEnabled(true);
@@ -1802,13 +1951,16 @@
    */
   function failDictation(held, err) {
     if (dictation !== held) return;
-    dictationError = describeVoiceError(err, 'dictation');
-    notifyUser(DICTATION_NOTIFICATION_ID, 'error', dictationError);
+    dictationError = {
+      box: held.box,
+      text: describeVoiceError(err, 'dictation'),
+    };
+    notifyUser(DICTATION_NOTIFICATION_ID, 'error', dictationError.text);
     stopDictation();
   }
 
-  /** Turn the mic on. */
-  function startDictation() {
+  /** Turn the mic of the text box `box` on; no mic is on. */
+  function startDictation(box) {
     if (enabled) {
       // The voice trigger gives the microphone up the way it does when
       // it is turned off (the capture under way and the transcripts
@@ -1818,6 +1970,7 @@
       setEnabled(false);
     }
     const held = {
+      box: box,
       stream: null,
       context: null,
       source: null,
@@ -1825,9 +1978,12 @@
       leadIn: {entries: [], ms: 0, keepMs: DICTATION_LEAD_IN_MS},
       utterance: null,
     };
+    const failed = dictationError;
     dictation = held;
     dictationError = null;
-    renderDictation();
+    // The mic that said why dictation failed says so no more.
+    if (failed !== null) renderDictation(failed.box);
+    renderDictation(box);
     // The microphone is asked for within the click.  A browser that has
     // no microphone to ask for throws here, which fails this start the
     // way a refusal does.
@@ -1860,19 +2016,61 @@
         held.source.connect(held.processor);
         held.processor.connect(held.context.destination);
         notifyUser(DICTATION_NOTIFICATION_ID, null, null);
-        renderDictation();
+        renderDictation(box);
       })
       .catch(err => failDictation(held, err));
   }
 
-  dictateBtn.addEventListener('click', () => {
+  /**
+   * The mic of the text box `box` was pressed: it is turned off when it
+   * is on, and on otherwise, which takes the microphone from the text
+   * box that is dictated into.
+   */
+  function toggleDictation(box) {
+    const on = dictatesInto(box);
     if (dictation) stopDictation();
-    else startDictation();
-  });
+    if (!on) startDictation(box);
+  }
 
-  // main.js has put another conversation's draft into the box: words
-  // said to the one that left must not be seen in it for a moment.
-  window.addEventListener('kiss-tab-restored', renderPreview);
+  dictateBtn.addEventListener('click', () => toggleDictation(COMPOSER_BOX));
+
+  // main.js has put another conversation's draft into the composer:
+  // words said to the one that left must not be seen in it for a moment.
+  window.addEventListener('kiss-tab-restored', () =>
+    renderPreview(COMPOSER_BOX),
+  );
+
+  /**
+   * Whether the browser gives this page a microphone to ask for: a page
+   * that is not served securely has no `navigator.mediaDevices`.  The
+   * page asks before it gives a text box of its own a mic; the
+   * composer's mic is always there, and says why it cannot listen when
+   * it is pressed.
+   */
+  function canDictate() {
+    const devices = navigator.mediaDevices;
+    return Boolean(devices && devices.getUserMedia);
+  }
+
+  // Dictation for the text boxes the page has of its own (the composers
+  // of the user chat): each is handed in as COMPOSER_BOX is made.
+  window.KissDictation = {
+    /** Whether this browser has a microphone to dictate with. */
+    available: canDictate,
+    /**
+     * Paint the text box `box`, which is new or shows something else
+     * now: its mic button and the words seen in it (see paintBox).
+     */
+    paint: paintBox,
+    /** The mic of the text box `box` was pressed (see toggleDictation). */
+    toggle: toggleDictation,
+    /** Turn the mic of the text box `box` off, if it is the one on. */
+    stop(box) {
+      if (dictatesInto(box)) stopDictation();
+    },
+    /** Whether the mic of the text box `box` is on. */
+    on: dictatesInto,
+  };
 
   btn.addEventListener('click', () => {
     if (dictation) {
@@ -1920,21 +2118,26 @@
       typeof msg.text === 'string' &&
       typeof msg.round === 'number'
     ) {
-      const owner = utteranceOwner(msg.round);
-      if (owner) {
-        preview = {round: msg.round, owner: owner, text: msg.text};
-        renderPreview();
-      }
+      const said = utteranceTagged(msg.round);
+      // The words are kept for their text box whatever it shows now,
+      // and seen there while it shows what they are said to.
+      if (said) keepPreview(said, msg.round, msg.text);
       return;
     }
     if (msg.type === 'voiceSpeech' && typeof msg.text === 'string') {
       const dictated = takeDictationRound(msg.round);
       if (dictated) {
-        // The words of a dictated utterance go into the text box of the
-        // conversation they were spoken to, where the cursor is, and
-        // are left there for the user.
+        // The words of a dictated utterance go into the text box they
+        // were spoken to while it shows what it did then (the composer:
+        // the conversation they were spoken to), where the cursor is,
+        // and are left there for the user.
         const spoken = msg.text.trim();
-        if (spoken && composerTakes(dictated.owner)) insertAtCursor(spoken);
+        // While another text box is dictated into, nothing on screen
+        // changes for words that come late, nor does the focus.
+        const kept = dictation !== null && dictation.box !== dictated.box;
+        if (spoken && dictated.box.takes(dictated.owner, kept)) {
+          insertAtCursor(dictated.box.input, spoken, kept);
+        }
         return;
       }
       // dictation-coverage:end
@@ -1960,8 +2163,9 @@
    */
   function reopenMicrophone() {
     if (dictation) {
+      const box = dictation.box;
       stopDictation();
-      startDictation();
+      startDictation(box);
     } else if (enabled) {
       // A start still in flight (`busy`) stands down on the new
       // generation, and its settle handler starts the pipeline again.

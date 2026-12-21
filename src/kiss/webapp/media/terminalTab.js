@@ -118,10 +118,10 @@
   // terminal sits on the chat canvas colour.  The fallbacks are the
   // dark palette's values.
   function themeFromPage() {
-    const bg = cssVar('--theme-editor-background', '#0b0b0b');
+    const bg = cssVar('--theme-editor-background', '#0b0f14');
     const fg =
       cssVar('--theme-terminal-foreground', '') ||
-      cssVar('--theme-editor-foreground', '#f0efec');
+      cssVar('--theme-editor-foreground', '#e7edf3');
     const ansi = name => cssVar('--theme-terminal-ansi' + name, '');
     const theme = {
       background: bg,
@@ -362,6 +362,17 @@
     view.data = function (text) {
       if (term) term.write(text);
       else pending.push(text);
+    };
+
+    // What is dropped on the terminal (the path of a file or a folder,
+    // media/main.js) is typed into the shell as a paste is: xterm
+    // brackets it where the shell asked for that, so nothing in it
+    // runs by itself.  Not into a shell that has ended, nor before
+    // there is a terminal to type into.
+    view.paste = function (text) {
+      if (!term || view.exited) return;
+      term.paste(text);
+      term.focus();
     };
 
     view.opened = function (ev) {

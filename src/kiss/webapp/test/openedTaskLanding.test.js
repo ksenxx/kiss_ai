@@ -140,9 +140,10 @@ function activeLabel(win) {
   return label.textContent;
 }
 
+/** The panel of the tab's own task (a neighbour's is in its container). */
 function taskPanel(O) {
-  const panel = O.querySelector('.task-panel');
-  assert.ok(panel, 'the transcript starts with its task panel');
+  const panel = O.querySelector(':scope > .task-panel');
+  assert.ok(panel, 'the transcript holds the panel of its own task');
   return panel;
 }
 
@@ -359,9 +360,9 @@ function testHistoryClickOnSplicedTaskLandsOnIt() {
   O.dispatchEvent(new win.Event('scroll'));
   clickHistoryRow(win, 41, 'Older task');
   assert.strictEqual(
-    older.getBoundingClientRect().top,
+    older.firstElementChild.getBoundingClientRect().top,
     0,
-    'the spliced-in task starts at the top of the viewport',
+    "the spliced-in task's panel starts at the top of the viewport",
   );
   win.close();
   console.log('  ok - a history click on a spliced-in task lands on it');

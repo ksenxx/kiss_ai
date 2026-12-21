@@ -31,6 +31,7 @@ from kiss.agents.sorcar import persistence as th
 from kiss.core.user_config import save_config
 from kiss.core.utils import unlink_waiting_for_holders
 from kiss.server import sidebar_panels
+from kiss.server.commands import BUDGET_NOT_A_BUDGET, BUDGET_NOT_RUNNING
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
@@ -558,7 +559,7 @@ class TestMachineHistory(MachineHistoryCase):
     async def test_the_tags_of_a_machine_task_are_read_and_edited_on_that_machine(self) -> None:
         """``getTaskTags`` / ``setTaskTags`` stamped ``machine`` reach that machine's row.
 
-        The Task Info panel's Tags row of a tab bound to a machine.  No
+        The Task Info line's Tags row of a tab bound to a machine.  No
         answer may reach the page as a ``notice`` (:meth:`_next`).
         """
         remote_db = sqlite3.connect(self.remote.home / "history.db")
@@ -609,6 +610,39 @@ class TestMachineHistory(MachineHistoryCase):
         self.assertEqual((reply["taskId"], reply["machine"]), (ID_SHARED, "nobody"))
         self.assertIn("nobody", reply["error"])
         self.assertNotIn("tags", reply, "the page keeps its row for an answer without tags")
+
+    async def test_the_budget_of_a_machine_task_is_changed_on_that_machine(self) -> None:
+        """``setTaskBudget`` stamped ``machine`` is answered by that machine's daemon.
+
+        The Task Info line's Max budget row of a tab bound to a machine.
+        No agent runs the task on the machine here, so its daemon's
+        answer is its refusal: that answer reaches the page, stamped
+        ``machine``, and never as a ``notice`` (:meth:`_next`).  So does
+        this daemon's, given for a machine that is not registered or is down.
+        """
+        change = {"type": "setTaskBudget", "taskId": ID_SHARED, "machine": "box"}
+        for budget, error in ((7.5, BUDGET_NOT_RUNNING), (0, BUDGET_NOT_A_BUDGET)):
+            reply = await self._write({**change, "maxBudget": budget}, "taskBudget")
+            self.assertEqual(
+                (reply["taskId"], reply["maxBudget"], reply["error"], reply["machine"]),
+                (ID_SHARED, None, error, "box"),
+            )
+            self.assertNotIn("generation", reply, "the link's generation is not the page's")
+
+        reply = await self._write({**change, "maxBudget": 7.5, "machine": "nobody"}, "taskBudget")
+        self.assertEqual(
+            (reply["taskId"], reply["maxBudget"], reply["machine"]), (ID_SHARED, None, "nobody"),
+        )
+        self.assertIn("nobody", reply["error"])
+
+        # The machine's daemon is down: the answer is this daemon's, within the wait of
+        # :meth:`_next` for a frame.
+        self.remote.stop()
+        reply = await self._write({**change, "maxBudget": 7.5}, "taskBudget")
+        self.assertEqual(
+            (reply["taskId"], reply["maxBudget"], reply["machine"]), (ID_SHARED, None, "box"),
+        )
+        self.assertIn("box", reply["error"])
 
     async def test_a_dead_machine_hides_nothing_local(self) -> None:
         """A machine down before it ever answered lists nothing; the local rows stay."""

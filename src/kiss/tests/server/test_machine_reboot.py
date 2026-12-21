@@ -515,15 +515,21 @@ class TestReboot(IsolatedAsyncioTestCase):
         await _marked(daemons[host].home / MARKER, 1)
 
     async def test_a_link_that_is_not_the_owners_cannot_reboot_the_machine(self) -> None:
-        """A command another daemon forwards for one of its guests is refused; its owner's runs."""
+        """A command another daemon forwards for one of its guests is refused; its owner's runs.
+
+        The machine's settings let that guest sign in, which a daemon of one user does not
+        read: the restart is what is refused, as the owner's alone.
+        """
+        address = "guest@example.org"
         box = await asyncio.to_thread(
             start_remote_daemon, Path(self.tmpdir) / "box-home", password="pw-box",
+            config={"allowed_users": [address]},
         )
         self.addCleanup(box.stop)
         await self._add("box", box, "pw-box")
         link = mach.link_for(mach.load_machines()[0])
         ask = {"type": "machineAction", "action": "reboot", "name": ""}
-        guest = {"user": "guest@example.org", "tabUser": "guest@example.org"}
+        guest = {"user": address, "tabUser": address}
         refused = await asyncio.to_thread(link.request, {**ask, **guest}, "machines", errors=True)
         self.assertEqual(refused["error"], users.OWNER_ONLY)
         accepted = await asyncio.to_thread(link.request, ask, "machines", errors=True)

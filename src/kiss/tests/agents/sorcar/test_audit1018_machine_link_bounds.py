@@ -117,6 +117,9 @@ def test_turn_wait_and_handshake_are_bounded_by_the_timeouts(black_hole: mach.Ma
     with pytest.raises(mach.MachineError, match="is busy: no pong within 0.5s"):
         link.request({"type": "ping"}, "pong", timeout=0.5)
     assert time.monotonic() - started < 2.0
+    # A command that has no reply to name is named itself.
+    with pytest.raises(mach.MachineError, match="is busy: recordFileUsage not sent within 0.5s"):
+        link.request({"type": "recordFileUsage"}, "", timeout=0.5)
     # A busy link is not a down machine: no back-off was started.
     assert link._health.retry_at == 0.0
     slow.join(mach.REQUEST_TIMEOUT + 10)

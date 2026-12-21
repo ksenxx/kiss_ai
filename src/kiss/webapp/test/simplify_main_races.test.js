@@ -186,10 +186,16 @@ async function openDirtyTab(ctx) {
       conflict: true,
       error: 'changed on disk',
     });
-    const toast = win.document.querySelector(
-      '[data-notification-id^="file-save-conflict-"]',
+    const asked = win.document.querySelector(
+      '.inline-question[data-question-id^="file-save-conflict-"]',
     );
-    h.click(win, h.toastButton(toast, 'Reload from disk'));
+    assert.ok(
+      asked.previousElementSibling.classList.contains('content-save-bar') &&
+        asked.parentNode.classList.contains('content-tab-view'),
+      "the conflict is asked in the file's own view, under its Save bar",
+    );
+    assert.strictEqual(h.all(win, '.kiss-notification').length, 0);
+    h.click(win, h.questionButton(asked, 'Reload from disk'));
     assert.strictEqual(
       h.ofType(posted, 'openFile').length,
       1,

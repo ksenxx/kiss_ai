@@ -8,10 +8,10 @@
 
 Four panes stand side by side in the window: the history panel, the
 chat, the content pane (there while a file, browser or terminal tab is
-open) and the task-info panel.
+open) and the side panel.
 
 * The panes never overlap and together they fill the window, whatever
-  its width and their order.  A file opens beside the task-info panel,
+  its width and their order.  A file opens beside the side panel,
   which stays where it is and in use.  In a window too narrow for what
   the panes want, the other panes give room back and the chat keeps its
   least width.
@@ -26,15 +26,15 @@ open) and the task-info panel.
   order.  Every pane keeps its width through a move.  The order
   survives a reload.
 * A window widened across 900px has its panes in place from the first
-  frame: the side panels, drawers in the narrower window, do not slide
-  into their columns across their neighbours.
+  frame: the history panel and the side panel, drawers in the narrower
+  window, do not slide into their columns across their neighbours.
 * The machine drop-down (this machine's name until a pick is made)
-  leads a breadcrumb at the top left of the chat: the body colour at
-  the medium weight, from the chat column's left edge, a ">" between
-  it and the working directory.  Each name's down chevron follows it
-  directly, however long the other entries of its list are.  With a
-  file open the strip stays over the chat and ends at the same height
-  as the content pane's tab row.
+  leads a breadcrumb in the strip along the bottom edge of the window:
+  the body colour at the medium weight, from the window's left edge, a
+  ">" between it and the working directory.  Each name's down chevron
+  follows it directly, however long the other entries of its list are.
+  With a file open the strip stays under every pane, and the chat's
+  first row ends at the same height as the content pane's tab row.
 
 Every test drives a REAL headless Chromium (Playwright) against a REAL
 :class:`RemoteAccessServer` over ``wss://`` whose work dir is a REAL
@@ -229,15 +229,15 @@ def test_the_panes_fill_the_window_side_by_side(browser, harness, width):
     context, page, _ = _open_page(browser, harness, width=width)
     try:
         # No file open: no content pane, nor its tab row, handle and
-        # grip.  The chat has what the two side panels, a fifth of the
-        # window each, leave.
+        # grip.  The chat has what the history panel and the side panel,
+        # a fifth of the window each, leave.
         for part in ("#content-tab-area", "#content-tab-bar", "#pane-resizer", _grip("content")):
             assert page.locator(part).is_hidden(), part
         alone = _pane_widths(page, ["sidebar", "chat", "meta"])
         assert alone["sidebar"] == alone["meta"] == round(width / 5)
 
-        # A file opens between the chat and the task-info panel, in half
-        # of what the side panels leave, and they keep their widths.
+        # A file opens between the chat and the side panel, in half of
+        # what the two panels leave, and they keep their widths.
         _open_file(page)
         both = _pane_widths(page, _DEFAULT_ORDER)
         assert both["sidebar"] == both["meta"] == alone["sidebar"]
@@ -248,7 +248,7 @@ def test_the_panes_fill_the_window_side_by_side(browser, harness, width):
         area = _rect(page, "#content-tab-area")
         assert (tabs["left"], tabs["right"]) == (area["left"], area["right"])
         assert tabs["bottom"] == pytest.approx(area["top"], abs=1)
-        # The task-info panel is in use beside the file: its Explorer
+        # The side panel is in use beside the file: its Explorer
         # opens a second one.
         _explorer_row(page, "README.md").click()
         page.wait_for_selector(_VIEW + ".content-html-frame", timeout=30000)
@@ -369,7 +369,7 @@ def test_a_grip_drag_moves_its_pane_and_the_order_survives_a_reload(browser, har
         _open_file(page)
         first = _pane_widths(page, _DEFAULT_ORDER)
 
-        # The task-info panel, dragged by its grip, trades places with a
+        # The side panel, dragged by its grip, trades places with a
         # pane as the pointer passes that pane's middle: here it is past
         # the middle of the content pane and not of the chat.  The grip
         # shows that it is held, and the drag selects no text.
@@ -388,7 +388,7 @@ def test_a_grip_drag_moves_its_pane_and_the_order_survives_a_reload(browser, har
         assert page.evaluate("getSelection().toString()") == ""
         moved = ["meta", "sidebar", "chat", "content"]
         assert _pane_widths(page, moved) == first
-        assert page.evaluate(_SAID_JS) == "Task info panel: place 1 of 4"
+        assert page.evaluate(_SAID_JS) == "Side panel: place 1 of 4"
         assert page.evaluate(_STORED_JS)[0] == ",".join(moved)
 
         # Escape gives a drag up: the panes go back, and letting the
@@ -414,7 +414,7 @@ def test_a_grip_drag_moves_its_pane_and_the_order_survives_a_reload(browser, har
 
         # A pane that moves keeps its width, and so does every other.
         # The history panel gives the chat 200px by its handle.  The
-        # content pane had half of what the side panels left before
+        # content pane had half of what the two panels left before
         # that, and is as wide through a drag that is given up, a move
         # by the keys and its way back, and the double click on a grip
         # that puts the panes back in their first order.
@@ -468,8 +468,8 @@ _RECORD_FRAMES_JS = (
 }"""
 )
 
-# Whether the two side panels, drawers in a window under 900px, have
-# slid out of it.
+# Whether the history panel and the side panel, drawers in a window
+# under 900px, have slid out of it.
 _DRAWERS_SHUT_JS = """() => {
   const box = id => document.getElementById(id).getBoundingClientRect();
   return box('sidebar').right < 0.5 && box('meta-panel').left > innerWidth - 0.5;
@@ -486,8 +486,8 @@ def test_a_window_widened_to_the_desktop_layout_has_its_panes_in_place_at_once(b
         order = ["chat", "sidebar", "content", "meta"]
         assert _pane_widths(page, order) == first
 
-        # Under 900px the two side panels are drawers, shut: each has
-        # slid out of the window on its side.
+        # Under 900px the history panel and the side panel are drawers,
+        # shut: each has slid out of the window on its side.
         page.set_viewport_size({"width": 899, "height": 900})
         page.wait_for_function(_DRAWERS_SHUT_JS, timeout=15000)
 
@@ -606,10 +606,10 @@ def test_the_arrow_keys_move_a_pane_by_its_grip_and_size_it_by_its_handle(browse
 # machine's and measures both drop-downs in the same task (the daemon's
 # next `machines` reply repaints the list): how far the right end of
 # each drop-down, where its down chevron sits, is from the end of the
-# name shown, and what of the header a click on the name and on the
-# chevron lands on.
+# name shown, and the drop-down whose button a click on the name and on
+# the chevron lands on.
 _CHEVRONS_JS = """() => {
-  const header = document.getElementById('chat-header');
+  const strip = document.getElementById('bottom-strip');
   const machines = document.getElementById('chat-machine');
   window.dispatchEvent(new MessageEvent('message', {data: {
     type: 'machines', checkedAt: 1, machines: [
@@ -617,15 +617,20 @@ _CHEVRONS_JS = """() => {
       {name: 'a-machine-with-a-very-long-registered-name-indeed', status: 'reachable'},
     ]}}));
   const measure = id => {
-    const box = document.getElementById(id + '-wrap').getBoundingClientRect();
-    const label = document.getElementById(id).previousElementSibling;
+    const wrap = document.getElementById(id + '-wrap');
+    const box = wrap.getBoundingClientRect();
+    const label = wrap.querySelector('.strip-select-label');
     const text = document.createRange();
     text.selectNodeContents(label);
     // The name ends where its text does, or where the label cuts it.
     const end = Math.min(
       text.getBoundingClientRect().right, label.getBoundingClientRect().right);
     const y = (box.top + box.bottom) / 2;
-    const hit = x => document.elementsFromPoint(x, y).find(el => header.contains(el)).id;
+    const hit = x => {
+      const button = document.elementsFromPoint(x, y).find(el => strip.contains(el))
+        .closest('.strip-select-btn');
+      return button ? button.parentNode.id : '';
+    };
     return {gap: box.right - end, hits: [hit((box.left + end) / 2), hit(box.right - 3)]};
   };
   return {listed: machines.options.length,
@@ -636,14 +641,14 @@ _CHEVRONS_JS = """() => {
 def _assert_chevrons_follow_the_names(chevrons: dict) -> None:
     """Check a ``_CHEVRONS_JS`` measurement: each down chevron follows its
     name directly, however long the other entries of the list are, and a
-    click on the name or on the chevron lands on the native drop-down."""
+    click on the name or on the chevron lands on the drop-down's button."""
     assert chevrons["listed"] == 2, chevrons
     for which in ("machine", "workdir"):
         assert 0 < chevrons[which]["gap"] <= 16, chevrons
-        assert chevrons[which]["hits"] == ["chat-" + which] * 2, chevrons
+        assert chevrons[which]["hits"] == [f"chat-{which}-wrap"] * 2, chevrons
 
 
-def test_machine_name_leads_a_breadcrumb_at_the_top_left_of_the_chat(browser, harness):
+def test_machine_name_leads_a_breadcrumb_along_the_bottom_edge_of_the_window(browser, harness):
     context, page, _ = _open_page(browser, harness)
     try:
         page.wait_for_function(
@@ -652,8 +657,8 @@ def test_machine_name_leads_a_breadcrumb_at_the_top_left_of_the_chat(browser, ha
         )
         # The drop-down's selected entry (its inner_text would be every
         # option, registered machines included), the same daemon-stamped
-        # name as the (hidden) status-bar span and as the Task Info
-        # panel's Machine row (an unbound tab runs on this daemon).
+        # name as the (hidden) status-bar span and as the Machine row of
+        # the Task Info line (an unbound tab runs on this daemon).
         name = page.locator("#chat-machine").evaluate(
             "el => el.options[el.selectedIndex].textContent"
         )
@@ -665,16 +670,15 @@ def test_machine_name_leads_a_breadcrumb_at_the_top_left_of_the_chat(browser, ha
         )
         style = page.evaluate(
             """() => {
-              const el = document.getElementById('chat-machine').previousElementSibling;
+              const el = document.querySelector('#chat-machine-wrap .strip-select-label');
               const cs = getComputedStyle(el);
               const probe = document.createElement('span');
               probe.style.color = 'var(--fg)';
+              probe.style.paddingLeft = 'var(--space-3)';
               document.body.appendChild(probe);
               const fg = getComputedStyle(probe).color;
+              const column = parseFloat(getComputedStyle(probe).paddingLeft);
               probe.remove();
-              const out = document.getElementById('output');
-              const column = out.getBoundingClientRect().left
-                + parseFloat(getComputedStyle(out).paddingLeft);
               return {shown: el.textContent, color: cs.color, fg,
                       weight: cs.fontWeight, column};
             }"""
@@ -684,90 +688,108 @@ def test_machine_name_leads_a_breadcrumb_at_the_top_left_of_the_chat(browser, ha
         assert style["shown"] == name
         assert style["color"] == style["fg"]
         assert style["weight"] == "500"
-        # The header strip ("machine > directory") sits at the top of the
-        # chat pane: above the transcript and as wide as it, the app's
-        # icon (the page's own favicon, loaded) at the transcript's own
-        # left edge, the machine name right after it, left of the ">",
-        # and the directory right of it.
-        header = _rect(page, "#chat-header")
-        output = _rect(page, "#output")
-        assert header["bottom"] <= output["top"] + 1
-        mid_header = header["left"] + header["width"] / 2
-        mid_output = output["left"] + output["width"] / 2
-        assert mid_header == pytest.approx(mid_output, abs=2)
+        # The strip ("machine > directory") lies along the bottom edge of
+        # the window: under the composer and as wide as the window, the
+        # app's icon (the page's own favicon, loaded) one step of the
+        # page's spacing in from the window's left edge, the machine
+        # name right after it, left of the ">", and the directory right
+        # of it.
+        strip = _rect(page, "#bottom-strip")
+        window = page.evaluate("[innerWidth, innerHeight]")
+        assert _rect(page, "#input-area")["bottom"] <= strip["top"] + 1
+        assert [strip["left"], strip["right"], strip["bottom"]] == [0, *window]
         assert page.evaluate(
             """() => {
-              const icon = document.getElementById('chat-header-icon');
+              const icon = document.getElementById('bottom-strip-icon');
               const favicon = document.querySelector('link[rel="icon"][type="image/png"]');
               return icon.complete && icon.naturalWidth > 0 && icon.src === favicon.href;
             }"""
         )
-        icon = _rect(page, "#chat-header-icon")
+        icon = _rect(page, "#bottom-strip-icon")
         assert icon["left"] == pytest.approx(style["column"], abs=1)
         assert icon["width"] == pytest.approx(icon["height"], abs=0.5)
-        machine = _rect(page, "#chat-machine")
+        machine = _rect(page, "#chat-machine-wrap .strip-select-btn")
         assert icon["right"] < machine["left"] <= icon["right"] + 8
-        sep = _rect(page, "#chat-header-sep")
-        workdir = _rect(page, "#chat-workdir")
-        assert page.locator("#chat-header-sep").inner_text() == ">"
+        sep = _rect(page, "#bottom-strip-sep")
+        workdir = _rect(page, "#chat-workdir-wrap .strip-select-btn")
+        assert page.locator("#bottom-strip-sep").inner_text() == ">"
         assert machine["right"] <= sep["left"] + 1 <= workdir["left"]
         assert page.locator("#chat-workdir").input_value() == str(harness.work_dir)
         _assert_chevrons_follow_the_names(page.evaluate(_CHEVRONS_JS))
-        # With a file open the strip stays over the chat, not the pane.
+        # With a file open the strip stays where it is, under the chat
+        # and under the pane: the content area ends where it begins.
         _open_file(page)
-        header = _rect(page, "#chat-header")
-        output = _rect(page, "#output")
-        assert header["right"] <= output["right"] + 1
-        assert header["left"] + header["width"] / 2 == pytest.approx(
-            output["left"] + output["width"] / 2, abs=2,
-        )
+        assert _rect(page, "#bottom-strip") == strip
+        assert _rect(page, "#content-tab-area")["bottom"] == pytest.approx(strip["top"], abs=1)
     finally:
         context.close()
 
 
-_BORDER_JS = """sel => {
+# The border on *side* ("Top" or "Bottom") of an element: width, style, colour.
+_BORDER_JS = """([sel, side]) => {
   const cs = getComputedStyle(document.querySelector(sel));
-  return [cs.borderBottomWidth, cs.borderBottomStyle, cs.borderBottomColor];
+  return ['Width', 'Style', 'Color'].map(part => cs['border' + side + part]);
+}"""
+
+# The children of #app that are on screen in the chat's column at the
+# height of the content pane's tab row, each by its id or first class.
+_BESIDE_CONTENT_TABS_JS = """() => {
+  const row = document.getElementById('content-tab-bar').getBoundingClientRect();
+  const chat = document.getElementById('output').getBoundingClientRect();
+  return [...document.querySelectorAll('#app > *')].filter(el => {
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0
+      && box.left < chat.right && box.right > chat.left
+      && box.top < row.bottom && box.bottom > row.top;
+  }).map(el => el.id || el.classList[0]);
 }"""
 
 
-def test_machine_name_is_parted_from_the_chat_by_the_same_hairline_as_the_tab_rows(
-    browser, harness
-):
-    """The strip ends in the 1px border every other boundary of the page
-    uses, and with a file open that hairline runs on from the content
-    tab row's: both rows end at the same height."""
+def test_strip_is_parted_from_the_panes_by_the_same_hairline_as_the_tab_rows(browser, harness):
+    """The strip begins with the 1px border every other boundary of the
+    page uses, the one the content pane's tab row ends in.  With a file
+    open nothing of the strip stands beside that tab row: the chat's
+    first row has the row's height, and the transcript starts where the
+    row ends."""
     context, page, _ = _open_page(browser, harness)
     try:
         page.wait_for_function(
             "document.getElementById('chat-machine').textContent.length > 0",
             timeout=15000,
         )
-        border = page.evaluate(_BORDER_JS, "#chat-header")
+        border = page.evaluate(_BORDER_JS, ["#bottom-strip", "Top"])
         assert border[0] == "1px" and border[1] == "solid"
         # The chat alone: the hairline is the only thing between the
-        # name and the transcript.
-        header = _rect(page, "#chat-header")
-        output = _rect(page, "#output")
-        assert header["bottom"] == pytest.approx(output["top"], abs=1)
+        # composer and the names.
+        strip = _rect(page, "#bottom-strip")
+        machine = _rect(page, "#chat-machine-wrap .strip-select-btn")
+        assert _rect(page, "#input-area")["bottom"] == pytest.approx(strip["top"], abs=1)
+        assert machine["top"] == pytest.approx(strip["top"] + 1, abs=0.5)
 
         _open_file(page)
-        assert page.evaluate(_BORDER_JS, "#content-tab-bar") == border
-        header = _rect(page, "#chat-header")
+        assert page.evaluate(_BORDER_JS, ["#content-tab-bar", "Bottom"]) == border
+        # The chat's first row begins and ends with the tab row beside
+        # it, under the row of the grips.  It holds the button that
+        # makes the chat fill the window and no name (the chat's own
+        # tab row would stand there too; a chat without sub-agents
+        # shows none).
         tabs = _rect(page, "#content-tab-bar")
-        assert header["top"] == pytest.approx(tabs["top"], abs=1)
-        assert header["bottom"] == pytest.approx(tabs["bottom"], abs=1)
-        # The strip is a one-line drop-down (no list box) showing this
-        # machine's name on one line that still ellipsizes: the row
-        # stays exactly as tall as the tab row beside it.
+        assert _rect(page, _grip("chat"))["bottom"] == pytest.approx(tabs["top"], abs=1)
+        assert _rect(page, "#output")["top"] == pytest.approx(tabs["bottom"], abs=1)
+        assert page.evaluate(_BESIDE_CONTENT_TABS_JS) == ["kiss-expand-btn"]
+        # The machine drop-down holds one pick (no list box) and its
+        # button shows this machine's name on one line that still
+        # ellipsizes: the strip is as tall as it was without the file.
+        assert _rect(page, "#bottom-strip") == strip
         select = page.evaluate(
             """() => {
               const el = document.getElementById('chat-machine');
-              const cs = getComputedStyle(el.previousElementSibling);
+              const shown = el.parentNode.querySelector('.strip-select-label');
+              const cs = getComputedStyle(shown);
               return {tag: el.tagName, multiple: el.multiple, size: el.size,
                       value: el.value,
                       label: el.options[el.selectedIndex].text,
-                      shown: el.previousElementSibling.textContent,
+                      shown: shown.textContent,
                       whiteSpace: cs.whiteSpace, overflow: cs.textOverflow};
             }"""
         )

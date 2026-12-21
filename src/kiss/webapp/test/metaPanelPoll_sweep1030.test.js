@@ -5,10 +5,11 @@
 //
 // End-to-end (jsdom) test for the task-update poll of the desktop remote
 // page (media/main.js): every getTaskUpdate may run the daemon's paid
-// update agent, so the poll runs only while the task-info panel is on
-// screen.  On the desktop page the panel is a pane of its own beside
-// the chat and the content pane: a file opened in the content pane
-// leaves it on screen, and the poll goes on at its pace, without an
+// update agent, so without compact mode the poll runs only while the
+// Task Info line of the running task stands open in the chat.  The
+// side panel docked beside the chat asks for nothing.  On the desktop
+// page a file opens in the content pane, beside the chat: the open
+// line stays on screen, and the poll goes on at its pace, without an
 // extra poll for the open.
 
 'use strict';
@@ -21,6 +22,7 @@ const {
   fakeIntervals,
   fakeMatchMedia,
   ofType,
+  click,
 } = require('./simplify2_harness');
 
 const POLL_MS = 5000;
@@ -39,7 +41,25 @@ function testThePollGoesOnBesideAnOpenFile() {
   const polls = () => ofType(posted, 'getTaskUpdate').length;
   send(win, {type: 'configData', config: {work_dir: '/cfg/dir'}, apiKeys: {}});
   send(win, {type: 'status', running: true});
-  assert.ok(polls() > 0, 'a running task on the desktop page polls');
+  send(win, {type: 'setTaskText', text: 'write the report'});
+  send(win, {type: 'clear', chat_id: 'chat-1'});
+  const line = win.document.getElementById('task-info');
+  const lineOpen = () =>
+    line.parentNode.id === 'output' && !line.classList.contains('collapsed');
+  assert.strictEqual(
+    line.parentNode.id,
+    'output',
+    'the running task has its Task Info line in the chat',
+  );
+  clock.tick(POLL_MS);
+  assert.strictEqual(
+    polls(),
+    0,
+    'the docked side panel polls nothing while the line is folded',
+  );
+  click(win, line.querySelector('.tc-h'));
+  assert.ok(lineOpen(), 'a click on its header opens the line');
+  assert.strictEqual(polls(), 1, 'the open line of a running task polls');
   const before = polls();
   send(win, {
     type: 'fileContent',
@@ -51,9 +71,10 @@ function testThePollGoesOnBesideAnOpenFile() {
     win.document.body.classList.contains('content-pane-open'),
     'the file is shown in the content pane',
   );
+  assert.ok(lineOpen(), 'the open line stays in the chat beside the file');
   assert.strictEqual(polls(), before, 'the open itself polls nothing');
   clock.tick(POLL_MS);
-  assert.strictEqual(polls(), before + 1, 'the panel is on screen: polled');
+  assert.strictEqual(polls(), before + 1, 'the line is on screen: polled');
   clock.tick(POLL_MS * 2);
   assert.strictEqual(polls(), before + 3, 'and polled at the same pace');
   win.close();

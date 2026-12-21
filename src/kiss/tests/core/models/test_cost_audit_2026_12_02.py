@@ -87,6 +87,10 @@ _HEALTHCARE = [
     ("gpt-6.2-sol-healthcare", 2.0, 10.0, 0.10),
     ("gpt-6-astra-healthcare", 10.0, 50.0, 1.00),
     ("gpt-6.1-sol-healthcare", 2.0, 10.0, 0.10),
+    # Rows the page has had since the 2026-12-18 refresh.
+    ("gpt-6.3-astra-healthcare", 8.0, 40.0, 0.40),
+    ("gpt-6.1-terra-healthcare", 1.0, 5.0, 0.05),
+    ("gpt-6-luna-healthcare", 0.10, 0.50, 0.01),
 ]
 
 

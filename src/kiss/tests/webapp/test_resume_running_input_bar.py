@@ -121,7 +121,7 @@ class TestStartTimerRendersImmediately:
         )
 
     def test_start_timer_sets_running_color(self) -> None:
-        """--running-fg, the clay of every running indicator, is the
+        """--running-fg, the cyan of every running indicator, is the
         'running' colour of the status-text label (the timer rests in
         --dim once the task ends)."""
         body = _extract_function_body(_read_main_js(), "startTimer")

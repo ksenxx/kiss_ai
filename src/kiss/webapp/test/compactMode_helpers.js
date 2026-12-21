@@ -3,9 +3,10 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// Helpers shared by the compact mode suites (compactMode*.test.js): a
-// chat page booted on its own clock, the events of a running task and
-// of a question the agent asks, and how the transcript on screen reads.
+// Helpers shared by the compact mode suites (compactMode*.test.js) and
+// the suite of the lines of the chat (chatLines.test.js): a chat page
+// booted on its own clock, the events of a running task and of a
+// question the agent asks, and how the transcript on screen reads.
 
 'use strict';
 
@@ -31,7 +32,8 @@ const NOON = new Date(2026, 0, 15, 12, 0, 0).getTime();
 
 /**
  * Boot the chat page at NOON on its own clock.  `opts.stored` is the
- * setting this browser kept ('on' / 'off'); `opts.url: null` opens a
+ * setting this browser kept ('on' / 'off'; `null`: none, a new
+ * browser; left out: 'off'); `opts.url: null` opens a
  * browser whose localStorage throws; `opts.layout` is the layout the
  * window's width gives the page ('mobile': under 900px wide, or
  * 'desktop'), which `page.widen(desktop)` changes; a page given none
@@ -39,18 +41,32 @@ const NOON = new Date(2026, 0, 15, 12, 0, 0).getTime();
  * Date.now() returns; `page.clock.tick(ms)` fires its intervals.
  * Animation frames run at once, unless `opts.frames` is 'queued':
  * then `page.frames.run()` runs the ones pending, as a browser does
- * before its next paint.
+ * before its next paint.  `opts.sourceUrl` names the page script for
+ * the coverage gate of the suite (default: the compact mode gate's);
+ * `opts.before(win)` runs before the page scripts, for a browser API
+ * the suite stands in for.
  */
 function makePage(opts) {
-  const {stored, url, frames, layout} = opts || {};
+  const {
+    stored,
+    url,
+    frames,
+    layout,
+    sourceUrl = 'compactmode-main.js',
+    before,
+  } = opts || {};
   let clock;
   let raf;
   let widen;
   const {win, posted} = makeChatPage({
     url,
-    sourceUrl: 'compactmode-main.js',
+    // A suite reads without the mode unless it says what was stored;
+    // `stored: null` is a new browser, which has the mode on.
+    compactMode: stored === undefined ? 'off' : null,
+    sourceUrl,
     extraScripts: ['marked.min.js'],
     beforeScripts(w) {
+      if (before) before(w);
       clock = fakeIntervals(w);
       if (frames === 'queued') raf = queueRaf(w);
       else stubRaf(w);
@@ -90,6 +106,26 @@ function startTask(page, tabId) {
   send(page.win, {type: 'setTaskText', text: 'do something', tabId: id});
   send(page.win, {type: 'clear', tabId: id, chat_id: 'chat-' + id});
   send(page.win, {type: 'prompt', text: 'do something', tabId: id});
+}
+
+/** End the task: its result and the terminal event. */
+function finishTask(page) {
+  send(page.win, {
+    type: 'result',
+    summary: '<p>done</p>',
+    success: true,
+    tabId: page.tabId,
+  });
+  send(page.win, {type: 'task_done', tabId: page.tabId});
+  send(page.win, {type: 'status', running: false, tabId: page.tabId});
+}
+
+/** Let *ms* (whole seconds) pass on the page's clock, timers included. */
+function advance(page, ms) {
+  for (let t = 0; t < ms; t += 1000) {
+    page.now += 1000;
+    page.clock.tick(1000);
+  }
 }
 
 /** One complete Read tool call of `f<n>.txt` (its call and its result). */
@@ -159,22 +195,96 @@ function timeline(page) {
   return page.O.querySelector(':scope > .compact-timeline');
 }
 
+/** The Artifacts line of the transcript on screen, or null. */
+function artifacts(page) {
+  return page.O.querySelector(':scope > .compact-artifacts');
+}
+
+/**
+ * The Task Info line of the tab's own task where the transcript on
+ * screen shows it, or null.
+ */
+function taskInfo(page) {
+  return page.O.querySelector(':scope > #task-info');
+}
+
+/** What a line of the chat is: its id, else its own class. */
+function lineName(el) {
+  return el.id ? '#' + el.id : '.' + el.classList[1];
+}
+
+/**
+ * The pictures the tool calls of the tab's own task made, as the
+ * transcript on screen holds them, oldest first: the pictures of a
+ * tool result, not the ones a message was sent with nor those of
+ * another task of the thread.
+ */
+function pictures(page) {
+  return Array.from(
+    page.O.querySelectorAll('.tr-images > .tr-img-box > .tr-img'),
+  ).filter(img => !img.closest('.sent-files, .adjacent-task'));
+}
+
+/** Whether the task of the chat tab on screen runs. */
+function running(page) {
+  const api = page.win._testApi;
+  return api.openTabs().find(t => t.id === api.getActiveTabId()).isRunning;
+}
+
 /**
  * The parts of the transcript on screen that are in sight, but the
- * Timeline line: it stands right before the Live card whenever the
- * card is there, and only then, which is checked here.  The tests of
- * the line itself end compactMode.test.js.
+ * lines of the chat.  Where those stand is checked here.  With the
+ * Live card: the Task Info line, the Timeline line and, only in a
+ * transcript whose task has made a picture, the Artifacts line, in
+ * that order, right before the card.  Without the card: the Task
+ * Info line right after the task's Trajectory panel, or after the
+ * task's text in a transcript without one (none while a file is
+ * shown in the place of the chat); a task that is over has the
+ * Timeline line after it and, if it made a picture, the Artifacts
+ * line, and a task that runs has neither.  The tests of the lines
+ * themselves are in chatLines.test.js and at the end of
+ * compactMode.test.js.
  */
 function inSight(page) {
-  const line = timeline(page);
-  assert.strictEqual(
-    line ? line.nextElementSibling : null,
-    page.O.querySelector(':scope > #compact-live'),
-    'the Timeline line stands right before the Live card, and only with it',
-  );
-  return Array.from(page.O.children).filter(
-    el => el !== line && !outOfSight(page, el),
-  );
+  const kids = Array.from(page.O.children);
+  const lines = kids.filter(el => el.classList.contains('chat-line'));
+  const card = kids.indexOf(page.O.querySelector(':scope > #compact-live'));
+  const want = ['#task-info', '.compact-timeline'];
+  if (pictures(page).length) want.push('.compact-artifacts');
+  if (card >= 0) {
+    assert.deepStrictEqual(
+      lines.map(lineName),
+      want,
+      'the Task Info and Timeline lines stand with the Live card, and ' +
+        'the Artifacts line once the task has made a picture',
+    );
+    assert.deepStrictEqual(
+      lines.map(el => kids.indexOf(el)),
+      want.map((_, i) => card - want.length + i),
+      'the lines stand right before the Live card, in that order',
+    );
+  } else {
+    const anchor =
+      page.O.querySelector(':scope > .trajectory') ||
+      page.O.querySelector(':scope > .task-panel');
+    const shown =
+      !!anchor &&
+      !page.win.document.body.classList.contains('content-tab-open');
+    let stand = [];
+    if (shown) stand = running(page) ? ['#task-info'] : want;
+    assert.deepStrictEqual(
+      lines.map(lineName),
+      stand,
+      'without the Live card the Task Info line stands alone while the ' +
+        'task runs, and before the other lines once it is over',
+    );
+    assert.deepStrictEqual(
+      lines.map(el => kids.indexOf(el)),
+      stand.map((_, i) => kids.indexOf(anchor) + 1 + i),
+      "the lines follow the task's Trajectory panel or its text, in that order",
+    );
+  }
+  return kids.filter(el => !lines.includes(el) && !outOfSight(page, el));
 }
 
 /** What is in sight of the transcript on screen, row by row. */
@@ -216,6 +326,8 @@ module.exports = {
   MIN,
   makePage,
   startTask,
+  finishTask,
+  advance,
   tool,
   askCall,
   ask,
@@ -224,6 +336,9 @@ module.exports = {
   row,
   outOfSight,
   timeline,
+  artifacts,
+  taskInfo,
+  pictures,
   inSight,
   sight,
   shape,

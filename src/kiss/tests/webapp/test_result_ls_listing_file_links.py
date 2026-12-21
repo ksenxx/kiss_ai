@@ -31,7 +31,7 @@ import json
 import pytest
 from playwright.sync_api import sync_playwright
 
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.conftest import compact_mode_off, goto_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
@@ -56,6 +56,7 @@ def _open_page(browser, harness):
     being visible and ``_testApi`` reporting an active chat.
     """
     context = browser.new_context(ignore_https_errors=True)
+    compact_mode_off(context)
     page = context.new_page()
     sent_frames: list[dict] = []
 

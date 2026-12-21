@@ -127,6 +127,9 @@ def test_tick_records_every_due_job_whose_thread_cannot_start(tmp_path: Path) ->
         assert stored["last_summary"].startswith("could not start: RuntimeError:"), stored
         assert stored["last_run_at"] is not None
         assert stored["enabled"] is True
+        # The outcome is stamped, and names no task of the daemon.
+        assert stored["last_finished_at"] >= stored["last_run_at"]
+        assert stored["last_task_id"] == ""
     # The occurrences were consumed: the job runs again at its next time.
     assert all(_stored(job_id)["next_run_at"] > time.time() for job_id in (first, second))
     assert not (tmp_path / "cron" / "runs").exists()

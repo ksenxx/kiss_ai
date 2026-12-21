@@ -23,7 +23,7 @@
 //
 // The four functional jsdom suites are run in turn and their coverage
 // is added up: test/chatFolderRule.test.js (the folder),
-// test/chatWorkDirSelect.test.js (the chat header's folder drop-down),
+// test/chatWorkDirSelect.test.js (the bottom strip's folder drop-down),
 // test/chatModelRule.test.js (the model) and
 // test/chatSharedPicks.test.js (the picks as the daemon keeps them).
 

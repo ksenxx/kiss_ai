@@ -17,16 +17,62 @@
 // reply replaces or keeps it), a relabel while page one is in flight
 // leaves the flight alone (its reply renders with the labels), and
 // page one of the plain view is written back for the next load.
+//
+// The page kept is its user's own.  A browser's storage outlives a
+// sign-in, and several people may sign in to one machine from one
+// browser: the page one is kept with a tag of the sign-in it was
+// listed for (the remote password or session token the daemon let the
+// page's connection in with, never a copy of it, and not what another
+// tab has stored since), painted for that sign-in alone and dropped
+// when that sign-in is over.  The rows on screen are that sign-in's
+// as well, painted from the kept page or listed by the daemon: they
+// go when it ends, when the daemon refuses it and when the page is
+// let in with another.  Those tests run on the real transport, whose
+// sign-in and `daemonStatus` they depend on.
 
 const assert = require('assert');
 const {makePage, send, fakeMatchMedia, ofType} = require('./simplify2_harness');
 const {
   machineSession: session,
+  groupedSession,
   lastGetHistory,
   rowTitles,
 } = require('./history_helpers');
+const {PAPER, press} = require('./historyProjects_helpers');
+const {
+  newDom,
+  loadPageScripts,
+  readShimJs,
+  installFakeWebSocket,
+  waitForSocket,
+  unlock,
+  frames,
+  settle,
+} = require('./transport_page_helpers');
 
 const CACHE_KEY = 'sorcar-history-page1';
+// Where media/transport.js keeps what the daemon last let this browser
+// in with: the owner's remote password or a user's session token.
+const SIGN_IN_KEY = 'sorcar-remote-pwd';
+
+// The password view the daemon builds into chat.html, as far as the
+// transport uses it.
+const AUTH_MODAL = `<div id="auth-modal" style="display:none;">
+  <input id="auth-modal-input" type="password">
+  <div id="auth-modal-error" role="alert"></div>
+  <button id="auth-modal-ok"></button>
+  <button id="auth-modal-cancel"></button>
+</div>`;
+
+const ALICES = [session(5, 'alice plan'), session(6, 'alice notes')];
+const ALICES_ROWS = ['alice notes', 'alice plan'];
+const BOBS = [session(7, 'bob draft')];
+// Two tasks of one chat: the list shows them in the chat's panel,
+// whose title can be retyped, or under the project the chat is in.
+const ALICES_CHAT = [
+  groupedSession('c1', 11, 2000),
+  groupedSession('c1', 10, 1000),
+];
 
 const CACHED = [session(1, 'old local'), session(2, 'old box task', 'box')];
 const FRESH = [session(3, 'new local'), session(4, 'new box task', 'box')];
@@ -289,11 +335,371 @@ function testARelabelDuringTheFlightDoesNotDiscardTheReply() {
   console.log('  ok - a relabel during the flight does not discard the reply');
 }
 
-testCachedRowsPaintBeforeTheFirstReply();
-testTheDaemonsNameReachesTheCachedRows();
-testAReplyEqualToTheCacheKeepsTheRows();
-testTheFirstRequestAsksForAsManyRowsAsTheLastVisitHeld();
-testNothingIsPaintedWithoutACacheOrOverAFilteredView();
-testACacheIsNotPaintedOverRowsOrIntoAFilteredView();
-testARelabelDuringTheFlightDoesNotDiscardTheReply();
-console.log('historyCachedPageOne: all tests passed');
+/**
+ * A desktop-width page on the real transport (media/transport.js over
+ * a fake WebSocket) of a browser that keeps `stored` (leftBy): its
+ * socket is open and its `auth` frame is out.
+ */
+async function openRemotePage(stored) {
+  const win = newDom({placeholders: {AUTH_MODAL}});
+  const sockets = [];
+  installFakeWebSocket(win, sockets);
+  fakeMatchMedia(win, true);
+  Object.keys(stored).forEach(key => {
+    win.localStorage.setItem(key, stored[key]);
+  });
+  win.eval(readShimJs());
+  loadPageScripts(win);
+  await waitForSocket(sockets, 1);
+  sockets[0].onopen();
+  return {win, sockets};
+}
+
+/** The daemon's frame `msg`, as the page's socket `sock` receives it. */
+function say(sock, msg) {
+  sock.onmessage({data: JSON.stringify(msg)});
+}
+
+/**
+ * The daemon asks who is there, `credential` is typed (or handed in
+ * by a sign-in), and the daemon lets the page in; `asked()` runs
+ * while the password view waits.
+ */
+async function signIn(win, sock, credential, asked) {
+  say(sock, {type: 'auth_required'});
+  await settle();
+  if (asked) asked();
+  await unlock(win.document, credential);
+  say(sock, {type: 'auth_ok'});
+  say(sock, {type: 'pong'});
+}
+
+/** The daemon answers the page's last request with `sessions` as page one. */
+function list(sock, sessions) {
+  const asked = frames(sock).filter(f => f.type === 'getHistory');
+  say(sock, reply(asked[asked.length - 1].generation, sessions));
+}
+
+/**
+ * A page of a browser new to the machine on which `credential` signed
+ * in and was listed `sessions`; `meanwhile(win)` runs between the two.
+ */
+async function signedInPage(credential, sessions, meanwhile) {
+  const page = await openRemotePage({});
+  await signIn(page.win, page.sockets[0], credential);
+  if (meanwhile) meanwhile(page.win);
+  list(page.sockets[0], sessions);
+  return page;
+}
+
+/**
+ * A page that the sign-in the browser has `stored` opens, and that
+ * the daemon lets in and lists `sessions` only after another tab of
+ * the browser signed `other` in: the list is the first sign-in's,
+ * which its request carries.
+ */
+async function pageLetInAfterAnotherSignIn(stored, other, sessions) {
+  const page = await openRemotePage({[SIGN_IN_KEY]: stored});
+  const sock = page.sockets[0];
+  page.win.localStorage.setItem(SIGN_IN_KEY, other);
+  say(sock, {type: 'auth_ok'});
+  say(sock, {type: 'pong'});
+  const asked = frames(sock).find(f => f.type === 'getHistory');
+  assert.strictEqual(asked.password, stored);
+  list(sock, sessions);
+  return page;
+}
+
+/**
+ * The daemon ends the session of the page on `sock` (a sign-out, a
+ * user taken off the list): its last frame, as for a wrong password,
+ * and the socket closes.
+ */
+function endSession(sock) {
+  say(sock, {type: 'error', code: 'auth_failed', text: 'Wrong password.'});
+  sock.close();
+}
+
+/**
+ * The browser is back on line: `page` opens its next socket at once,
+ * whose `auth` frame is out with what the browser holds by now.
+ */
+function nextSocket(page) {
+  const {win, sockets} = page;
+  const before = sockets.length;
+  win.dispatchEvent(new win.Event('online'));
+  assert.strictEqual(sockets.length, before + 1, 'a new socket');
+  sockets[before].onopen();
+  return sockets[before];
+}
+
+/** The socket of `page` drops, and its next one is open (nextSocket). */
+function reconnect(page) {
+  page.sockets[page.sockets.length - 1].close();
+  return nextSocket(page);
+}
+
+/** What the browser keeps of `page` for its next one; `page` is closed. */
+function leftBy(page) {
+  const {localStorage} = page.win;
+  const left = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    left[localStorage.key(i)] = localStorage.getItem(localStorage.key(i));
+  }
+  page.win.close();
+  return left;
+}
+
+async function testTheCachedPageIsPaintedForItsOwnSignInAlone() {
+  const left = leftBy(await signedInPage('token-alice', ALICES));
+  assert.strictEqual(left[SIGN_IN_KEY], 'token-alice');
+  assert.ok(
+    !left[CACHE_KEY].includes('token-alice'),
+    'the page one is kept without a copy of the credential',
+  );
+  // Her next page paints her rows before the daemon said anything,
+  // and keeps them once it let her in.
+  const again = await openRemotePage(left);
+  assert.deepStrictEqual(rowTitles(again.win), ALICES_ROWS);
+  say(again.sockets[0], {type: 'auth_ok'});
+  assert.deepStrictEqual(rowTitles(again.win), ALICES_ROWS);
+  again.win.close();
+  // A page of that browser paints none of them, and drops them, when
+  // another user is signed in, or nobody; when the page one names no
+  // sign-in though one is stored (an older page kept it, which did
+  // not say whose it was); and when it landed on her page after
+  // another tab had signed Bob in, were it before the daemon let her
+  // page in: it is hers, whatever the browser holds by then.
+  const signedOut = Object.assign({}, left);
+  delete signedOut[SIGN_IN_KEY];
+  const others = {
+    'another user': Object.assign({}, left, {[SIGN_IN_KEY]: 'token-bob'}),
+    nobody: signedOut,
+    'an unnamed page one': {
+      [SIGN_IN_KEY]: 'token-bob',
+      [CACHE_KEY]: JSON.stringify({sessions: ALICES, machineLabels: {}}),
+    },
+    'a page one that landed late': leftBy(
+      await signedInPage('token-alice', ALICES, win => {
+        win.localStorage.setItem(SIGN_IN_KEY, 'token-bob');
+      }),
+    ),
+    'a page one of a page let in late': leftBy(
+      await pageLetInAfterAnotherSignIn('token-alice', 'token-bob', ALICES),
+    ),
+  };
+  for (const who of Object.keys(others)) {
+    const {win} = await openRemotePage(others[who]);
+    assert.deepStrictEqual(rowTitles(win), [], who);
+    assert.strictEqual(win.localStorage.getItem(CACHE_KEY), null, who);
+    win.close();
+  }
+  // Text that is no page one paints nothing either.
+  const odd = await openRemotePage({[CACHE_KEY]: '{'});
+  assert.deepStrictEqual(rowTitles(odd.win), []);
+  odd.win.close();
+  console.log('  ok - the cached page one is painted for its sign-in alone');
+}
+
+async function testTheCachedPageGoesWhenItsUserSignsOut() {
+  const page = await signedInPage('token-alice', ALICES);
+  const {win, sockets} = page;
+  assert.ok(win.localStorage.getItem(CACHE_KEY), 'kept while she is signed in');
+  endSession(sockets[0]);
+  assert.strictEqual(win.localStorage.getItem(SIGN_IN_KEY), null);
+  assert.strictEqual(
+    win.localStorage.getItem(CACHE_KEY),
+    null,
+    'her page one must leave the browser with her sign-in',
+  );
+  // And the screen, where the daemon's own list had taken the place
+  // of the kept one.
+  assert.deepStrictEqual(rowTitles(win), [], 'her rows must go too');
+  // Bob signs in on that page: none of her rows while his are on
+  // their way, and what the daemon lists for him is kept as his: his
+  // next page paints it.
+  await waitForSocket(sockets, 2);
+  sockets[1].onopen();
+  await signIn(win, sockets[1], 'token-bob');
+  assert.deepStrictEqual(rowTitles(win), [], 'Bob is in, not listed yet');
+  list(sockets[1], BOBS);
+  assert.deepStrictEqual(rowTitles(win), ['bob draft']);
+  const next = await openRemotePage(leftBy(page));
+  assert.deepStrictEqual(rowTitles(next.win), ['bob draft']);
+  next.win.close();
+  console.log('  ok - the cached page one goes when its user signs out');
+}
+
+async function testRowsPaintedForASignInThatIsOverAreTakenBack() {
+  // Alice's session ended while no page of the browser was open
+  // (signed out on another device, taken off the list): the browser
+  // still holds her token and her page one.  A page one kept before
+  // anybody signed in is nobody's either once somebody does.
+  const browsers = {
+    'a stored sign-in the daemon refuses': leftBy(
+      await signedInPage('token-alice', ALICES),
+    ),
+    'a page one from before the sign-in': {
+      [CACHE_KEY]: JSON.stringify({sessions: ALICES, machineLabels: {}}),
+    },
+  };
+  for (const which of Object.keys(browsers)) {
+    const {win, sockets} = await openRemotePage(browsers[which]);
+    // Painted at boot, behind the loading overlay.
+    assert.deepStrictEqual(rowTitles(win), ALICES_ROWS, which);
+    const app = win.document.getElementById('app');
+    assert.strictEqual(app.style.display, 'none', which);
+    await signIn(win, sockets[0], 'token-bob', () => {
+      // The daemon asks who is there: the page is shown for its
+      // password view, without the rows of a sign-in it does not know.
+      assert.strictEqual(app.style.display, '', which);
+      assert.deepStrictEqual(rowTitles(win), [], which);
+    });
+    // Bob is in, and the daemon has not listed his chats yet.
+    assert.deepStrictEqual(rowTitles(win), [], which);
+    assert.ok(
+      win.document.querySelector('#history-list .sidebar-empty'),
+      'the list is back on its placeholder: ' + which,
+    );
+    assert.strictEqual(win.localStorage.getItem(CACHE_KEY), null, which);
+    list(sockets[0], BOBS);
+    assert.deepStrictEqual(rowTitles(win), ['bob draft'], which);
+    win.close();
+  }
+  console.log('  ok - rows painted for a sign-in that is over are taken back');
+}
+
+async function testRowsTheDaemonListedGoWhenThePageIsLetInAsAnother() {
+  const page = await signedInPage('token-alice', ALICES);
+  const {win} = page;
+  const listed = Array.from(
+    win.document.querySelectorAll('#history-list .sidebar-item'),
+  );
+  // A socket that drops is no sign-out: her rows stay under the
+  // banner, and when the daemon lets her in again.
+  let sock = reconnect(page);
+  say(sock, {type: 'auth_ok'});
+  say(sock, {type: 'pong'});
+  assert.deepStrictEqual(rowTitles(win), ALICES_ROWS);
+  assert.ok(listed.every(row => row.isConnected), 'the very rows');
+  // Another tab of the browser signs Bob in and the socket drops
+  // again: the page is hers until the daemon lets it in as him, and
+  // then shows none of her rows while his are on their way.
+  win.localStorage.setItem(SIGN_IN_KEY, 'token-bob');
+  sock = reconnect(page);
+  assert.deepStrictEqual(rowTitles(win), ALICES_ROWS);
+  say(sock, {type: 'auth_ok'});
+  say(sock, {type: 'pong'});
+  assert.deepStrictEqual(rowTitles(win), [], 'let in as Bob');
+  list(sock, BOBS);
+  assert.deepStrictEqual(rowTitles(win), ['bob draft']);
+  // The daemon no longer knows his sign-in when the socket is back:
+  // his rows go as it asks who is there, before anybody types.
+  sock = reconnect(page);
+  say(sock, {type: 'auth_required'});
+  assert.deepStrictEqual(rowTitles(win), [], 'the daemon asks who is there');
+  win.close();
+  console.log('  ok - rows the daemon listed go when the page is let in as another');
+}
+
+async function testALatePageOfARefreshIsNotJoinedToAnotherSignInsRows() {
+  const page = await signedInPage('token-alice', ALICES);
+  const {win, sockets} = page;
+  // A refresh of her list has its first row and awaits the others;
+  // the Chats panel is closed, so nothing is asked for it when the
+  // page is let in as Bob, whom another tab signed in.
+  say(sockets[0], {type: 'tasks_updated'});
+  const refresh = frames(sockets[0]).filter(f => f.type === 'getHistory').pop();
+  say(sockets[0], reply(refresh.generation, ALICES.slice(0, 1), {limit: 1}));
+  win.document.getElementById('sidebar').classList.remove('open');
+  win.localStorage.setItem(SIGN_IN_KEY, 'token-bob');
+  const sock = reconnect(page);
+  say(sock, {type: 'auth_ok'});
+  say(sock, {type: 'pong'});
+  // The page that follows her first row is answered on his connection.
+  say(sock, reply(refresh.generation, BOBS, {offset: 1, limit: 49}));
+  assert.deepStrictEqual(rowTitles(win), [], 'none of her rows, nor a mix');
+  win.close();
+  console.log('  ok - a late page of a refresh is not joined to another sign-in');
+}
+
+async function testNothingKeepsTheRowsOfASignInThatIsOver() {
+  // What keeps a list from being built again, or brings rows back
+  // into one that is: a press held on a row, a chat's title being
+  // retyped, and the rows of an unfolded project, which the list
+  // holds apart from the daemon's page one.
+  const states = {
+    'a press held on a row': win => {
+      const row = win.document.querySelector('#history-list .sidebar-item');
+      row.dispatchEvent(new win.MouseEvent('mousedown', {bubbles: true}));
+    },
+    "a chat's title being retyped": win => {
+      const title = win.document.querySelector('.history-chat-title');
+      title.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
+      win.document.querySelector('.history-chat-title-input').value = 'typed';
+    },
+    'an unfolded project': (win, sock) => {
+      say(sock, {
+        type: 'projects',
+        projects: [PAPER],
+        chatProjects: {c1: PAPER.id},
+      });
+      press(win, PAPER.id, 'history-project-collapse');
+      const asked = frames(sock).filter(f => f.project === PAPER.id).pop();
+      say(
+        sock,
+        reply(asked.generation, ALICES_CHAT, {
+          project: PAPER.id,
+          limit: asked.limit,
+        }),
+      );
+    },
+  };
+  for (const which of Object.keys(states)) {
+    const page = await signedInPage('token-alice', ALICES_CHAT);
+    const {win, sockets} = page;
+    states[which](win, sockets[0]);
+    assert.deepStrictEqual(rowTitles(win), ['task 11', 'task 10'], which);
+    endSession(sockets[0]);
+    assert.deepStrictEqual(rowTitles(win), [], which);
+    // Bob signs in on that page: his list is not held back either,
+    // and the title she was typing is not saved in his name.
+    const sock = nextSocket(page);
+    await signIn(win, sock, 'token-bob');
+    list(sock, BOBS);
+    assert.deepStrictEqual(rowTitles(win), ['bob draft'], which);
+    assert.ok(
+      !sockets.flatMap(frames).some(f => f.type === 'setChatSummary'),
+      which,
+    );
+    win.close();
+  }
+  console.log('  ok - nothing keeps the rows of a sign-in that is over');
+}
+
+async function main() {
+  testCachedRowsPaintBeforeTheFirstReply();
+  testTheDaemonsNameReachesTheCachedRows();
+  testAReplyEqualToTheCacheKeepsTheRows();
+  testTheFirstRequestAsksForAsManyRowsAsTheLastVisitHeld();
+  testNothingIsPaintedWithoutACacheOrOverAFilteredView();
+  testACacheIsNotPaintedOverRowsOrIntoAFilteredView();
+  testARelabelDuringTheFlightDoesNotDiscardTheReply();
+  await testTheCachedPageIsPaintedForItsOwnSignInAlone();
+  await testTheCachedPageGoesWhenItsUserSignsOut();
+  await testRowsPaintedForASignInThatIsOverAreTakenBack();
+  await testRowsTheDaemonListedGoWhenThePageIsLetInAsAnother();
+  await testALatePageOfARefreshIsNotJoinedToAnotherSignInsRows();
+  await testNothingKeepsTheRowsOfASignInThatIsOver();
+  console.log('historyCachedPageOne: all tests passed');
+}
+
+// The transport's reconnect and stale-check timers outlive the
+// windows: exit explicitly, like the other real-transport suites.
+main().then(
+  () => process.exit(0),
+  error => {
+    console.error(error);
+    process.exit(1);
+  },
+);

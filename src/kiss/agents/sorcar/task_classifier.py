@@ -104,6 +104,7 @@ from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_agent import KISSAgent, _with_model_call
 from kiss.core.locked import locked_call
 from kiss.core.models.decisions_model import choice
+from kiss.core.user_context import log_text
 
 logger = logging.getLogger(__name__)
 
@@ -771,8 +772,8 @@ def _attempt_classification(
     classification = _parse_verdict(result)
     if classification is None and result:
         logger.warning(
-            "Task classifier returned an unparseable verdict: %.200s",
-            result,
+            "Task classifier returned an unparseable verdict: %s",
+            log_text(result),
         )
     return (
         classification,

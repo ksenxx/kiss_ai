@@ -38,10 +38,16 @@ on macOS, see :data:`_HOME_RULES`), and a directory the operating
 system refuses to let the daemon read (macOS privacy protection, see
 :data:`_refused`) is left out for the rest of the process instead of
 stalling every scan.
+
+On a machine with several users each has a registry of their own
+(:meth:`FileIndexRegistry.of_current`): no index and no persisted
+listing made for one user is served to another, and a scan leaves out
+what belongs to another user (:func:`kiss.core.guest.others_below`).
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -60,6 +66,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
+from kiss.core import guest, singularity, user_context
 from kiss.core.config import machine_home
 from kiss.core.utils import atomic_write_text, is_root_dir, read_bytes_waiting_for_writer
 from kiss.server.helpers import SUGGESTION_LIMIT
@@ -728,6 +735,11 @@ class FileIndex:
         :data:`_refused`), or whose listing fails for now, is indexed as its
         bare ``dir/`` entry: nothing below it, and no listing of it is kept.
 
+        What belongs to another user of the machine
+        (:func:`kiss.core.guest.others_below`, asked for whoever the
+        calling code runs for) is left out, name and all, and not
+        walked into.
+
         Args:
             root: Absolute directory to index.
             listings: Persisted listings of the same root, used when
@@ -774,6 +786,13 @@ class FileIndex:
         own_counts: dict[str, list[int]] = {}
         groups: list[tuple[str, _Buckets]] = []
         total = 0
+        # What belongs to another user of the machine, by the directory it lies
+        # in.  The walk follows no link, so a path relative to the real root
+        # is a path of the walk.
+        others: dict[str, set[str]] = {}
+        for other in guest.others_below(root):
+            parent, name = os.path.split(os.path.relpath(other, os.path.realpath(root)))
+            others.setdefault(parent.replace(os.sep, "/"), set()).add(name)
         # rel_dir, depth, inside a wide container, skip rules
         pending: deque[tuple[str, int, bool, _Rules]] = deque([("", 0, False, root_rules)])
         stat = os.stat
@@ -829,6 +848,17 @@ class FileIndex:
                 # A racy listing found unchanged is persisted already.
                 relisted = relisted or new[rel] != cached
                 has_gitignore = ".gitignore" in files
+            theirs = others.get(rel)
+            if theirs:
+                # Whose an entry is can change while the directory does not: what
+                # is derived without theirs is derived by every scan and not kept.
+                # A listing of one of theirs that an earlier scan kept is dropped,
+                # which changes what is persisted.
+                below = rel + "/" if rel else ""
+                relisted = relisted or any(below + name in old for name in theirs)
+                files = [name for name in files if name not in theirs]
+                subdirs = [name for name in subdirs if name not in theirs]
+                d = None
             # A trusted build records an unread .gitignore as -2, an mtime
             # no file has, so the scan that follows derives its rules; so
             # does a scan that reads a racy one (``_RACY_NS``).
@@ -867,7 +897,8 @@ class FileIndex:
                     mtime, in_wide, rules, gitignore_mtime, child_rules,
                     *_derive(rel, files, subdirs, in_wide, child_rules),
                 )
-            derived[rel] = d
+            if not theirs:
+                derived[rel] = d
             kept_dirs = d.kept_dirs
             own_counts[rel] = d.counts
             groups.append((rel, d.buckets))
@@ -1095,18 +1126,37 @@ class FileIndexRegistry:
 
     Work dirs below the home directory are served by the home index
     (see :meth:`root_for`); every other work dir is a root of its own.
+
+    A registry lists folders for one user.  The daemon's is the
+    owner's, and each guest of the machine gets one of their own from
+    it (:meth:`of_current`), whose home directory is the work folder of
+    the guest's home.  Its worker runs for its user, whoever starts it.
     """
 
-    def __init__(self, home: str = "", cache_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        home: str = "",
+        cache_dir: Path | None = None,
+        user: user_context.UserContext | None = None,
+    ) -> None:
         """Create an idle registry.
 
         Args:
-            home: The user's home directory; defaults to ``Path.home()``.
+            home: The user's home directory; defaults to ``Path.home()``,
+                for a guest to the work folder of the guest's home.
             cache_dir: Where persisted listings live; defaults to
-                ``$KISS_HOME/file-index`` (resolved lazily on each save
-                so a ``KISS_HOME`` change in tests is honoured).
+                ``file-index`` of the KISS home of the registry's user:
+                the machine home (resolved lazily on each save so a
+                ``KISS_HOME`` change in tests is honoured), for a guest
+                the guest's store.
+            user: The guest this registry lists folders for; ``None``
+                for the owner.
         """
-        self.home = os.path.abspath(home or str(Path.home()))
+        if not home:
+            home = str(Path.home()) if user is None else os.path.realpath(user.home / "work")
+        self.home = os.path.abspath(home)
+        self._user = user
+        self._guests: dict[str, FileIndexRegistry] = {}
         self._cache_dir = cache_dir
         self._indexes: dict[str, FileIndex] = {}
         # Roots with a queued job, and when each was last asked for.
@@ -1118,6 +1168,27 @@ class FileIndexRegistry:
         )
         self._worker: threading.Thread | None = None
         self._stopped = False
+
+    def of_current(self) -> FileIndexRegistry:
+        """Return the registry of whoever is current: this one for the owner, a guest's own.
+
+        Each user of a machine has a registry.  The indexes of one are
+        never served to another, also where both ask about the same
+        folder, and a guest's persisted listings lie in the guest's own
+        store, read and written while that store is open.  A guest's
+        registry is made when the guest first asks and stopped with
+        this one, or before it when the guest's store is sealed
+        (:meth:`forget`).
+        """
+        ctx = user_context.current()
+        if ctx is None:
+            return self
+        with self._lock:
+            registry = self._guests.get(ctx.user)
+            if registry is None:
+                registry = self._guests[ctx.user] = FileIndexRegistry(user=ctx)
+                registry._stopped = self._stopped
+            return registry
 
     def root_for(self, work_dir: str) -> tuple[str, str]:
         """Resolve *work_dir* to ``(index root, sub_dir)``.
@@ -1208,7 +1279,9 @@ class FileIndexRegistry:
                 the build failed (the root then has an empty index), so a
                 caller waiting on a picker reply always gets one; only a
                 job still queued when :meth:`stop` runs is dropped with
-                its callback (the daemon is shutting down).
+                its callback (the daemon is shutting down, or the
+                registry was a guest's and is theirs no longer:
+                :meth:`forget`).
 
         Returns:
             Whether the job was queued.  ``False`` after :meth:`stop` or
@@ -1246,8 +1319,10 @@ class FileIndexRegistry:
             self._pending[root] = now
             return True
         if self._worker is None:
+            # For the registry's user: a scan leaves out what is not theirs.
             worker = threading.Thread(
-                target=self._worker_loop, name="file-index", daemon=True,
+                target=user_context.run_in, args=(self._user, self._worker_loop),
+                name="file-index", daemon=True,
             )
             try:
                 worker.start()
@@ -1264,20 +1339,143 @@ class FileIndexRegistry:
         return True
 
     def stop(self) -> None:
-        """Stop the worker thread; later requests are ignored."""
+        """Stop the worker thread, and the guests' registries; later requests are ignored."""
         with self._lock:
             self._stopped = True
             worker = self._worker
+            guests = list(self._guests.values())
+        for registry in guests:
+            registry.stop()
         if worker is not None:
             self._jobs.put(None)
             worker.join(timeout=5.0)
 
+    def forget(self, user: str) -> None:
+        """Drop what is kept in memory for the guest *user*: their indexes and queued scans.
+
+        For the module that seals a guest's store (``multiuser``,
+        :mod:`kiss.core.singularity`): what a store holds while it is
+        sealed, locked or deleted, this process does not keep either.
+        The guest's registry is stopped as by :meth:`stop` and emptied,
+        and is the guest's no longer: the guest's next request makes a
+        new one (:meth:`of_current`), which lists what is there then.
+        A scan that outlasts the wait of :meth:`stop` keeps nothing of
+        what it read (:meth:`_build`).  Nothing is done for a user
+        without a registry, so never on a machine without guests.
+
+        Args:
+            user: The guest's address, as the guest's context has it
+                (:attr:`~kiss.core.user_context.UserContext.user`).
+        """
+        with self._lock:
+            registry = self._guests.pop(user, None)
+        if registry is None:
+            return
+        registry.stop()
+        with registry._lock:
+            registry._indexes.clear()
+
+    def forget_roots(self, gone: Callable[[str], bool]) -> None:
+        """Drop what is kept of every root that *gone* names: this registry's and each guest's.
+
+        For the module that knows when a folder stops being a user's
+        to list (``multiuser``, :mod:`kiss.core.singularity`): another
+        user handed it on and does so no longer, or the files it is
+        among were sealed, locked or deleted.  The index of such a
+        root is dropped and what was persisted of it removed, and a
+        scan of it that is running keeps nothing of what it reads
+        (:meth:`_build`).  The next request for the root lists what
+        is shown then.
+
+        Args:
+            gone: Says whether a root, by its absolute path, goes.
+                Asked about the roots of a registry in the context of
+                that registry's user, all of them in one look
+                (:func:`kiss.core.guest.one_look`).
+        """
+        with self._lock:
+            registries = [self, *self._guests.values()]
+        for registry in registries:
+            user_context.run_in(registry._user, registry._forget_own_roots, gone)
+
+    def _forget_own_roots(self, gone: Callable[[str], bool]) -> None:
+        """Do what :meth:`forget_roots` does, for this registry alone and as its user."""
+        with self._lock:
+            roots = {*self._indexes, *self._pending}
+            if self._building is not None:
+                roots.add(self._building)
+        with guest.one_look():
+            dropped = [root for root in roots if gone(root)]
+        with self._lock:
+            for root in dropped:
+                self._indexes.pop(root, None)
+                if self._building == root:
+                    self._building = None  # its scan publishes nothing
+        for root in dropped:
+            self._persist(root, None)
+
     def _cache_path(self, root: str) -> Path:
         """Return the persisted-listings file of *root*."""
-        base = self._cache_dir if self._cache_dir is not None else machine_home() / "file-index"
+        base = self._cache_dir
+        if base is None:
+            kiss_home = machine_home() if self._user is None else self._user.store
+            base = kiss_home / "file-index"
         # ``fsencode`` round-trips surrogate-escaped (undecodable) path
         # bytes that ``str.encode("utf-8")`` would reject.
         return base / (hashlib.sha1(os.fsencode(root)).hexdigest()[:16] + ".json")
+
+    def _store_open(self) -> contextlib.AbstractContextManager[bool]:
+        """Return the block in which the persisted listings are read or written.
+
+        It says whether they may be.  The owner's always may.  A
+        guest's lie in the guest's store, which is sealed while nobody
+        uses it: an open store is held open for the block by the module
+        that seals it (``multiuser.user_store``,
+        :mod:`kiss.core.singularity`), a sealed one is left sealed and
+        its listings alone.
+        """
+        stores = None if self._user is None else singularity.module("multiuser.user_store")
+        if self._user is None or stores is None:
+            return contextlib.nullcontext(True)
+        held: contextlib.AbstractContextManager[bool] = stores.keep_open(self._user.store)
+        return held
+
+    def _persisted(self, root: str) -> Listings:
+        """Return the persisted listings of *root*; none where they may not be read.
+
+        Nor of a root that is not the user's own (:meth:`_persist`).
+        """
+        if not guest.own(root):
+            return {}
+        try:
+            with self._store_open() as is_open:
+                return _load_listings(self._cache_path(root), root) if is_open else {}
+        except OSError:  # a guest's store that stays locked: scan without them
+            logger.debug("no file-index cache of %s for now", root, exc_info=True)
+            return {}
+
+    def _persist(self, root: str, listings: Listings | None) -> None:
+        """Persist *listings* of *root* (best effort); ``None`` removes what is persisted.
+
+        Nothing is done where the listings may not be written.  Those
+        of a root that is not the user's own
+        (:func:`kiss.core.guest.own`: a folder that another user of
+        the machine shared or lent) are removed and never written:
+        the names in it are kept in memory alone, where
+        :meth:`forget_roots` drops them.
+        """
+        if listings is not None and not guest.own(root):
+            listings = None
+        try:
+            with self._store_open() as is_open:
+                if not is_open:
+                    return
+                if listings is None:
+                    self._cache_path(root).unlink(missing_ok=True)
+                else:
+                    _save_listings(self._cache_path(root), root, listings)
+        except OSError:  # a guest's store that stays locked: the next scan persists
+            logger.debug("cannot persist the file index of %s for now", root, exc_info=True)
 
     def _build(self, root: str) -> None:
         """Scan *root* (reusing cached listings) and publish the index.
@@ -1292,23 +1490,39 @@ class FileIndexRegistry:
         index is born stale (``built_at`` is ``-inf``), so a job that was
         queued for the root while the listings loaded, and absorbed the
         rescan request, rescans too instead of taking it for current.
+
+        A root that is not shown to this registry's user
+        (:func:`kiss.core.guest.browsable`), or no longer (a share that
+        ended), is not scanned: its index is published empty and what
+        was persisted of it is removed.  A registry that was stopped
+        while the scan ran publishes nothing of it, and a root that
+        was forgotten meanwhile (:meth:`forget_roots`, which takes it
+        out of :attr:`_building`) is neither published nor persisted.
         """
+        if not guest.browsable(root):
+            with self._lock:
+                self._indexes[root] = FileIndex.empty()
+            self._persist(root, None)
+            return
         with self._lock:
             previous = self._indexes.get(root)
         rules = _HOME_RULES if root == self.home else _ROOT_RULES
         started = time.monotonic()
         try:
-            listings = {} if previous is not None else _load_listings(self._cache_path(root), root)
+            listings = {} if previous is not None else self._persisted(root)
             if listings:
                 index = FileIndex.scan(root, listings, None, rules, trusted=True)
                 with self._lock:
-                    self._indexes[root] = index
-                    self._enqueue_locked(root, None)
-                if index.relisted:
+                    kept = self._building == root
+                    if kept and not self._stopped:
+                        self._indexes[root] = index
+                        self._enqueue_locked(root, None)
+                if kept and index.relisted:
                     # The listings held a directory this process has
-                    # already been refused: it was dropped, and the rescan
-                    # (which starts from this index) would not notice.
-                    _save_listings(self._cache_path(root), root, index.listings)
+                    # already been refused, or one of another user: it was
+                    # dropped, and the rescan (which starts from this
+                    # index) would not notice.
+                    self._persist(root, index.listings)
                 logger.info(
                     "file index of %s: %d entries in %.2fs (persisted listings; rescan queued)",
                     root, len(index.paths), time.monotonic() - started,
@@ -1323,9 +1537,11 @@ class FileIndexRegistry:
         if previous is not None:
             index.prebuild(previous.view_keys())
         with self._lock:
-            self._indexes[root] = index
-        if index.relisted:
-            _save_listings(self._cache_path(root), root, index.listings)
+            kept = self._building == root
+            if kept and not self._stopped:
+                self._indexes[root] = index
+        if kept and index.relisted:
+            self._persist(root, index.listings)
         logger.info(
             "file index of %s: %d entries in %.2fs (%s)",
             root, len(index.paths), time.monotonic() - started,

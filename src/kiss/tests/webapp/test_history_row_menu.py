@@ -18,8 +18,8 @@ does while a menu is open is tested here:
   box of the same size, after the ellipsized title, and folds the
   chat's tasks without opening a chat, at a desktop's and a phone's
   width;
-* a task panel is one line at both widths: it has no fold button and
-  nothing hangs under its text;
+* a task panel has no fold button and keeps the time and machine
+  under its title at both widths;
 * one menu is open at a time, and its own button or a press elsewhere
   closes it without opening a chat;
 * the arrow keys, Home and End walk its lines and Enter chooses one;
@@ -39,10 +39,11 @@ A browser without the Popover API (Firefox before 125, Safari before
 17) cannot open a menu.  There ``main.js`` asks for no open menu (the
 ``POPOVERS`` check, the path every jsdom suite takes) and ``main.css``
 leaves the "…" buttons and the menus out
-(``@supports not selector(:popover-open)``), so a row is its line of
-text, and a header keeps its fold button.  Every browser Playwright
-installs has popovers, so the last test puts the rules of those
-stylesheet blocks in force itself; no such browser was run.
+(``@supports not selector(:popover-open)``), so a row is its title
+and the smaller line under it, and a header keeps its fold button.
+Every browser Playwright installs has popovers, so the last test puts
+the rules of those stylesheet blocks in force itself; no such browser
+was run.
 """
 
 from __future__ import annotations
@@ -89,10 +90,11 @@ _LINE_BUTTONS_JS = """row => {
 
 # A task panel: its fold buttons, its children by their first class,
 # how its "…" button sits on the line of its text, and how much taller
-# the panel is than that line with the panel's own padding and border.
+# the panel is than both lines with its own padding and border.
 _TASK_LINE_JS = """row => {
   const text = row.querySelector(':scope > .sidebar-item-text');
   const line = text.getBoundingClientRect();
+  const sub = row.querySelector(':scope > .sidebar-item-sub').getBoundingClientRect();
   const more = row.querySelector(':scope > .sidebar-item-more').getBoundingClientRect();
   const style = getComputedStyle(row);
   const frame = ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth']
@@ -101,11 +103,13 @@ _TASK_LINE_JS = """row => {
     foldButtons: row.querySelectorAll('.sidebar-item-collapse').length,
     children: Array.from(row.children, child => child.classList[0]),
     textLines: line.height / parseFloat(getComputedStyle(text).lineHeight),
+    textWidth: line.width,
     textIsCut: text.scrollWidth > text.clientWidth,
     textOverflow: getComputedStyle(text).textOverflow,
     moreAfterText: more.left - line.right,
     moreOffTextMiddle: (more.top + more.bottom - line.top - line.bottom) / 2,
-    underTheLine: row.getBoundingClientRect().height - line.height - frame,
+    aligned: sub.top >= line.bottom && sub.left === line.left && sub.height > 0,
+    extraSpace: row.getBoundingClientRect().height - line.height - sub.height - frame,
   };
 }"""
 
@@ -289,12 +293,8 @@ def test_fold_button_sits_left_of_the_menu_button_and_folds(_browser, width, hei
 
 
 @pytest.mark.parametrize(("width", "height"), [(1280, 800), (390, 844)])
-def test_task_panel_is_one_line_with_no_fold_button(_browser, width, height) -> None:
-    """A task panel is its status icon, one line of text and the "…"
-    button with its closed menu: it has no fold button and nothing
-    hangs under the text, so the panel is as tall as that line.  A text
-    too long for the line is cut with an ellipsis before the "…"
-    button, which comes into sight with the pointer on the panel."""
+def test_task_panel_keeps_its_menu_on_the_title_line(_browser, width, height) -> None:
+    """The title ends in the menu button. Only the smaller line is below it."""
     context, page = _open_long_task_page(_browser, width, height)
     try:
         task = _task(page, "chat-ok")
@@ -303,6 +303,7 @@ def test_task_panel_is_one_line_with_no_fold_button(_browser, width, height) -> 
         assert line["children"] == [
             "sidebar-item-completed",
             "sidebar-item-text",
+            "sidebar-item-sub",
             "sidebar-item-more",
             "sidebar-item-actions",
         ], line
@@ -310,7 +311,8 @@ def test_task_panel_is_one_line_with_no_fold_button(_browser, width, height) -> 
         assert line["textIsCut"] and line["textOverflow"] == "ellipsis", line
         assert line["moreAfterText"] >= -0.5, line
         assert line["moreOffTextMiddle"] == pytest.approx(0, abs=1), line
-        assert line["underTheLine"] == pytest.approx(0, abs=0.5), line
+        assert line["aligned"], line
+        assert line["extraSpace"] == pytest.approx(0, abs=0.5), line
         expect(task.locator(_MENU)).to_be_hidden()
         task.hover()
         expect(task.locator(_MORE)).to_have_css("opacity", "1")
@@ -558,14 +560,20 @@ def test_no_tooltip_shows_over_an_open_menu(_browser) -> None:
 
 def test_fold_button_stays_where_the_browser_has_no_popovers(_browser) -> None:
     """Under the rules main.css keeps for a browser without popovers a
-    row has no "…" button, and a header's fold button is still there
-    and still folds."""
+    row has no "…" button, a task panel still has its title on one
+    line with the smaller line under it, and a header's fold button is
+    still there and still folds."""
     context, page = _open_page(_browser, _sample_sessions())
     try:
         assert page.evaluate(_APPLY_NO_POPOVER_RULES_JS) >= 1
         header, task = _header(page, "chat-ok"), _task(page, "chat-ok")
         for row in (header, task):
             expect(row.locator(_MORE)).to_be_hidden()
+        line = task.evaluate(_TASK_LINE_JS)
+        assert line["textWidth"] > 0, line
+        assert line["textLines"] == pytest.approx(1, abs=0.1), line
+        assert line["aligned"], line
+        assert line["extraSpace"] == pytest.approx(0, abs=0.5), line
         expect(header.locator(_FOLD)).to_be_visible()
         header.locator(_FOLD).click()
         expect(task).to_be_hidden()

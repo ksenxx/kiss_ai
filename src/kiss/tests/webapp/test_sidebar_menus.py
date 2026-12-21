@@ -133,9 +133,10 @@ def _load_page(page, harness) -> None:
 
 
 def _open_page(browser, harness, width: int = 1400, received_frames: list[dict] | None = None):
-    """Open the remote page in desktop mode with clipboard access and
-    record the WS frames the client sends (and, into *received_frames*
-    when given, the daemon's)."""
+    """Open the remote page with clipboard access and record the WS
+    frames the client sends (and, into *received_frames* when given,
+    the daemon's).  A window *width* of 900px or more is in desktop
+    mode; a narrower one has the phone's layout (``_show_task_info``)."""
     context = browser.new_context(
         ignore_https_errors=True,
         viewport={"width": width, "height": 900},
@@ -158,12 +159,50 @@ def _open_page(browser, harness, width: int = 1400, received_frames: list[dict] 
 
     page.on("websocket", _on_ws)
     _load_page(page, harness)
-    page.wait_for_selector("body.remote-desktop", state="attached")
+    page.wait_for_selector("body.remote-desktop", state="attached" if width >= 900 else "detached")
     page.wait_for_function(
         "document.getElementById('meta-workdir').textContent.length > 1",
         timeout=30000,
     )
     return context, page, sent_frames
+
+
+def _show_task_info(page) -> None:
+    """Bring the task-info panel on show where it is a drawer (the
+    phone's layout) and wait until it has slid in; a desktop window
+    shows the panel already."""
+    if page.locator("body.remote-desktop").count():
+        return
+    page.click("#meta-drawer-btn")
+    page.wait_for_function(
+        "() => document.getElementById('meta-panel').getBoundingClientRect().right"
+        " < innerWidth + 1",
+        timeout=10000,
+    )
+
+
+_BOX_JS = """selector => {
+  const r = document.querySelector(selector).getBoundingClientRect();
+  return {left: r.left, top: r.top, right: r.right, bottom: r.bottom, height: r.height};
+}"""
+
+
+def _box(page, selector: str) -> dict[str, float]:
+    """The box of the element at *selector* in window pixels, as
+    ``getBoundingClientRect`` measures it."""
+    box: dict[str, float] = page.evaluate(_BOX_JS, selector)
+    return box
+
+
+def _inside(inner: dict[str, float], outer: dict[str, float]) -> bool:
+    """Whether the box *inner* lies inside the box *outer* (half a pixel
+    of rounding allowed)."""
+    return (
+        outer["left"] - 0.5 <= inner["left"]
+        and inner["right"] <= outer["right"] + 0.5
+        and outer["top"] - 0.5 <= inner["top"]
+        and inner["bottom"] <= outer["bottom"] + 0.5
+    )
 
 
 def _menu_labels(page) -> list[str]:
@@ -212,42 +251,58 @@ def _open_scm(page):
     _settle(page)
 
 
-def _toast(page, toast_id: str):
-    """Locator of the in-page confirm / prompt toast *toast_id* that
-    main.js shows in place of the browser's confirm() / prompt().  A
-    native Windows path in the id has its backslashes escaped for the
-    CSS string."""
-    escaped = toast_id.replace("\\", "\\\\")
-    return page.locator(f".kiss-notification[data-notification-id='{escaped}']")
+def _in_row(row: str) -> str:
+    """Where a question about an Explorer entry is asked: inside the
+    entry's row (the selector *row*)."""
+    return row + " > "
 
 
-def _answer_prompt(page, toast_id: str, text: str | None) -> None:
-    """Type *text* into the prompt toast *toast_id* and submit it with
-    Enter, or cancel the prompt with Escape when *text* is ``None``;
-    return once the toast is gone."""
-    toast = _toast(page, toast_id)
-    inp = toast.locator(".kiss-notification-input")
-    inp.wait_for(timeout=5000)
+def _under_commit(sha: str) -> str:
+    """Where a question about commit *sha* is asked: right after the
+    commit's row of the Source Control graph, in the row's wrap."""
+    return f"#scm-graph .scm-commit-wrap > .scm-commit[data-scm-sha='{sha}'] + "
+
+
+def _question(page, question_id: str, place: str):
+    """Wait for the question *question_id* that main.js asks in place of
+    the browser's confirm() / prompt() and return its locator.  *place*
+    (``_in_row``, ``_under_commit``) is where it has to be: it is asked
+    there and nowhere else, and the notification area, which only
+    announces, holds no toast of that id.  A native Windows path in the
+    id has its backslashes escaped for the CSS string."""
+    escaped = _css(question_id)
+    question = page.locator(f"{place}.inline-question[data-question-id='{escaped}']")
+    question.wait_for(timeout=5000)
+    assert page.locator(f".inline-question[data-question-id='{escaped}']").count() == 1
+    assert page.locator(f".kiss-notification[data-notification-id='{escaped}']").count() == 0
+    return question
+
+
+def _answer_prompt(page, question_id: str, place: str, text: str | None) -> None:
+    """Type *text* into the text question *question_id* asked at *place*
+    and submit it with Enter, or cancel the question with Escape when
+    *text* is ``None``; return once the question is off the page."""
+    question = _question(page, question_id, place)
+    inp = question.locator(".inline-question-input")
     if text is None:
         inp.press("Escape")
     else:
         inp.fill(text)
         inp.press("Enter")
-    toast.wait_for(state="detached", timeout=5000)
+    question.wait_for(state="detached", timeout=5000)
 
 
-def _answer_confirm(page, toast_id: str, accept: bool) -> str:
-    """Press the confirm toast's verb button (*accept*) or its cancel
-    button, wait for the toast to close and return the question it
-    asked."""
-    toast = _toast(page, toast_id)
-    toast.wait_for(timeout=5000)
-    message = toast.locator(".kiss-notification-message").text_content() or ""
+def _answer_confirm(page, question_id: str, place: str, accept: bool) -> str:
+    """Press the verb button (*accept*) or the cancel button of the
+    question *question_id* asked at *place*, wait for the question to
+    leave the page and return what it asked."""
+    question = _question(page, question_id, place)
+    message = str(question.locator(".inline-question-text").inner_text())
     if accept:
-        toast.locator(".kiss-notification-action").first.click()
+        question.locator(".inline-question-btn").first.click()
     else:
-        toast.locator("[data-dialog-cancel]").click()
-    toast.wait_for(state="detached", timeout=5000)
+        question.locator("[data-inline-cancel]").click()
+    question.wait_for(state="detached", timeout=5000)
     return message
 
 
@@ -296,6 +351,7 @@ def test_explorer_file_menu_matches_vscode(browser, harness, worktree):
             "Paste",
             "Copy Path",
             "Copy Relative Path",
+            "Add to Chat",
             "Rename...",
             "Delete",
         ]
@@ -369,6 +425,7 @@ def test_explorer_folder_menu_and_root_guards(browser, harness, worktree):
             "Paste",
             "Copy Path",
             "Copy Relative Path",
+            "Add to Chat",
             "Rename...",
             "Delete",
         ]
@@ -377,7 +434,7 @@ def test_explorer_folder_menu_and_root_guards(browser, harness, worktree):
         # root folder menu, offers no Rename / Delete: it ends with the
         # two top-level folder items instead.  The chat's own folder
         # cannot be removed, and nothing here makes a folder the working
-        # directory: that is chosen in the chat header's drop-down.
+        # directory: that is chosen in the bottom strip's drop-down.
         page.locator(".explorer-row[aria-level='1']").click(button="right")
         root_labels = _menu_labels(page)
         assert root_labels == [
@@ -390,6 +447,7 @@ def test_explorer_folder_menu_and_root_guards(browser, harness, worktree):
             "Paste",
             "Copy Path",
             "Copy Relative Path",
+            "Add to Chat",
             "Add Folder to Explorer...",
             "Remove Folder from Explorer",
         ]
@@ -399,6 +457,27 @@ def test_explorer_folder_menu_and_root_guards(browser, harness, worktree):
         page.keyboard.press("ArrowDown")
         focused = page.evaluate("document.activeElement.textContent")
         assert focused.startswith("New Folder...")
+        page.keyboard.press("Escape")
+        # A menu longer than the window (a phone held sideways) lies in
+        # the window all the same and scrolls to its last item.
+        page.set_viewport_size({"width": 1000, "height": 300})
+        page.locator(".explorer-row[aria-level='1']").click(button="right")
+        _menu_labels(page)
+        _menu_item(page, "Remove Folder from Explorer").scroll_into_view_if_needed()
+        menu = page.evaluate(
+            """() => {
+                 const menu = document.getElementById('sidebar-context-menu');
+                 const box = menu.getBoundingClientRect();
+                 const last = menu.querySelector('.tree-ctx-item:last-of-type')
+                   .getBoundingClientRect();
+                 return {
+                   longer: menu.scrollHeight > window.innerHeight,
+                   inWindow: box.top >= 0 && box.bottom <= window.innerHeight,
+                   lastShown: last.top >= box.top && last.bottom <= box.bottom,
+                 };
+               }"""
+        )
+        assert menu == {"longer": True, "inWindow": True, "lastShown": True}
         page.keyboard.press("Escape")
     finally:
         context.close()
@@ -561,16 +640,18 @@ def test_new_file_rename_and_delete_act_on_disk(browser, harness, worktree):
         inp.wait_for(timeout=5000)
         inp.press("Escape")
 
-        # Delete asks first; "Keep" keeps the file.
+        # Delete asks first, in the entry's own row; "Keep" keeps the
+        # file.
+        in_renamed = _in_row(_explorer_row_sel("/dir/renamed.py"))
         _explorer_row(page, "renamed.py").click(button="right")
         _menu_item(page, "Delete").click()
-        message = _answer_confirm(page, "fs-delete", accept=False)
+        message = _answer_confirm(page, "fs-delete", in_renamed, accept=False)
         assert "renamed.py" in message
         page.wait_for_timeout(300)
         assert (harness.work_dir / "dir" / "renamed.py").is_file()
         _explorer_row(page, "renamed.py").click(button="right")
         _menu_item(page, "Delete").click()
-        _answer_confirm(page, "fs-delete", accept=True)
+        _answer_confirm(page, "fs-delete", in_renamed, accept=True)
         page.wait_for_selector(
             _explorer_row_sel("/dir/renamed.py"),
             state="detached",
@@ -581,7 +662,9 @@ def test_new_file_rename_and_delete_act_on_disk(browser, harness, worktree):
         _wait_tab_count(page, tabs_before)
         _explorer_row(page, "made").click(button="right")
         _menu_item(page, "Delete").click()
-        _answer_confirm(page, "fs-delete", accept=True)
+        _answer_confirm(
+            page, "fs-delete", _in_row(_explorer_row_sel("/dir/made", ".is-dir")), accept=True,
+        )
         page.wait_for_selector(
             _explorer_row_sel("/dir/made"),
             state="detached",
@@ -617,22 +700,24 @@ def test_copy_paste_cut_and_conflict_prompt(browser, harness, worktree):
         _explorer_row(page, "dir").click(button="right")
         _menu_item(page, "Paste").click()
         # One question per clashing entry (a multi-entry paste asks once
-        # per clash): the toast id carries the machine, the destination
-        # folder (a native path, as the daemon lists it) and the entry's
-        # name as a JSON tuple, written as JSON.stringify writes it.
+        # per clash), asked in the row of the entry that is in the way:
+        # its id carries the machine, the destination folder (a native
+        # path, as the daemon lists it) and the entry's name as a JSON
+        # tuple, written as JSON.stringify writes it.
         overwrite_id = "fs-overwrite:" + json.dumps(
             ["", str(harness.work_dir / "dir"), "main-only.txt"],
             separators=(",", ":"),
             ensure_ascii=False,
         )
-        message = _answer_confirm(page, overwrite_id, accept=False)
+        in_the_way = _in_row(_explorer_row_sel("/dir/main-only.txt"))
+        message = _answer_confirm(page, overwrite_id, in_the_way, accept=False)
         assert "already exists" in message
         page.wait_for_timeout(300)
         assert (harness.work_dir / "dir" / "main-only.txt").read_text() == "keep\n"
         # "Replace" replaces it.
         _explorer_row(page, "dir").click(button="right")
         _menu_item(page, "Paste").click()
-        _answer_confirm(page, overwrite_id, accept=True)
+        _answer_confirm(page, overwrite_id, in_the_way, accept=True)
         # The server renames the old file aside and copies the new one in
         # (``fs_actions._replace``): a read landing inside that window
         # finds no file, on every system (it is no ``os.replace``, whose
@@ -680,7 +765,10 @@ def test_find_in_folder_and_compare_open_result_tabs(browser, harness, worktree)
         tabs_before = page.locator(".chat-tab").count()
         page.locator(".explorer-row[aria-level='1']").click(button="right")
         _menu_item(page, "Find in Folder...").click()
-        _answer_prompt(page, "find-in-folder", "sentinel")
+        # Asked in the row of the folder to search.
+        _answer_prompt(
+            page, "find-in-folder", _in_row(".explorer-row[aria-level='1']"), "sentinel",
+        )
         _wait_tab_count(page, tabs_before + 1)
         _wait_content(page, "feature.txt:1:feature-file-sentinel-7c1e")
         titles = page.eval_on_selector_all(
@@ -869,22 +957,24 @@ def test_commit_actions_run_git_and_refresh(browser, harness, worktree):
     try:
         _open_scm(page)
         first = page.locator("#scm-graph .scm-commit", has_text="first: add a.txt")
+        # Every question about the commit is asked right under its row.
+        under_first = _under_commit(harness.shas["first"])
         # Create Tag... (name, then optional message) -> the tag shows
         # up on the commit after the refresh.
         first.click(button="right")
         _menu_item(page, "Create Tag...").click()
-        _answer_prompt(page, "git-create-tag", "ui-tag")
-        _answer_prompt(page, "git-create-tag-message", "ui-tag")
+        _answer_prompt(page, "git-create-tag", under_first, "ui-tag")
+        _answer_prompt(page, "git-create-tag-message", under_first, "ui-tag")
         page.wait_for_selector(
             "#scm-graph .scm-commit .scm-ref.is-tag:text-is('ui-tag')", timeout=15000,
         )
         actions = _sent(frames, "gitAction")
         assert actions[-1]["action"] == "createTag"
         assert actions[-1]["name"] == "ui-tag" and actions[-1]["message"] == "ui-tag"
-        # A cancelled prompt sends nothing.
+        # A cancelled question sends nothing.
         first.click(button="right")
         _menu_item(page, "Create Branch...").click()
-        _answer_prompt(page, "git-create-branch", None)
+        _answer_prompt(page, "git-create-branch", under_first, None)
         page.wait_for_timeout(300)
         assert len(_sent(frames, "gitAction")) == len(actions)
         # Checkout (Detached) fails on the dirty main checkout: the
@@ -900,7 +990,7 @@ def test_commit_actions_run_git_and_refresh(browser, harness, worktree):
         tabs_before = page.locator(".chat-tab").count()
         first.click(button="right")
         _menu_item(page, "Compare with...").click()
-        _answer_prompt(page, "git-compare-with", "v1")
+        _answer_prompt(page, "git-compare-with", under_first, "v1")
         _wait_tab_count(page, tabs_before + 1)
         _wait_content(page, "feature-file-sentinel-7c1e")
         titles = page.eval_on_selector_all(
@@ -909,6 +999,128 @@ def test_commit_actions_run_git_and_refresh(browser, harness, worktree):
         assert any("v1 \u2194 " + harness.shas["first"][:7] in t for t in titles)
     finally:
         context.close()
+
+
+@pytest.mark.parametrize("width", [1280, 390])
+def test_delete_question_grows_its_explorer_row(browser, harness, worktree, width):
+    """The Delete question is laid out in the entry's own row, in a
+    desktop window and in a phone-wide one: the row grows to hold the
+    question, which stays inside the row and inside the part of the
+    panel the tree shows; the entry's name keeps the row's first line;
+    both buttons lie inside the question and take a press; and Keep
+    gives the row its one line of 22px back."""
+    context, page, frames = _open_page(browser, harness, width)
+    try:
+        _show_task_info(page)
+        _open_explorer(page)
+        row = _explorer_row_sel("/feature.txt")
+        assert _box(page, row)["height"] == 22
+        _explorer_row(page, "feature.txt").click(button="right")
+        _menu_item(page, "Delete").click()
+        question = _question(page, "fs-delete", _in_row(row))
+        asked = _box(page, row)
+        box = _box(page, row + " > .inline-question")
+        assert asked["height"] >= 22 + box["height"]
+        assert _inside(box, asked)
+        assert _inside(box, _box(page, "#explorer-tree"))
+        name = _box(page, row + " > .explorer-name")
+        assert page.locator(row + " > .explorer-name").inner_text() == "feature.txt"
+        assert asked["top"] - 0.5 <= name["top"] and name["bottom"] <= asked["top"] + 22.5
+        assert name["bottom"] <= box["top"]
+        buttons = question.locator(".inline-question-btn")
+        assert buttons.all_inner_texts() == ["Delete", "Keep"]
+        for nth in (1, 2):
+            assert _inside(_box(page, f"{row} .inline-question-btn:nth-child({nth})"), box)
+            buttons.nth(nth - 1).click(trial=True)
+        buttons.nth(1).click()
+        question.wait_for(state="detached", timeout=5000)
+        assert _box(page, row)["height"] == 22
+        assert (harness.work_dir / "feature.txt").is_file()
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width", [1280, 390])
+def test_create_branch_question_is_under_its_commit(browser, harness, worktree, width):
+    """The Create Branch question is laid out right under its commit's
+    row, inside the part of the Source Control pane on show, in a
+    desktop window and in a phone-wide one.  Its text box has the
+    keyboard: what is typed next is the branch's name, and Enter sends
+    the action to the daemon."""
+    context, page, frames = _open_page(browser, harness, width)
+    sha = harness.shas["first"]
+    try:
+        _show_task_info(page)
+        _open_scm(page)
+        commit = f"#scm-graph .scm-commit[data-scm-sha='{sha}']"
+        page.locator(commit).click(button="right")
+        _menu_item(page, "Create Branch...").click()
+        question = _question(page, "git-create-branch", _under_commit(sha))
+        row = _box(page, commit)
+        box = _box(page, commit + " + .inline-question")
+        assert _inside(box, _box(page, "#scm-body"))
+        assert row["left"] <= box["left"] and box["right"] <= row["right"]
+        assert 0 <= box["top"] - row["bottom"] <= 8
+        assert _inside(_box(page, commit + " + .inline-question .inline-question-input"), box)
+        assert question.locator(".inline-question-input").evaluate(
+            "input => input === document.activeElement",
+        )
+        # The name of a branch that exists: the daemon's git refuses it
+        # (the notice says so), and the repository stays as the other
+        # tests of the module expect it.
+        page.keyboard.type("main")
+        page.keyboard.press("Enter")
+        question.wait_for(state="detached", timeout=5000)
+        page.wait_for_function(
+            "document.body.innerText.includes('already exists')", timeout=15000,
+        )
+        action = _sent(frames, "gitAction")[-1]
+        assert (action["action"], action["sha"], action["name"]) == ("createBranch", sha, "main")
+    finally:
+        context.close()
+
+
+@pytest.mark.parametrize("width", [1280, 390])
+def test_unsaved_changes_question_is_under_the_save_bar(browser, harness, worktree, width):
+    """Closing a file tab with unsaved edits asks in the tab's own view,
+    in a desktop window and in a phone-wide one: the question is laid
+    out right under the Save bar, inside the view; the editor under it
+    is shorter, not gone and not pushed out of the view; and Keep
+    editing gives the editor its height back."""
+    path = harness.work_dir / "asked-unsaved.txt"
+    path.write_text("alpha\n")
+    context, page, frames = _open_page(browser, harness, width)
+    view = "#content-tab-area .content-tab-view:not([style*='display: none'])"
+    editor = view + " > .content-monaco-holder"
+    try:
+        _inject_file_link(page, str(path), "lnk-unsaved")
+        page.click("#lnk-unsaved")
+        page.wait_for_selector(
+            f"{editor} .view-lines, {view} .content-code-fallback", timeout=30000,
+        )
+        if page.locator(view + " .content-code-fallback").count() > 0:
+            pytest.skip("Monaco CDN unreachable: no editor to leave unsaved edits in")
+        page.click(editor + " .view-lines")
+        page.keyboard.type("typed ")
+        page.wait_for_selector(".chat-tab.content-tab.content-dirty", timeout=10000)
+        before = _box(page, editor)
+        page.click(".chat-tab.content-tab.active .chat-tab-close")
+        tab_id = page.get_attribute(view, "data-tab-id")
+        under_bar = view + " > .content-save-bar + "
+        question = _question(page, f"close-dirty-{tab_id}", under_bar)
+        box = _box(page, under_bar + ".inline-question")
+        whole = _box(page, view)
+        assert 0 <= box["top"] - _box(page, view + " > .content-save-bar")["bottom"] <= 8
+        assert _inside(box, whole)
+        asked = _box(page, editor)
+        assert asked["top"] >= box["bottom"] and _inside(asked, whole)
+        assert 0 < asked["height"] < before["height"]
+        question.get_by_role("button", name="Keep editing", exact=True).click()
+        question.wait_for(state="detached", timeout=5000)
+        assert _box(page, editor) == before
+    finally:
+        context.close()
+        path.unlink()
 
 
 def _selected_names(page) -> list[str]:
@@ -981,6 +1193,7 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree)
             "Copy",
             "Copy Path",
             "Copy Relative Path",
+            "Add to Chat",
             "Delete",
         ]
         _menu_item(page, "Copy Path").click()
@@ -1037,13 +1250,16 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree)
         assert _selected_names(page) == []
 
         # Three files, the Delete key on one of them: one confirmation
-        # for all three, then every one is gone (b.txt survives).
+        # for all three, in the row that has the keyboard, then every
+        # one is gone (b.txt survives).
         _explorer_row(page, "a.txt").click(modifiers=["ControlOrMeta"])
         _explorer_row(page, "c.txt").click(modifiers=["ControlOrMeta"])
         _explorer_row(page, "d.txt").click(modifiers=["ControlOrMeta"])
         assert _selected_names(page) == ["a.txt", "c.txt", "d.txt"]
         _explorer_row(page, "d.txt").press("Delete")
-        message = _answer_confirm(page, "fs-delete", accept=True)
+        message = _answer_confirm(
+            page, "fs-delete", _in_row(_explorer_row_sel("/multi/d.txt")), accept=True,
+        )
         assert message.startswith("Delete 3 items?")
         for name in ("a.txt", "c.txt", "d.txt"):
             page.wait_for_selector(
@@ -1071,7 +1287,9 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree)
         assert _selected_names(page) == ["multi", "b.txt"]
         _explorer_row(page, "multi").click(button="right")
         _menu_item(page, "Delete").click()
-        message = _answer_confirm(page, "fs-delete", accept=True)
+        message = _answer_confirm(
+            page, "fs-delete", _in_row(_explorer_row_sel("/multi", ".is-dir")), accept=True,
+        )
         assert message.startswith("Delete 'multi'?")
         page.wait_for_selector(
             _explorer_row_sel("/multi", ".is-dir"), state="detached", timeout=15000,
@@ -1386,7 +1604,7 @@ def test_graph_file_diff_without_monaco_is_a_unified_diff(browser, harness, work
 
 
 # The open folder picker in the flow of the chat pane: its box, the
-# chat header's, the transcript's, the composer's and the pane's; its
+# bottom strip's, the transcript's, the composer's and the pane's; its
 # role and name; what would make it a dialog over the page; and whether
 # the transcript is what lies under its own middle.
 _PICKER_PLACE_JS = """
@@ -1401,7 +1619,7 @@ _PICKER_PLACE_JS = """
   const x = (out.left + out.right) / 2;
   const y = (out.top + out.bottom) / 2;
   return {
-    picker: box('folder-picker'), header: box('chat-header'), output: out,
+    picker: box('folder-picker'), strip: box('bottom-strip'), output: out,
     composer: box('input-area'), pane: box('app'),
     role: picker.getAttribute('role'),
     name: document.getElementById(picker.getAttribute('aria-labelledby')).textContent,
@@ -1415,11 +1633,11 @@ _PICKER_PLACE_JS = """
 
 
 def test_folder_picker_changes_the_workspace(browser, harness, worktree):
-    """The header's "Choose ..." picks the folder of the chat on screen.
+    """The strip's "Choose ..." picks the folder of the chat on screen.
 
-    The picker is no dialog over the page: it opens in the chat pane,
-    between the chat header and the transcript, and the page beside it
-    stays in use.  The Explorer and Source Control follow the chat's folder.  The
+    The picker is no dialog over the page: it opens at the top of the
+    chat pane, over the transcript, and the page beside it stays in
+    use.  The Explorer and Source Control follow the chat's folder.  The
     daemon keeps the folder with the chat's tab and records it among
     the recent ones (``pickWorkDir``): its own working directory, the
     default of every other chat, stays where it was (no ``setWorkDir``,
@@ -1430,6 +1648,9 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
     plain = str(harness.plain_dir)
     try:
         _open_explorer(page)
+        transcript_top = page.evaluate(
+            "document.getElementById('output').getBoundingClientRect().top"
+        )
         _open_workdir_picker(page)
         inp = page.locator("#folder-picker .folder-picker-input")
         page.wait_for_function(
@@ -1437,16 +1658,19 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
             f"{json.dumps(str(harness.work_dir.resolve()))}",
             timeout=15000,
         )
-        # A region named by its title, in the flow of the chat pane:
-        # under the chat header, over the transcript, with nothing modal
-        # in the page.  The transcript keeps most of its room and takes
-        # a click, which leaves the picker open.
+        # A region named by its title, in the flow of the chat pane: at
+        # its top, where the transcript began, and over the transcript,
+        # with nothing modal in the page.  The strip whose list opened
+        # it stays under the composer.  The transcript keeps most of
+        # its room and takes a click, which leaves the picker open.
         shown = page.evaluate(_PICKER_PLACE_JS)
         assert (shown["role"], shown["name"], shown["position"], shown["modal"]) == (
             "region", "Open Folder as Working Directory", "static", 0,
         )
-        assert shown["header"]["bottom"] <= shown["picker"]["top"] + 1
+        assert shown["picker"]["top"] == transcript_top
         assert shown["picker"]["bottom"] <= shown["output"]["top"] + 1
+        assert shown["output"]["bottom"] <= shown["composer"]["top"] + 1
+        assert shown["composer"]["bottom"] <= shown["strip"]["top"] + 1
         assert shown["pane"]["left"] <= shown["picker"]["left"]
         assert shown["picker"]["right"] <= shown["pane"]["right"]
         assert shown["output"]["bottom"] - shown["output"]["top"] > 200
@@ -1543,7 +1767,10 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         assert page.locator("#folder-picker").is_visible()
         page.press("#folder-picker .folder-picker-input", "Escape")
         page.wait_for_selector("#folder-picker", state="hidden")
-        assert page.evaluate("document.activeElement.id") == "chat-workdir"
+        assert page.evaluate(
+            "document.activeElement ==="
+            " document.querySelector('#chat-workdir-wrap .strip-select-btn')"
+        )
         assert page.eval_on_selector("#chat-workdir", "el => el.value") == plain
         assert [f["workDir"] for f in _sent(frames, "pickWorkDir")] == [plain]
         # Highlighting a folder in the list and pressing Select picks it:
@@ -2596,7 +2823,7 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
     are confined to it (a New File... lands on disk inside it) and the
     removed folder leaves nothing behind but the files on disk.  The
     Explorer has no control that makes a folder the working directory:
-    its first folder is the one the chat header's drop-down shows, and
+    its first folder is the one the bottom strip's drop-down shows, and
     it follows a pick made there.
     """
     context, page, frames = _open_page(browser, harness)
@@ -2666,7 +2893,7 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
         )
         assert (harness.plain_dir / "added.txt").is_file()
         (harness.plain_dir / "added.txt").unlink()
-        # The chat's folder is picked in the chat header.  Picking the
+        # The chat's folder is picked in the bottom strip.  Picking the
         # added folder there makes it the tree's first folder: it is
         # shown once, as the chat's folder, which no button removes.
         # The pick is the chat's own: the daemon keeps its working

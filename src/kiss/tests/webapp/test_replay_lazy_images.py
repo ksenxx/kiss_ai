@@ -22,6 +22,10 @@ real Chromium (Playwright):
   panel shows its top) is not asked for until the page scrolls down to
   it; then the real reply makes the browser decode it
   (``naturalWidth > 0``);
+* reloaded, the task that is over has its Artifacts line for the
+  picture the daemon holds (the ``pictured`` of its ``trajectory``
+  stub); opened, the line has the daemon send the Trajectory panel's
+  events and shows the picture;
 * a handle the daemon cannot serve marks the picture missing.
 """
 
@@ -168,6 +172,30 @@ class TestReplayLazyImages:
             assert page.evaluate(
                 "() => document.querySelectorAll('#output img.tr-img-lazy').length"
             ) == 0
+
+            # Reloaded, the task that is over has the lines of the chat
+            # after its Trajectory panel, which comes empty again: the
+            # Artifacts line stands for the picture the daemon holds,
+            # folded, and nothing was asked for.  Opened, it has the
+            # daemon send the panel's events and shows their picture,
+            # while the panel stays folded.
+            sent.clear()
+            page.reload()
+            line = page.locator(
+                "#output > .trajectory.lazy-unloaded + #task-info"
+                " + .compact-timeline + .compact-artifacts"
+            )
+            expect(line).to_have_count(1, timeout=30000)
+            assert page.locator("#output img").count() == 0
+            assert [f for f in sent if f.get("type") == "getTaskEvents"] == []
+            line.locator("> .tc-h").click()
+            page.wait_for_function(
+                "() => { const i = document.querySelector('#output > .compact-artifacts img');"
+                " return i && i.complete && i.naturalWidth > 0; }",
+                timeout=30000,
+            )
+            assert len([f for f in sent if f.get("type") == "getTaskEvents"]) == 1
+            assert page.locator("#output > .trajectory.collapsed:not(.lazy-unloaded)").count() == 1
         finally:
             context.close()
 

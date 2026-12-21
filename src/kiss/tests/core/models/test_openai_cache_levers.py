@@ -32,22 +32,27 @@ the test it receives what an adapter sends to ``openrouter.ai``, to
 ``api.openai.com``, to Amazon Bedrock's runtime endpoint or to a gateway of
 the user's own.  No code is replaced.
 
-Not reachable without a test double, and so not covered here: a keep-alive
-ping whose worker thread the abort cannot wake (``_await_call`` abandons
-it; a local socket always wakes).
+A keep-alive ping whose worker the abort finds before any socket exists is
+held where a resolver that does not answer holds it, at the entry of
+``socket.getaddrinfo`` (``kiss.tests.server.pause.Pause``, a
+``sys.monitoring`` hook: no code is replaced).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import socket
 import threading
 import time
 from collections import UserDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from functools import partial
 from types import MappingProxyType
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from openai.types.responses import EasyInputMessage, ResponseInputText
@@ -57,10 +62,16 @@ from kiss.core import prompt_cache_keepalive as keepalive
 from kiss.core import stop_signal
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
+from kiss.core.kiss_error import KISSError
 from kiss.core.models import openai_compatible_model2 as responses_adapter
 from kiss.core.models.bedrock_openai_model import BASE_URL_ENV_VAR
-from kiss.core.models.model import SYSTEM_CACHE_BREAK, hand_off_conversation
+from kiss.core.models.model import (
+    SYSTEM_CACHE_BREAK,
+    hand_off_conversation,
+    openrouter_provider,
+)
 from kiss.core.models.model_info import calculate_cost, model
+from kiss.server.json_printer import JsonPrinter
 from kiss.tests.agents.sorcar.local_model_server import (
     PingAnsweringHandler,
     ScriptedHandler,
@@ -70,12 +81,19 @@ from kiss.tests.agents.sorcar.local_model_server import (
     serve,
     text_body,
 )
-from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
+from kiss.tests.core.models.openai_sse_harness import (
+    Reply,
+    Request,
+    ScriptedOpenAIServer,
+    responses_event,
+)
+from kiss.tests.core.models.test_abortable_network_backend import _to_port
 from kiss.tests.core.models.test_bedrock_claude import _set_aws
 from kiss.tests.core.models.test_openai_compatible_model2 import (
     _echo,
     _tool_call_stream_sse_body,
 )
+from kiss.tests.server.pause import Pause, any_call
 
 CLAUDE = "openrouter/anthropic/claude-haiku-5.5"
 OLD_CLAUDE = "openrouter/anthropic/claude-haiku-4.5"  # thinks within a token budget
@@ -124,6 +142,11 @@ WRITING_PING = responses_body(
     cache_write_tokens=7_900,
     status="incomplete",
 )
+# The upstream failed after it had read the prompt, which is billed.
+UPSTREAM_FAILED = {"code": "server_error", "message": "upstream failed"}
+FAILED_PING = json.dumps(
+    {**json.loads(WARM_PING), "status": "failed", "error": UPSTREAM_FAILED}
+).encode()
 
 # How long ``slow_tool`` runs.
 _SLOW_TOOL_SECONDS = 1.0
@@ -748,9 +771,16 @@ def _ping_handler(ping_body: bytes) -> type[PingAnsweringHandler]:
 
 
 def _run_agent(
-    steps: int, route: str = OPENROUTER, model_name: str = CLAUDE, **config: Any
+    steps: int,
+    route: str = OPENROUTER,
+    model_name: str = CLAUDE,
+    printer: JsonPrinter | None = None,
+    **config: Any,
 ) -> KISSAgent:
-    """Run a real agent that calls ``slow_tool`` and finishes, sending its requests to *route*."""
+    """Run a real agent that calls ``slow_tool`` and finishes, sending its requests to *route*.
+
+    With a *printer* its steps are streamed, as those of every task with a client are.
+    """
     agent = KISSAgent("cache-levers")
     result = agent.run(
         model_name=model_name,
@@ -759,6 +789,7 @@ def _run_agent(
         tools=[slow_tool],
         max_steps=steps + 2,
         max_budget=50.0,
+        printer=printer,
         verbose=False,
         model_config={"base_url": route, "api_key": "local", "use_responses_api": True, **config},
     )
@@ -864,29 +895,68 @@ def _ignore_token(_token: str) -> None:
     """A token callback: its presence makes the adapter stream."""
 
 
+# ``WARM_PING`` with the routing metadata OpenRouter sends on request: Google served it.
+GOOGLE_PING = json.dumps(
+    {
+        **json.loads(WARM_PING),
+        "openrouter_metadata": {
+            "endpoints": {"available": [{"provider": "Google", "selected": True}]}
+        },
+    }
+).encode()
+
+
+def _stream_of(*events: tuple[str, bytes]) -> Reply:
+    """A streamed reply, of a step or of a ping: one event for each ``(type, response body)``."""
+    return Reply(
+        sse_chunks=[responses_event(kind, {"response": json.loads(body)}) for kind, body in events]
+    )
+
+
 def _echo_stream_or_ping(request: Request) -> Reply:
-    """Answer a streamed step with an ``echo`` call, a ping with its usage."""
-    if request.body.get("stream"):
+    """Answer a streamed step with an ``echo`` call and a ping, streamed or not, with its usage."""
+    if request.body.get("max_output_tokens") != 1:
         return Reply(sse_chunks=[_tool_call_stream_sse_body(args_text='{"text":"hi"}')])
+    if request.body.get("stream"):
+        return _stream_of(("response.in_progress", OK_REPLY), ("response.incomplete", GOOGLE_PING))
     return Reply(json_body=json.loads(WARM_PING))
 
 
-def test_a_ping_of_a_streamed_step_is_sent_unstreamed() -> None:
-    """The ping is the step as it was sent, capped at one output token."""
+def _echo_stream_or(ping_reply: Reply, request: Request) -> Reply:
+    """Answer as :func:`_echo_stream_or_ping`, but a ping with *ping_reply*."""
+    if request.body.get("max_output_tokens") != 1:
+        return _echo_stream_or_ping(request)
+    return ping_reply
+
+
+def _streamed_adapter() -> Any:
+    """A Claude adapter on OpenRouter's route that streams its steps."""
+    return model(
+        CLAUDE,
+        model_config={
+            "base_url": OPENROUTER,
+            "api_key": "local",
+            "use_responses_api": True,
+            "system_instruction": TWO_PART_PROMPT,
+            # A cap and a stream flag of the caller's own, which the SDK
+            # merges into the request last.
+            "extra_body": {"max_output_tokens": 800, "stream": True},
+            "stream_options": {"include_obfuscation": False},
+        },
+        token_callback=_ignore_token,
+    )
+
+
+def test_a_ping_of_a_streamed_step_is_streamed() -> None:
+    """The ping is the step as it was sent, stream and all, capped at one output token.
+
+    OpenRouter keeps the thinking of a Claude conversation's earlier turns
+    only in a request sent the way the replies came, so a streamed step
+    sent again unstreamed is another prompt: it reads the cache up to the
+    first turn that thought and writes the rest once more.
+    """
     with ScriptedOpenAIServer(_echo_stream_or_ping) as server, _routed_to(server.base_url):
-        adapter = model(
-            CLAUDE,
-            model_config={
-                "base_url": OPENROUTER,
-                "api_key": "local",
-                "use_responses_api": True,
-                "system_instruction": TWO_PART_PROMPT,
-                # A cap and a stream flag of the caller's own, which the SDK
-                # merges into the request last.
-                "extra_body": {"max_output_tokens": 800, "stream": True},
-            },
-            token_callback=_ignore_token,
-        )
+        adapter = _streamed_adapter()
         assert adapter.keep_prompt_cache_warm({}) is None  # nothing was sent yet
         adapter.initialize("Echo hi.")
         adapter.conversation.append({"role": "user", "content": [_plain("Twice.")]})
@@ -894,15 +964,67 @@ def test_a_ping_of_a_streamed_step_is_sent_unstreamed() -> None:
         # What happens to the stored conversation afterwards is not in the provider's cache.
         adapter.conversation[0]["content"][0]["text"] = "Edited later."
         adapter.conversation.append({"role": "user", "content": "Added later."})
-        assert adapter.keep_prompt_cache_warm({}) is not None
+        response = adapter.keep_prompt_cache_warm({})
         step, ping = (request.body for request in server.requests)
     assert step["stream"] is True and step["max_output_tokens"] == 800
+    assert step["stream_options"] == {"include_obfuscation": False}
     assert step["input"][1:] == [
         {"role": "user", "content": [_plain("Echo hi.")]},
         {"role": "user", "content": [_marked("Twice.")]},
     ]
-    unstreamed = {k: v for k, v in step.items() if k not in ("stream", "stream_options")}
-    assert ping == {**unstreamed, "max_output_tokens": 1}
+    assert ping == {**step, "max_output_tokens": 1}
+    # The response the stream ended with is the ping's bill: 19,900 tokens read, from Google.
+    assert adapter.extract_input_output_token_counts_from_response(response)[:3] == (100, 1, 19_900)
+    assert openrouter_provider(response) == "Google"
+
+
+_IN_PROGRESS = responses_event("response.in_progress", {"response": json.loads(OK_REPLY)})
+_FAILED = responses_event("response.failed", {"response": json.loads(FAILED_PING)})
+# The event alone says that the response failed: the response has no status and no error.
+_FAILED_UNSAID = responses_event(
+    "response.failed", {"response": {**json.loads(WARM_PING), "status": None}}
+)
+# The event carries the error itself and no response.
+_BARE_ERROR = responses_event("error", UPSTREAM_FAILED)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "stays_open", "error", "billed"),
+    [
+        pytest.param([_IN_PROGRESS], False, "without a response", False, id="the stream ends"),
+        pytest.param([_IN_PROGRESS, _FAILED], True, "upstream failed", True, id="response.failed"),
+        pytest.param([_FAILED_UNSAID], True, "answered as failed", True, id="failed, unsaid"),
+        pytest.param([_BARE_ERROR], True, "upstream failed", False, id="a bare error event"),
+    ],
+)
+def test_a_streamed_ping_that_ends_in_no_usable_response_is_a_failed_ping(
+    monkeypatch: pytest.MonkeyPatch, chunks: list[bytes], stays_open: bool, error: str, billed: bool
+) -> None:
+    """It fails at the event that says so, though the peer keeps the stream open after it.
+
+    What a failed response says it read is billed: the error carries the response.
+    """
+    monkeypatch.setattr(responses_adapter, "_PING_TIMEOUT_SECONDS", 5.0)
+    closed = threading.Event()
+    reply = Reply(sse_chunks=chunks, hold=closed if stays_open else None)
+    with (
+        ScriptedOpenAIServer(partial(_echo_stream_or, reply)) as server,
+        _routed_to(server.base_url),
+    ):
+        adapter = _streamed_adapter()
+        adapter.initialize("Echo hi.")
+        adapter.generate_and_process_with_tools({"echo": _echo})
+        try:
+            with pytest.raises(KISSError, match=error) as failed:
+                adapter.keep_prompt_cache_warm({})
+        finally:
+            closed.set()
+    if billed:
+        assert isinstance(failed.value, keepalive.PingFailedError)
+        usage = adapter.extract_input_output_token_counts_from_response(failed.value.response)
+        assert usage[:3] == (100, 1, 19_900)
+    else:
+        assert not isinstance(failed.value, keepalive.PingFailedError)
 
 
 _LOW_EFFORT = {"effort": "low", "summary": "auto"}
@@ -961,6 +1083,14 @@ _LOW_EFFORT = {"effort": "low", "summary": "auto"}
             _LOW_EFFORT,
             True,
             id="alias",
+        ),
+        # An unstreamed step leaves without its ``stream_options``, and so does its ping.
+        pytest.param(
+            CLAUDE,
+            {"reasoning_effort": "low", "stream_options": {"include_obfuscation": False}},
+            _LOW_EFFORT,
+            True,
+            id="stream options of a step that was not streamed",
         ),
     ],
 )
@@ -1050,7 +1180,7 @@ class _StepsAndPings:
 
 
 def test_a_ping_that_hangs_is_given_up_before_the_next_step_is_sent(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The tool ends while the ping hangs: the agent's next request waits for the ping's end."""
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.2)
@@ -1063,9 +1193,13 @@ def test_a_ping_that_hangs_is_given_up_before_the_next_step_is_sent(
             agent = _run_agent(2)
         finally:
             gate.set()
-    # The 1 s tool was over 0.7 s before the ping was given up.
     assert len(responder.pings) == 1 and len(responder.steps) == 2
-    assert responder.steps[1] - responder.pings[0] >= 1.5
+    # The 1 s tool was over 0.7 s before the ping was given up, 1.5 s after
+    # it was started.  The keep-alive's warning marks that moment on the wall
+    # clock (the server notes an arrival on the monotonic one): the next step
+    # arrived after it, however long the ping took to reach the server.
+    [given_up] = [r.created for r in caplog.records if "ping given up after" in r.getMessage()]
+    assert responder.steps[1] + (time.time() - time.monotonic()) >= given_up
     # The ping returned no usage: the two steps are all that was billed.
     assert agent.total_tokens_used == 20_050 + 21_020
 
@@ -1147,6 +1281,136 @@ def test_a_ping_the_gateway_rejects_ends_the_pings_and_not_the_task(
         agent = _run_agent(2)
     assert len(responder.pings) == 1 and len(responder.steps) == 2
     assert agent.total_tokens_used == 20_050 + 21_020
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param({"status": "failed"}, id="failed"),
+        pytest.param({"error": UPSTREAM_FAILED}, id="incomplete for an error"),
+    ],
+)
+def test_a_ping_answered_as_failed_is_billed_and_keeps_nothing_warm(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: dict[str, Any]
+) -> None:
+    """The reply reports 19,900 tokens read and a failure: nothing says the cache holds them."""
+    ping_body = json.dumps({**json.loads(WARM_PING), **failure}).encode()
+    with caplog.at_level(logging.INFO, logger="kiss.core.kiss_agent"):
+        agent, _steps, pings = _run_with_pings(monkeypatch, ping_body)
+    # It ends the pings of its tool call, as one the gateway rejects does.
+    assert len(pings) == 1 and "kept warm" not in caplog.text
+    # What it read was billed all the same: its 20,001 tokens beside the two steps'.
+    assert agent.total_tokens_used == 20_050 + 21_020 + 20_001
+
+
+def test_the_pings_of_a_streamed_step_are_recorded_as_pings_and_leave_its_footer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An agent with a printer streams its steps, and so their pings, each a billed call.
+
+    The footer under the tool's result, which the model reads next, stays
+    the step's: its context is the 20,000 tokens it read and the 50 it
+    wrote, where the context of a ping is its own 20,001.
+    """
+    monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.2)
+    printer = JsonPrinter()
+    printer._thread_local.task_id = "cache-levers"
+    printer.start_recording()
+    steps: list[bytes | Reply] = [
+        _stream_of(("response.completed", step)) for step in (_slow_step("call_0"), FINISH_STEP)
+    ]
+    responder = _StepsAndPings(steps, _stream_of(("response.incomplete", WARM_PING)))
+    with ScriptedOpenAIServer(responder) as server, _routed_to(server.base_url):
+        _run_agent(2, printer=printer)
+        bodies = [request.body for request in server.requests]
+    assert len(responder.pings) >= 2 and all(body["stream"] for body in bodies)
+    calls = [event for event in printer.stop_recording() if event["type"] == "llm_call"]
+    pinged = [call.get("ping", False) for call in calls]
+    assert pinged == [False, *[True] * len(responder.pings), False]
+    assert "Context: 20,050/" in json.dumps(bodies[-1]["input"][-1])
+
+
+def test_a_ping_answered_as_failed_while_the_task_stops_is_billed_without_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The Stop lands while the failed reply is reported: the stop accounts for the pings' end.
+
+    The reply was served, so it is billed as any failed one is; the warning is for a ping
+    that failed while its task went on.
+    """
+    echo_step = responses_body([responses_call_item("echo", {"text": "hi"})])
+    responder = _StepsAndPings([echo_step], Reply(json_body=json.loads(FAILED_PING)))
+    task_stop = threading.Event()
+    with ScriptedOpenAIServer(responder) as server, _routed_to(server.base_url):
+        adapter = _build(OPENROUTER, CLAUDE, TWO_PART_PROMPT)
+        _tool_round_trip(adapter)
+        stop_signal.set_thread_stop_event(task_stop)
+        try:
+            keep_alive = keepalive.PromptCacheKeepAlive(adapter, {}, None, 0.0, max_pings=2)
+        finally:
+            stop_signal.set_thread_stop_event(None)
+        with (
+            caplog.at_level(logging.DEBUG, logger=keepalive.__name__),
+            Pause(keepalive.PingFailedError.__init__.__code__, any_call) as reported,
+            keep_alive,
+        ):
+            assert reported.paused.wait(10), "the ping was not answered as failed"
+            task_stop.set()
+            reported.release()
+    usage = [
+        adapter.extract_input_output_token_counts_from_response(response)[:3]
+        for response in keep_alive.responses
+    ]
+    assert usage == [(100, 1, 19_900)] and keep_alive.last_ping_at is None
+    assert len(responder.pings) == 1
+    assert [record.levelname for record in caplog.records if record.name == keepalive.__name__] == [
+        "DEBUG"
+    ]
+
+
+def _join_started_since(earlier: set[threading.Thread], *names: str) -> None:
+    """Wait for the threads called *names* that were started after *earlier* was taken."""
+    for thread in set(threading.enumerate()) - earlier:
+        if thread.name in names:
+            thread.join(20)
+            assert not thread.is_alive(), thread.name
+
+
+@pytest.mark.parametrize("given_up_by", ["stop", "deadline"])
+def test_a_ping_given_up_while_it_connects_is_never_sent(
+    monkeypatch: pytest.MonkeyPatch, given_up_by: str
+) -> None:
+    """A resolver that answers after the ping was given up finds nothing left to send.
+
+    ``getaddrinfo`` takes no timeout.  The address lookup of the ping's
+    connection is held at its entry, as a resolver that does not answer
+    holds it, past the ping's deadline or the task's Stop: the request
+    must not leave once the lookup returns, when the tool call it was to
+    keep warm is long over and nobody reads, or bills, its reply.
+    """
+    echo_step = responses_body([responses_call_item("echo", {"text": "hi"})])
+    responder = _StepsAndPings([echo_step], Reply(json_body=json.loads(WARM_PING)))
+    stop = threading.Event()
+    ping: dict[str, Any] = {}
+    if given_up_by == "deadline":
+        monkeypatch.setattr(responses_adapter, "_PING_TIMEOUT_SECONDS", 0.5)
+    with ScriptedOpenAIServer(responder) as server, _routed_to(server.base_url):
+        adapter = _build(OPENROUTER, CLAUDE, TWO_PART_PROMPT)
+        _tool_round_trip(adapter)
+        earlier = set(threading.enumerate())
+        pinger = threading.Thread(target=_ping_carrying_stop, args=(adapter, stop, ping))
+        port = urlsplit(server.base_url).port
+        assert port is not None
+        with Pause(socket.getaddrinfo.__code__, partial(_to_port, port)) as lookup:
+            pinger.start()
+            assert lookup.paused.wait(10), "the ping never looked its host up"
+            if given_up_by == "stop":
+                stop.set()
+            pinger.join(20)
+            assert isinstance(ping.get("error"), TimeoutError), ping
+        # The lookup has returned: the connection comes up with nobody waiting for it.
+        _join_started_since(earlier, "openai-keepalive-ping", "model-connect")
+        assert responder.pings == []
 
 
 # --------------------------------------------------------------------------

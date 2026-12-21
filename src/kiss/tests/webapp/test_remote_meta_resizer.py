@@ -2,9 +2,9 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests for resizing the docked task-info panel.
+"""End-to-end tests for resizing the docked side panel.
 
-Desktop mode (viewport >= 900px) docks the task-info panel on the
+Desktop mode (viewport >= 900px) docks the side panel on the
 RIGHT of the chat.  Like the history panel on the left it has a drag
 handle — ``#meta-resizer``, a 5px column of the window between the
 chat and the panel's LEFT edge — that resizes it: a drag may collapse
@@ -149,7 +149,7 @@ def _open_desktop_page(browser: Browser, url: str, width: int) -> Page:
 
 
 def _drag_meta_resizer_to(page: Page, x: float) -> None:
-    """Drag the task-info panel's resize handle, whose right edge is the
+    """Drag the side panel's resize handle, whose right edge is the
     panel's left edge, as far as puts that edge at viewport ``x`` (the
     pointer stays inside the window)."""
     box = page.locator("#meta-resizer").bounding_box()
@@ -243,7 +243,7 @@ def test_drag_left_stops_where_the_chat_keeps_its_minimum(
     remote_url: str,
 ) -> None:
     """A drag across the whole window stops where the chat column —
-    between the history panel and the task-info panel — keeps 360px."""
+    between the history panel and the side panel — keeps 360px."""
     page = _open_desktop_page(browser, remote_url, 1920)
     try:
         _drag_meta_resizer_to(page, 0)
@@ -264,7 +264,7 @@ def test_both_panels_widened_cannot_crush_the_chat(
     remote_url: str,
 ) -> None:
     """Widening the history panel first must shrink how far the
-    task-info panel may grow: after both drags the chat keeps 360px."""
+    side panel may grow: after both drags the chat keeps 360px."""
     page = _open_desktop_page(browser, remote_url, 1920)
     try:
         # Widen the history panel as far as it goes ...
@@ -274,7 +274,7 @@ def test_both_panels_widened_cannot_crush_the_chat(
         page.mouse.down()
         page.mouse.move(1900, box["y"] + 200, steps=8)
         page.mouse.up()
-        # ... then try to widen the task-info panel across the window.
+        # ... then try to widen the side panel across the window.
         _drag_meta_resizer_to(page, 0)
         geo = page.evaluate(_GEOMETRY_JS)
         assert geo["chatWidth"] >= MIN_CHAT_W - 1, (
@@ -335,49 +335,64 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
     browser: Browser,
     remote_url: str,
 ) -> None:
-    """Long meta values on a short window overflow the panel; the Task
-    Info body, which holds the list, scrolls INSIDE the panel (like the
-    history panel's #history-list) so the drag handle keeps running
-    along the panel's whole edge and stays under the mouse at any scroll
-    position."""
+    """Long machine names on a short window overflow the panel; the
+    body of the panel's first section, which holds the list of the
+    machines, scrolls INSIDE the panel (like the history panel's
+    #history-list) so the drag handle keeps running along the panel's
+    whole edge, down to the strip along the window's bottom, and stays
+    under the mouse at any scroll position."""
     page = _open_desktop_page(browser, remote_url, 1000)
     try:
         page.set_viewport_size({"width": 1000, "height": 300})
         page.wait_for_selector("body.remote-desktop", state="attached")
-        # Fill the bullets with realistic long values and collapse the
-        # panel so overflow-wrap:anywhere stacks them far past the
-        # viewport height.
+        # The list is all the section shows in a release, and what its
+        # Machines tab shows where the installation has several users.
+        machines_tab = page.locator("#meta-machines-tab")
+        if machines_tab.count():
+            machines_tab.click()
+        # List machines with realistic long names and collapse the
+        # panel so that the rows wrap far past the viewport height.
         page.evaluate(
             """
             () => {
-              const long = 'ksen-vm-32.c.r2eg-441800.internal (x86_64)';
-              for (const id of ['meta-tokens', 'meta-cost', 'meta-steps',
-                                'meta-time', 'meta-workdir']) {
-                document.getElementById(id).textContent = long + ' ' + long;
-              }
+              const long = 'ksen-vm-32.c.r2eg-441800.internal';
+              window.dispatchEvent(new MessageEvent('message', {data: {
+                type: 'machines', checkedAt: 1, machines: [
+                  {name: 'this-' + long, address: 'this machine', local: true,
+                   status: 'reachable'},
+                  {name: 'build-' + long, address: 'ksen@build-' + long,
+                   status: 'reachable'},
+                ]}}));
             }
             """
         )
+        assert page.locator("#meta-machines-pane .machines-name:visible").all_text_contents() == [
+            "this-ksen-vm-32.c.r2eg-441800.internal",
+            "build-ksen-vm-32.c.r2eg-441800.internal",
+        ]
         _drag_meta_resizer_to(page, 1000 - 60)
         state = page.evaluate(
             """
             () => {
               const panel = document.getElementById('meta-panel');
-              const body = document.getElementById('meta-section-info-body');
+              const body = document.getElementById('meta-machines-pane');
               body.scrollTop = body.scrollHeight;
               panel.scrollTop = panel.scrollHeight;
               const pr = panel.getBoundingClientRect();
               const rr = document
                 .getElementById('meta-resizer')
                 .getBoundingClientRect();
-              const probe = document.elementFromPoint(
-                pr.left - 3,
-                window.innerHeight - 20,
-              );
+              const strip = document
+                .getElementById('bottom-strip')
+                .getBoundingClientRect();
+              const probe = document.elementFromPoint(pr.left - 3, strip.top - 20);
               return {
                 overflows: body.scrollHeight > body.clientHeight,
                 bodyScrolled: body.scrollTop,
                 panelScrolled: panel.scrollTop,
+                panelBottom: pr.bottom,
+                stripTop: strip.top,
+                stripBottom: strip.bottom,
                 resizerTop: rr.top,
                 resizerBottom: rr.bottom,
                 probeId: probe ? probe.id : null,
@@ -386,17 +401,19 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
             """
         )
         assert state["overflows"] is True, (
-            f"the long values must overflow the collapsed panel: {state}"
+            f"the long names must overflow the collapsed panel: {state}"
         )
         assert state["bodyScrolled"] > 0, (
-            f"the Task Info body is what scrolls the list: {state}"
+            f"the section's body is what scrolls the list: {state}"
         )
         assert state["panelScrolled"] == 0, (
-            "the PANEL itself must not scroll (the Task Info body scrolls "
+            "the PANEL itself must not scroll (the section's body scrolls "
             f"inside it), or the handle scrolls away with the content: {state}"
         )
         assert state["resizerTop"] == pytest.approx(0, abs=2), state
-        assert state["resizerBottom"] == pytest.approx(300, abs=2), (
+        # The panel ends where the strip along the window's bottom begins.
+        assert state["stripBottom"] == 300 and state["panelBottom"] == state["stripTop"], state
+        assert state["resizerBottom"] == pytest.approx(state["panelBottom"], abs=2), (
             f"the handle must keep running along the panel's whole edge: {state}"
         )
         assert state["probeId"] == "meta-resizer", (

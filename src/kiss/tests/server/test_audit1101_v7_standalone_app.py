@@ -970,6 +970,11 @@ def _picker_of(local_state: Path) -> object:
     return standalone_app.disable_profile_picker(local_state.parent)
 
 
+def _window_grant_of(preferences: Path) -> object:
+    profile = preferences.parent
+    return standalone_app.allow_window_management(profile.parent, profile.name, "http://127.0.0.1:1")
+
+
 def _launch_logging_to(log: Path) -> object:
     return standalone_app.launch(["/bin/true"], log, foreground=False)
 
@@ -985,6 +990,7 @@ def _launch_logging_to(log: Path) -> object:
         ),
         ("tabs.json", _tabs_of, []),
         ("Local State", _picker_of, False),
+        ("Preferences", _window_grant_of, False),
         ("Info.plist", standalone_app.read_plist, None),
         ("kiss-app.log", _launch_logging_to, OSError),
         (".app.lock", standalone_app._lock_shared, OSError),

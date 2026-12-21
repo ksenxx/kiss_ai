@@ -4,12 +4,14 @@
 # add your name here
 """History typography through real SQLite, WSS, rendering and Chromium layout."""
 
+import time
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
 from kiss.agents.sorcar import persistence
+from kiss.agents.sorcar.machines import local_machine_name
 from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
 from kiss.tests.webapp.test_history_filter_menu import pick_filter_option
@@ -29,8 +31,14 @@ def test_history_task_text_matches_chat_header(theme: str, tmp_path: Path) -> No
     harness = _ServerHarness()
     try:
         title = "History task typography matches its chat header"
+        # The label must use the finish, not the launch four hours earlier.
+        finished = int(time.time() * 1000) - 210 * 60_000
         task_id, _ = persistence._add_task(
-            title, "history-font-chat", {"work_dir": str(harness.work_dir)},
+            title, "history-font-chat", {
+                "work_dir": str(harness.work_dir),
+                "startTs": finished - 4 * 3_600_000,
+                "endTs": finished,
+            },
         )
         persistence._save_task_result("done", task_id=task_id)
         with sync_playwright() as playwright:
@@ -54,6 +62,8 @@ def test_history_task_text_matches_chat_header(theme: str, tmp_path: Path) -> No
                 expect(header).to_be_visible()
                 header_font = header.evaluate(_FONT)
                 assert header_font[2] == "400"
+                label = f"done 3 hours ago · {local_machine_name()}"
+                expect(page.locator(".history-chat-header > .sidebar-item-sub")).to_have_text(label)
                 # The "Show details" chevron left of the chat's "…" button
                 # unfolds its task rows (a click on the header itself opens
                 # the chat).
@@ -61,6 +71,9 @@ def test_history_task_text_matches_chat_header(theme: str, tmp_path: Path) -> No
                 text = page.locator("#history-list .running-item > .sidebar-item-text")
                 expect(text).to_be_visible()
                 expect(text).to_have_text(title)
+                subtitle = page.locator("#history-list .running-item > .sidebar-item-sub")
+                expect(subtitle).to_be_visible()
+                expect(subtitle).to_have_text(label)
                 assert text.evaluate(_FONT) == header_font
 
                 # Hovering must not change its font.
@@ -72,6 +85,7 @@ def test_history_task_text_matches_chat_header(theme: str, tmp_path: Path) -> No
                 # (Group by: None in the Filter and group menu).
                 pick_filter_option(page, "group", "None")
                 expect(page.locator("#history-list")).to_have_class("legacy-view")
+                expect(subtitle).to_have_text(label)
                 expect(text).to_be_visible()
                 assert text.evaluate(_FONT) == header_font
             finally:

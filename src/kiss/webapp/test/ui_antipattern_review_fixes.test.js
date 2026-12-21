@@ -4,18 +4,22 @@
 // add your name here
 //
 // End-to-end (jsdom) regression tests for the review findings on the
-// in-page dialog work in media/main.js:
+// in-page dialog work in media/main.js.  A question is asked in place
+// (in the Explorer row of its entry, under its commit, under the Save
+// bar of its file), never in the notification area:
 //
 //   R1-1  Git prompts (Create Branch / Create Tag / Compare with) act on
 //         the repository and tab they were opened from, not on whatever
 //         is selected when the prompt is submitted.
 //   R1-2  "Save and close" closes a tab that became clean while the
 //         question was open.
-//   R1-3  "Keep editing" (and Escape / X) withdraws a pending
+//   R1-3  "Keep editing" (and Escape) withdraws a pending
 //         save-and-close without cancelling the save.
-//   R1-4  Dismissing a dialog by its X, replacing a dialog with the same
-//         id, or chaining prompts (Create Tag step 2) hands focus back
-//         to the original opener, never to <body>.
+//   R1-4  Cancelling a question, replacing one with the same id, or
+//         chaining prompts (Create Tag step 2) hands focus back to the
+//         original opener, never to <body>.
+//   C1    Where a question is asked, what it keeps through a repaint of
+//         the tree or graph around it, and when it is withdrawn.
 //   R2-1  A promptlet-add acknowledgement clears only the acknowledged
 //         text, not a newer draft.
 //   R2-2  Inline Delete / Keep confirms answer Escape without closing the
@@ -43,11 +47,106 @@ function switchWorkDir(win, dir) {
 }
 
 function dirtyQuestion(win) {
-  return win.document.querySelector('[data-notification-id^="close-dirty-"]');
+  return win.document.querySelector(
+    '.inline-question[data-question-id^="close-dirty-"]',
+  );
+}
+
+/** The graph's row of commit *sha*. */
+function commitRow(win, sha) {
+  return h
+    .all(win, '#scm-graph .scm-commit')
+    .find(el => el.dataset.scmSha === sha);
+}
+
+/**
+ * Answer the newest gitStatus and gitLog requests: the repository at
+ * *repo* lists the commits *shas*, newest first.
+ */
+function answerScm(win, posted, repo, shas) {
+  const status = h.ofType(posted, 'gitStatus').pop();
+  const log = h.ofType(posted, 'gitLog').pop();
+  h.send(win, {
+    type: 'gitStatus',
+    token: status.token,
+    workDir: repo,
+    repo,
+    branch: 'main',
+    changes: [],
+  });
+  h.send(win, {
+    type: 'gitLog',
+    token: log.token,
+    workDir: repo,
+    repo,
+    head: shas[0],
+    commits: shas.map((sha, i) => ({
+      sha,
+      shortSha: sha.slice(0, 7),
+      parents: shas.slice(i + 1, i + 2),
+      author: 'A',
+      date: new Date().toISOString(),
+      subject: 'commit ' + sha.slice(0, 7),
+      message: 'commit ' + sha.slice(0, 7),
+      refs: [],
+    })),
+  });
+}
+
+/**
+ * The user moves to a new chat on the same repository while the
+ * question *asked* is open under commit *row*: it must still be there.
+ * Returns the chat it was asked in.
+ */
+function moveToAnotherChat(win, asked, row) {
+  const openedOn = win._testApi.getActiveTabId();
+  win._testApi.createNewTab();
+  assert.notStrictEqual(win._testApi.getActiveTabId(), openedOn);
+  assert.ok(asked.isConnected, 'the question is still asked');
+  assert.strictEqual(asked.previousElementSibling, row, 'under its commit');
+  return openedOn;
 }
 
 function closeControl(win) {
   return win.document.querySelector('.chat-tab.content-tab .chat-tab-close');
+}
+
+/** The text of the notice of a refused sidebar action, or null. */
+function actionError(win) {
+  const notice = h.toast(win, 'sidebar-action-error');
+  return (
+    notice && notice.querySelector('.kiss-notification-message').textContent
+  );
+}
+
+/**
+ * The daemon is back as a new version: its `tipsData` folds every
+ * section of the side panel's stack.  It is the one fold that needs no
+ * gesture of the user's, so the one that can happen under an open menu
+ * (a press on a section's chevron closes the menu first).
+ */
+function foldSections(win) {
+  const version = '2026.12.18';
+  h.send(win, {type: 'tipsData', tips: [], show: false, version});
+}
+
+/** Rename the Explorer entry at *from* to *to*; returns the request. */
+function renameTo(win, posted, from, to) {
+  h.runMenuItem(win, h.explorerRow(win, from), 'Rename...');
+  const box = win.document.querySelector('.explorer-input');
+  box.value = to;
+  h.key(win, box, 'Enter');
+  return h.ofType(posted, 'fsAction').pop();
+}
+
+/** The daemon refuses *request*: an entry of that name is in the way. */
+function exists(win, request, error) {
+  h.send(win, {
+    type: 'fsResult',
+    token: request.token,
+    error: error || 'exists',
+    exists: true,
+  });
 }
 
 /** Paste a tiny PNG into the composer, as the clipboard does. */
@@ -68,13 +167,14 @@ async function main() {
   await test('R1-1 Create Branch keeps the repository and tab it was opened from', () => {
     const {win, posted} = h.makePage();
     const row = h.openScm(win, posted);
-    const openedOn = win._testApi.getActiveTabId();
     h.runMenuItem(win, row, 'Create Branch...');
-    const t = h.toast(win, 'git-create-branch');
-    // The prompt is not modal: the user switches repositories meanwhile.
-    switchWorkDir(win, '/ws/other');
-    h.toastInput(t).value = 'new-name';
-    h.click(win, h.toastButton(t, 'Create branch'));
+    const t = h.question(win, 'git-create-branch');
+    assert.strictEqual(t.previousElementSibling, row, 'under its commit');
+    assert.strictEqual(h.all(win, '.kiss-notification').length, 0);
+    // The prompt is not modal: the user switches chats meanwhile.
+    const openedOn = moveToAnotherChat(win, t, row);
+    h.questionInput(t).value = 'new-name';
+    h.click(win, h.questionButton(t, 'Create branch'));
     const acts = h.ofType(posted, 'gitAction');
     assert.strictEqual(acts.length, 1);
     assert.strictEqual(acts[0].sha, h.SHA_A);
@@ -87,18 +187,21 @@ async function main() {
     const {win, posted} = h.makePage();
     const row = h.openScm(win, posted);
     h.runMenuItem(win, row, 'Create Tag...');
-    const t1 = h.toast(win, 'git-create-tag');
-    switchWorkDir(win, '/ws/other');
-    h.toastInput(t1).value = 'v1';
-    h.key(win, h.toastInput(t1), 'Enter');
-    const t2 = h.toast(win, 'git-create-tag-message');
+    const t1 = h.question(win, 'git-create-tag');
+    assert.strictEqual(t1.previousElementSibling, row, 'under its commit');
+    const openedOn = moveToAnotherChat(win, t1, row);
+    h.questionInput(t1).value = 'v1';
+    h.key(win, h.questionInput(t1), 'Enter');
+    const t2 = h.question(win, 'git-create-tag-message');
     assert.ok(t2, 'step 2 opens');
-    h.toastInput(t2).value = 'release';
-    h.click(win, h.toastButton(t2, 'Create tag'));
+    assert.strictEqual(t2.previousElementSibling, row, 'under the commit');
+    h.questionInput(t2).value = 'release';
+    h.click(win, h.questionButton(t2, 'Create tag'));
     const acts = h.ofType(posted, 'gitAction');
     assert.strictEqual(acts.length, 1);
     assert.strictEqual(acts[0].action, 'createTag');
     assert.strictEqual(acts[0].workDir, h.WD);
+    assert.strictEqual(acts[0].tabId, openedOn, 'the tab that asked');
     win.close();
   });
 
@@ -106,14 +209,16 @@ async function main() {
     const {win, posted} = h.makePage();
     const row = h.openScm(win, posted);
     h.runMenuItem(win, row, 'Compare with...');
-    const t = h.toast(win, 'git-compare-with');
-    switchWorkDir(win, '/ws/other');
-    h.toastInput(t).value = 'main';
-    h.click(win, h.toastButton(t, 'Compare'));
+    const t = h.question(win, 'git-compare-with');
+    assert.strictEqual(t.previousElementSibling, row, 'under its commit');
+    const openedOn = moveToAnotherChat(win, t, row);
+    h.questionInput(t).value = 'main';
+    h.click(win, h.questionButton(t, 'Compare'));
     const shows = h.ofType(posted, 'gitShow');
     assert.strictEqual(shows.length, 1);
     assert.strictEqual(shows[0].base, 'main');
     assert.strictEqual(shows[0].workDir, h.WD);
+    assert.strictEqual(shows[0].tabId, openedOn, 'the tab that asked');
     win.close();
   });
 
@@ -126,6 +231,11 @@ async function main() {
     h.click(win, closeControl(win));
     const t = dirtyQuestion(win);
     assert.ok(t, 'the question is open');
+    assert.ok(
+      t.previousElementSibling.classList.contains('content-save-bar'),
+      "under the file's Save bar",
+    );
+    assert.strictEqual(h.all(win, '.kiss-notification').length, 0);
     // The user saves from the Save bar instead, leaving the question up.
     h.click(win, win.document.querySelector('.content-save-btn'));
     const saves = h.ofType(posted, 'saveFile');
@@ -137,7 +247,7 @@ async function main() {
       version: 'ver-2',
     });
     assert.strictEqual(h.contentTabStrips(win).length, 1, 'still open');
-    h.click(win, h.toastButton(t, 'Save and close'));
+    h.click(win, h.questionButton(t, 'Save and close'));
     assert.strictEqual(h.ofType(posted, 'saveFile').length, 1, 'no new save');
     assert.strictEqual(h.contentTabStrips(win).length, 0, 'closed at once');
     assert.strictEqual(dirtyQuestion(win), null);
@@ -149,14 +259,14 @@ async function main() {
     const {win, posted, created} = ctx;
     await h.openDirtyContentTab(ctx);
     h.click(win, closeControl(win));
-    h.click(win, h.toastButton(dirtyQuestion(win), 'Save and close'));
+    h.click(win, h.questionButton(dirtyQuestion(win), 'Save and close'));
     const saves = h.ofType(posted, 'saveFile');
     assert.strictEqual(saves.length, 1, 'the save is in flight');
     // Second thoughts before the reply: close again, then Keep editing.
     h.click(win, closeControl(win));
     const again = dirtyQuestion(win);
     assert.ok(again, 'the question is asked again');
-    h.click(win, h.toastButton(again, 'Keep editing'));
+    h.click(win, h.questionButton(again, 'Keep editing'));
     h.send(win, {
       type: 'fileSaved',
       token: saves[0].token,
@@ -177,7 +287,7 @@ async function main() {
     const {win, posted} = ctx;
     await h.openDirtyContentTab(ctx);
     h.click(win, closeControl(win));
-    h.click(win, h.toastButton(dirtyQuestion(win), 'Save and close'));
+    h.click(win, h.questionButton(dirtyQuestion(win), 'Save and close'));
     const saves = h.ofType(posted, 'saveFile');
     h.click(win, closeControl(win));
     h.key(win, win.document.activeElement, 'Escape');
@@ -194,23 +304,32 @@ async function main() {
 
   // ---- R1-4 -----------------------------------------------------------
 
-  await test('R1-4 the X on a dialog cancels it and returns focus to the opener', async () => {
+  await test('R1-4 cancelling a question returns focus to the opener', async () => {
     const ctx = h.makePage();
     const {win, posted} = ctx;
     await h.openDirtyContentTab(ctx);
-    // First arm a save-and-close, so the X has a cancel effect to prove.
+    // First arm a save-and-close, so the cancel has an effect to prove.
     h.click(win, closeControl(win));
-    h.click(win, h.toastButton(dirtyQuestion(win), 'Save and close'));
+    h.click(win, h.questionButton(dirtyQuestion(win), 'Save and close'));
     const saves = h.ofType(posted, 'saveFile');
     const control = closeControl(win);
     control.focus();
     h.key(win, control, 'Enter');
     const t = dirtyQuestion(win);
     assert.ok(t, 'Enter on the close control asks');
-    const x = t.querySelector('.kiss-notification-close');
-    x.focus();
-    h.click(win, x);
-    assert.strictEqual(dirtyQuestion(win), null, 'X closed the question');
+    // A question has no X of its own: its last button cancels it, and
+    // so does Escape.
+    assert.deepStrictEqual(
+      Array.from(t.querySelectorAll('button'), b => b.textContent),
+      ['Save and close', "Don't save", 'Keep editing'],
+    );
+    assert.strictEqual(
+      win.document.activeElement,
+      h.questionButton(t, 'Keep editing'),
+      'the choice that loses nothing has the focus',
+    );
+    h.key(win, win.document.activeElement, 'Escape');
+    assert.strictEqual(dirtyQuestion(win), null, 'Escape closed the question');
     assert.strictEqual(
       win.document.activeElement,
       control,
@@ -225,7 +344,7 @@ async function main() {
     assert.strictEqual(
       h.contentTabStrips(win).length,
       1,
-      'X withdrew the pending close like Keep editing does',
+      'Escape withdrew the pending close like Keep editing does',
     );
     win.close();
   });
@@ -253,7 +372,7 @@ async function main() {
       error: 'exists',
       exists: true,
     });
-    const first = h.toast(
+    const first = h.question(
       win,
       h.overwriteId('', actions[0].dest, actions[0].dest.split('/').pop()),
     );
@@ -264,26 +383,30 @@ async function main() {
       error: 'exists',
       exists: true,
     });
-    const second = h.toast(
+    const second = h.question(
       win,
       h.overwriteId('', actions[1].dest, actions[1].dest.split('/').pop()),
     );
     assert.ok(
       second
-        .querySelector('.kiss-notification-message')
+        .querySelector('.inline-question-text')
         .textContent.includes("'lib'"),
       'the second clash asks its own question',
     );
     assert.ok(
       first.isConnected &&
         first
-          .querySelector('.kiss-notification-message')
+          .querySelector('.inline-question-text')
           .textContent.includes("'bar.py'"),
       'the first question is still open, not replaced by the second',
     );
+    // Neither bar.py nor lib has a row: the folder they are in asks.
+    for (const asked of [first, second])
+      assert.strictEqual(asked.parentNode, h.explorerRow(win, h.WD));
+    assert.strictEqual(h.all(win, '.kiss-notification').length, 0);
     h.key(win, win.document.activeElement, 'Escape');
     assert.strictEqual(
-      h.toast(
+      h.question(
         win,
         h.overwriteId('', actions[1].dest, actions[1].dest.split('/').pop()),
       ),
@@ -291,18 +414,12 @@ async function main() {
     );
     assert.ok(first.isConnected, 'Escape only dismissed the focused question');
     // Replacing on the first question re-sends that rename, and only it.
-    h.click(win, h.toastButton(first, 'Replace'));
+    h.click(win, h.questionButton(first, 'Replace'));
     const resent = h.ofType(posted, 'fsAction').slice(2);
     assert.strictEqual(resent.length, 1);
     assert.strictEqual(resent[0].dest, actions[0].dest);
     assert.strictEqual(resent[0].overwrite, true);
-    assert.strictEqual(
-      h.toast(
-        win,
-        h.overwriteId('', actions[0].dest, actions[0].dest.split('/').pop()),
-      ),
-      null,
-    );
+    assert.strictEqual(h.all(win, '.inline-question').length, 0);
     win.close();
   });
 
@@ -329,19 +446,26 @@ async function main() {
         exists: true,
       });
     }
-    const first = h.toast(win, h.overwriteId('', actions[0].dest, 'foo.py'));
-    const second = h.toast(win, h.overwriteId('', actions[0].dest, 'bar.py'));
+    const first = h.question(win, h.overwriteId('', actions[0].dest, 'foo.py'));
+    const second = h.question(
+      win,
+      h.overwriteId('', actions[0].dest, 'bar.py'),
+    );
     assert.ok(first && second, 'both questions are open at once');
     assert.ok(
       first
-        .querySelector('.kiss-notification-message')
+        .querySelector('.inline-question-text')
         .textContent.includes("'foo.py'") &&
         second
-          .querySelector('.kiss-notification-message')
+          .querySelector('.inline-question-text')
           .textContent.includes("'bar.py'"),
       'each question names its own entry',
     );
-    h.click(win, h.toastButton(second, 'Replace'));
+    // src is collapsed: its row asks for the entries in the way inside.
+    for (const asked of [first, second])
+      assert.strictEqual(asked.parentNode, h.explorerRow(win, h.WD + '/src'));
+    assert.strictEqual(h.all(win, '.kiss-notification').length, 0);
+    h.click(win, h.questionButton(second, 'Replace'));
     const resent = h.ofType(posted, 'fsAction').slice(2);
     assert.strictEqual(resent.length, 1, 'only the answered copy is re-sent');
     assert.strictEqual(resent[0].path, h.WD + '/bar.py');
@@ -350,7 +474,7 @@ async function main() {
     win.close();
   });
 
-  await test('2026-11-04 W3 F3: the same clash on two machines asks one question each', () => {
+  await test('2026-11-04 W3 F3: a clash is asked about in the tree of its own machine, keyed by it', () => {
     const {win, posted} = h.makePage();
     const entries = [
       {name: 'a.txt', path: h.WD + '/a.txt', isDir: false},
@@ -367,9 +491,22 @@ async function main() {
         .filter(m => m.action === 'copy')
         .pop();
     };
+    const clash = req =>
+      h.send(win, {
+        type: 'fsResult',
+        token: req.token,
+        error: 'exists',
+        exists: true,
+        tabId: req.tabId,
+        machine: req.machine || '',
+      });
     const local = copyToDest('a.txt');
     const localAt = copyToDest('a.txt@gpu-box');
     const owner = local.tabId;
+    // This machine's a.txt is asked about in this machine's tree.
+    clash(local);
+    const localPrompt = h.question(win, h.overwriteId('', local.dest, 'a.txt'));
+    assert.strictEqual(localPrompt.parentNode, h.explorerRow(win, local.dest));
     h.send(win, {type: 'tabMachine', tabId: owner, machine: 'gpu-box'});
     h.send(win, {
       type: 'machineWorkDirs',
@@ -390,44 +527,38 @@ async function main() {
       entries,
       machine: 'gpu-box',
     });
+    // The tree shows gpu-box now: this machine's question left with its
+    // tree, and the clash of this machine's @-named file, answered only
+    // now, has no row to be asked in.  A notice says nothing was replaced.
+    assert.strictEqual(h.all(win, '.inline-question').length, 0);
+    assert.strictEqual(h.toast(win, 'sidebar-action-error'), null);
+    clash(localAt);
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
+    assert.strictEqual(
+      h
+        .toast(win, 'sidebar-action-error')
+        .querySelector('.kiss-notification-message').textContent,
+      "A file or folder named 'a.txt@gpu-box' already exists in the " +
+        'destination folder. Nothing was replaced.',
+    );
+    // gpu-box's a.txt is another file, with a question of its own.
     const remote = copyToDest('a.txt');
     assert.strictEqual(remote.machine, 'gpu-box');
-    for (const req of [local, localAt, remote]) {
-      h.send(win, {
-        type: 'fsResult',
-        token: req.token,
-        error: 'exists',
-        exists: true,
-        tabId: owner,
-        machine: req.machine || '',
-      });
-    }
-    const prompts = () =>
-      Array.from(win.document.querySelectorAll('.kiss-notification')).filter(
-        el => String(el.dataset.notificationId).startsWith('fs-overwrite:'),
-      );
+    clash(remote);
+    const prompts = h.all(win, '.inline-question');
+    assert.strictEqual(prompts.length, 1, "gpu-box's a.txt awaits its answer");
     assert.strictEqual(
-      prompts().length,
-      3,
-      'both machines, and the @-named file, await their answer',
-    );
-    const localPrompt = h.toast(win, h.overwriteId('', local.dest, 'a.txt'));
-    const remotePrompt = h.toast(
-      win,
+      prompts[0].dataset.questionId,
       h.overwriteId('gpu-box', remote.dest, 'a.txt'),
+      'keyed by the machine',
     );
-    assert.ok(localPrompt && remotePrompt);
-    assert.ok(
-      h.toast(win, h.overwriteId('', localAt.dest, 'a.txt@gpu-box')),
-      "the @-named file's own question",
-    );
+    assert.strictEqual(prompts[0].parentNode, h.explorerRow(win, remote.dest));
     const n = h.ofType(posted, 'fsAction').length;
-    h.click(win, h.toastButton(localPrompt, 'Replace'));
+    h.click(win, h.questionButton(prompts[0], 'Replace'));
     const retries = h.ofType(posted, 'fsAction').slice(n);
     assert.strictEqual(retries.length, 1);
-    assert.ok(!retries[0].machine, 'Replace retries the local copy');
+    assert.strictEqual(retries[0].machine, 'gpu-box', 'retried on gpu-box');
     assert.strictEqual(retries[0].overwrite, true);
-    assert.ok(remotePrompt.isConnected, "gpu-box's question is still open");
     win.close();
   });
 
@@ -452,31 +583,47 @@ async function main() {
     });
     h.send(win, {type: 'fsResult', token: action.token, error: 'exists', exists: true});
     assert.deepStrictEqual(errors, [], 'no selector error');
-    const question = Array.from(win.document.querySelectorAll('.kiss-notification')).find(
-      el => el.dataset.notificationId === h.overwriteId('', action.dest, name),
-    );
+    const question = h.question(win, h.overwriteId('', action.dest, name));
     assert.ok(question, 'the question is up');
-    h.click(win, h.toastButton(question, 'Replace'));
+    assert.strictEqual(question.parentNode, h.explorerRow(win, h.WD + '/src'));
+    assert.strictEqual(h.all(win, '.kiss-notification').length, 0);
+    h.click(win, h.questionButton(question, 'Replace'));
     assert.ok(!question.isConnected, 'answered, the question goes');
     assert.strictEqual(h.ofType(posted, 'fsAction').pop().overwrite, true);
     win.close();
   });
 
-  await test('R1-4 cancelling Create Tag step 2 returns focus to the commit row', () => {
+  await test('R1-4 both steps of Create Tag are asked under the commit; cancelling step 2 creates no tag and returns focus to the commit row', () => {
     const {win, posted} = h.makePage();
     const row = h.openScm(win, posted);
     h.runMenuItem(win, row, 'Create Tag...');
     assert.ok(row.tabIndex >= 0, 'precondition: the row can hold focus');
-    const t1 = h.toast(win, 'git-create-tag');
-    h.toastInput(t1).value = 'v2';
-    h.key(win, h.toastInput(t1), 'Enter');
-    const t2 = h.toast(win, 'git-create-tag-message');
-    assert.strictEqual(win.document.activeElement, h.toastInput(t2));
-    h.click(win, h.toastButton(t2, 'Cancel'));
-    assert.strictEqual(h.toast(win, 'git-create-tag-message'), null);
+    const t1 = h.question(win, 'git-create-tag');
+    assert.strictEqual(
+      t1.previousElementSibling,
+      row,
+      'step 1 under the commit',
+    );
+    h.questionInput(t1).value = 'v2';
+    h.key(win, h.questionInput(t1), 'Enter');
+    const t2 = h.question(win, 'git-create-tag-message');
+    assert.strictEqual(
+      t2.previousElementSibling,
+      row,
+      'step 2 under the commit',
+    );
+    assert.strictEqual(
+      h.all(win, '.inline-question').length,
+      1,
+      'one at a time',
+    );
+    assert.strictEqual(h.all(win, '.kiss-notification').length, 0);
+    assert.strictEqual(win.document.activeElement, h.questionInput(t2));
+    h.click(win, h.questionButton(t2, 'Cancel'));
+    assert.strictEqual(h.all(win, '.inline-question').length, 0);
     assert.notStrictEqual(win.document.activeElement, win.document.body);
     assert.strictEqual(win.document.activeElement, row, 'back on the row');
-    assert.strictEqual(h.ofType(posted, 'gitAction').length, 0);
+    assert.strictEqual(h.ofType(posted, 'gitAction').length, 0, 'no tag');
     win.close();
   });
 
@@ -511,7 +658,7 @@ async function main() {
       win.document.body.classList.contains('content-tab-open'),
       'precondition: the composer is hidden behind the file tab',
     );
-    h.click(win, h.toastButton(t, 'Keep editing'));
+    h.click(win, h.questionButton(t, 'Keep editing'));
     assert.strictEqual(
       win.document.activeElement,
       control,
@@ -535,7 +682,7 @@ async function main() {
     win._testApi.switchToTab('a1');
     assert.ok(!control.isConnected, 'precondition: the opener is gone');
     win._testApi.switchToTab(fileId);
-    const keep = h.toastButton(dirtyQuestion(win), 'Keep editing');
+    const keep = h.questionButton(dirtyQuestion(win), 'Keep editing');
     keep.focus(); // as the press of a real click does
     h.click(win, keep);
     assert.strictEqual(
@@ -544,6 +691,644 @@ async function main() {
       'the visible active tab',
     );
     win.close();
+  });
+
+  // ---- C1: where a question is asked, and how long it lasts -----------
+
+  await test('C1 a click, a right click and keys inside a question in an Explorer row leave the row alone until it is closed', () => {
+    const {win, posted} = h.makePage();
+    h.openExplorer(win, posted, FILE_ENTRIES);
+    const row = h.explorerRow(win, h.WD + '/foo.py');
+    const opened = () => h.ofType(posted, 'openFile').length;
+    h.runMenuItem(win, row, 'Delete');
+    const menu = h.byId(win, 'sidebar-context-menu');
+    const t = h.question(win, 'fs-delete');
+    const keep = h.questionButton(t, 'Keep');
+    const before = opened();
+    h.click(win, t.querySelector('.inline-question-text'));
+    h.rightClick(win, t);
+    assert.ok(menu.hidden, 'a right click opens no menu for the row');
+    for (const name of ['ArrowDown', 'Enter', 'Delete', 'F2'])
+      h.key(win, keep, name);
+    assert.strictEqual(opened(), before, 'the file is not opened');
+    assert.strictEqual(win.document.activeElement, keep, 'the keyboard stays');
+    assert.strictEqual(h.question(win, 'fs-delete'), t, 'not asked again');
+    assert.ok(!row.classList.contains('is-editing'), 'not renamed');
+    assert.strictEqual(h.ofType(posted, 'fsAction').length, 0, 'not deleted');
+    // Closed, the row answers them again.  (ArrowDown is left out here:
+    // jsdom lays nothing out, and a synthetic ArrowDown moves the focus
+    // of no row there, question or not.)
+    h.click(win, keep);
+    h.click(win, row);
+    assert.strictEqual(opened(), before + 1, 'a click opens the file');
+    h.key(win, row, 'Enter');
+    assert.strictEqual(opened(), before + 2, 'Enter opens it');
+    h.rightClick(win, row);
+    assert.ok(!menu.hidden, 'a right click opens the menu');
+    h.key(win, win.document, 'Escape');
+    h.key(win, row, 'Delete');
+    assert.strictEqual(h.question(win, 'fs-delete').parentNode, row);
+    h.click(win, h.questionButton(h.question(win, 'fs-delete'), 'Keep'));
+    h.key(win, row, 'F2');
+    assert.ok(row.classList.contains('is-editing'), 'F2 renames');
+    win.close();
+  });
+
+  await test('C1 a name clash is asked about in the row of the entry in the way, else of the nearest folder shown; with the Explorer off screen a notice says nothing was replaced', async () => {
+    const {win, posted, created} = h.makePage();
+    h.openExplorer(win, posted, FILE_ENTRIES);
+    const src = h.explorerRow(win, h.WD + '/src');
+    const inside = h.WD + '/src/foo.py';
+    // src is open and lists a foo.py of its own.
+    h.click(win, src);
+    const list = h.ofType(posted, 'listDir').pop();
+    h.send(win, {
+      type: 'dirListing',
+      token: list.token,
+      path: list.path,
+      root: list.workDir,
+      entries: [{name: 'foo.py', path: inside, isDir: false}],
+    });
+    h.runMenuItem(win, h.explorerRow(win, h.WD + '/foo.py'), 'Cut');
+    /** Paste into src; returns the request, not yet answered. */
+    const paste = () => {
+      h.runMenuItem(win, src, 'Paste');
+      return h.ofType(posted, 'fsAction').pop();
+    };
+    const clash = () =>
+      h.question(win, h.overwriteId('', h.WD + '/src', 'foo.py'));
+    exists(win, paste());
+    assert.strictEqual(
+      clash().parentNode,
+      h.explorerRow(win, inside),
+      'the row of the entry in the way',
+    );
+    h.click(win, h.questionButton(clash(), 'Keep existing'));
+    // Collapsed, src hides that row: its own row asks.
+    h.click(win, src);
+    assert.ok(!src.classList.contains('expanded'), 'precondition: collapsed');
+    exists(win, paste());
+    assert.strictEqual(clash().parentNode, src, 'the nearest folder shown');
+    assert.strictEqual(h.all(win, '.kiss-notification').length, 0);
+    // The file in the way has unsaved edits in an editor: Replace asks
+    // about them in the same row.
+    h.send(win, {
+      type: 'fileContent',
+      tabId: win._testApi.getActiveTabId(),
+      path: inside,
+      name: 'foo.py',
+      content: 'x',
+      version: 'v1',
+    });
+    await h.sleep(0);
+    created[0].editor._type('edited');
+    const sent = h.ofType(posted, 'fsAction').length;
+    h.click(win, h.questionButton(clash(), 'Replace'));
+    const asked = h.all(win, '.inline-question');
+    assert.strictEqual(asked.length, 1, 'one follow-up question');
+    assert.strictEqual(
+      asked[0].dataset.questionId,
+      'fs-overwrite-unsaved:' + JSON.stringify(['', inside]),
+    );
+    assert.strictEqual(asked[0].parentNode, src, 'in the same row');
+    h.click(win, h.questionButton(asked[0], 'Keep editing'));
+    assert.strictEqual(h.ofType(posted, 'fsAction').length, sent, 'kept');
+    // Another tab of the pane is picked before the daemon answers: the
+    // Explorer is not on screen to ask in.
+    const late = paste();
+    h.showPane(win, 'meta-scm-tab');
+    exists(win, late);
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
+    assert.strictEqual(
+      h
+        .toast(win, 'sidebar-action-error')
+        .querySelector('.kiss-notification-message').textContent,
+      "A file or folder named 'foo.py' already exists in the destination " +
+        'folder. Nothing was replaced.',
+    );
+    assert.strictEqual(h.ofType(posted, 'fsAction').pop(), late, 'no retry');
+    win.close();
+  });
+
+  await test('C1 a question in a row survives a re-listing of its folder with its text and focus, and leaves with its entry', () => {
+    const {win, posted} = h.makePage();
+    h.openExplorer(win, posted, FILE_ENTRIES);
+    h.runMenuItem(win, h.explorerRow(win, h.WD + '/src'), 'Find in Folder...');
+    const t = h.question(win, 'find-in-folder');
+    const input = h.questionInput(t);
+    input.value = 'TODO';
+    /** Refresh the Explorer: the working directory holds *entries* now. */
+    const relist = entries => {
+      h.click(win, h.byId(win, 'explorer-refresh'));
+      const req = h
+        .ofType(posted, 'listDir')
+        .filter(m => m.path === h.WD)
+        .pop();
+      h.send(win, {
+        type: 'dirListing',
+        token: req.token,
+        path: h.WD,
+        root: h.WD,
+        entries,
+      });
+    };
+    relist([
+      ...FILE_ENTRIES,
+      {name: 'new.py', path: h.WD + '/new.py', isDir: false},
+    ]);
+    assert.ok(h.explorerRow(win, h.WD + '/new.py'), 'precondition: re-listed');
+    assert.strictEqual(h.question(win, 'find-in-folder'), t, 'still asked');
+    assert.strictEqual(t.parentNode, h.explorerRow(win, h.WD + '/src'));
+    assert.strictEqual(input.value, 'TODO', 'with the text typed into it');
+    assert.strictEqual(win.document.activeElement, input, 'and the keyboard');
+    relist([FILE_ENTRIES[0]]);
+    assert.strictEqual(h.explorerRow(win, h.WD + '/src'), null, 'src is gone');
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'and with it');
+    assert.strictEqual(h.ofType(posted, 'fsAction').length, 0, 'no search');
+    win.close();
+  });
+
+  await test('C1 Delete with several rows selected asks once, in the row that has the keyboard, and deletes each row; none once a row of the selection is gone or out of sight', () => {
+    const {win, posted} = h.makePage();
+    const paths = ['a.txt', 'b.txt', 'c.txt'].map(name => h.WD + '/' + name);
+    h.openExplorer(
+      win,
+      posted,
+      paths.map(path => ({name: path.split('/').pop(), path, isDir: false})),
+    );
+    const rows = paths.map(path => h.explorerRow(win, path));
+    const ctrlClick = row =>
+      row.dispatchEvent(
+        new win.MouseEvent('click', {bubbles: true, ctrlKey: true}),
+      );
+    h.all(win, '.explorer-row.is-selected').forEach(ctrlClick);
+    rows.forEach(ctrlClick);
+    assert.strictEqual(h.all(win, '.explorer-row.is-selected').length, 3);
+    rows[1].focus();
+    h.key(win, rows[1], 'Delete');
+    const asked = h.all(win, '.inline-question');
+    assert.strictEqual(asked.length, 1, 'one question for the three rows');
+    assert.strictEqual(asked[0].parentNode, rows[1], 'where the keyboard is');
+    assert.strictEqual(
+      asked[0].querySelector('.inline-question-text').textContent,
+      'Delete 3 items? The server has no trash, so they cannot be restored.',
+    );
+    assert.strictEqual(h.ofType(posted, 'fsAction').length, 0, 'not yet');
+    h.click(win, h.questionButton(asked[0], 'Delete'));
+    assert.deepStrictEqual(
+      h
+        .ofType(posted, 'fsAction')
+        .map(m => m.action + ' ' + m.path)
+        .sort(),
+      paths.map(path => 'delete ' + path),
+      'one fsAction per row',
+    );
+    assert.strictEqual(h.all(win, '.inline-question').length, 0);
+    // The folder is listed again without c.txt under the open menu of
+    // the selection, then without a.txt under the open question.
+    const relist = names => {
+      h.click(win, h.byId(win, 'explorer-refresh'));
+      const list = h.ofType(posted, 'listDir').pop();
+      const entries = names.map(name => ({name, isDir: false}));
+      const {token, path} = list;
+      h.send(win, {type: 'dirListing', token, path, root: path, entries});
+    };
+    const gone = name => "The Explorer no longer shows '" + name + "'.";
+    h.rightClick(win, rows[1]);
+    relist(['a.txt', 'b.txt']);
+    h.click(win, h.menuItem(win, 'Delete'));
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
+    assert.strictEqual(actionError(win), gone('c.txt'));
+    rows[1].focus();
+    h.key(win, rows[1], 'Delete');
+    relist(['b.txt']);
+    h.click(win, h.questionButton(h.question(win, 'fs-delete'), 'Delete'));
+    assert.strictEqual(actionError(win), gone('a.txt'));
+    assert.strictEqual(h.ofType(posted, 'fsAction').length, 3, 'none sent');
+    // A new version of the daemon folds the Explorer under the open
+    // menu of b.txt, which the tree lists still.
+    h.rightClick(win, rows[1]);
+    foldSections(win);
+    assert.ok(
+      rows[1].closest('.meta-section').classList.contains('collapsed'),
+      'precondition: the Explorer is folded',
+    );
+    h.click(win, h.menuItem(win, 'Delete'));
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
+    assert.strictEqual(actionError(win), gone('b.txt'));
+    win.close();
+  });
+
+  await test('C1 Find in Folder asked on a second folder leaves one question, in that folder', () => {
+    const {win, posted} = h.makePage();
+    const dirs = ['lib', 'src'].map(name => ({
+      name,
+      path: h.WD + '/' + name,
+      isDir: true,
+    }));
+    h.openExplorer(win, posted, dirs);
+    const [lib, src] = dirs.map(dir => h.explorerRow(win, dir.path));
+    h.runMenuItem(win, src, 'Find in Folder...');
+    assert.strictEqual(h.question(win, 'find-in-folder').parentNode, src);
+    h.runMenuItem(win, lib, 'Find in Folder...');
+    const asked = h.all(win, '.inline-question');
+    assert.strictEqual(asked.length, 1, 'one question');
+    assert.strictEqual(asked[0].parentNode, lib, "in the second folder's row");
+    assert.strictEqual(
+      asked[0].querySelector('.inline-question-text').textContent,
+      "Find in 'lib'",
+    );
+    h.questionInput(asked[0]).value = 'TODO';
+    h.key(win, h.questionInput(asked[0]), 'Enter');
+    assert.deepStrictEqual(
+      h.ofType(posted, 'fsAction').map(m => [m.action, m.path, m.query]),
+      [['findInFolder', h.WD + '/lib', 'TODO']],
+    );
+    win.close();
+  });
+
+  await test('C1 a commit question survives a repaint of the graph, moves when asked for another commit, and is withdrawn with its commit or its repository', () => {
+    const {win, posted} = h.makePage();
+    const first = h.openScm(win, posted);
+    h.runMenuItem(win, first, 'Create Branch...');
+    const t = h.question(win, 'git-create-branch');
+    const input = h.questionInput(t);
+    input.value = 'topic';
+    /** Refresh Source Control: the log lists *shas* now. */
+    const relog = shas => {
+      h.click(win, h.byId(win, 'scm-refresh'));
+      answerScm(win, posted, h.WD, shas);
+    };
+    relog(['c'.repeat(40), h.SHA_A, h.SHA_B]);
+    const repainted = commitRow(win, h.SHA_A);
+    assert.notStrictEqual(repainted, first, 'precondition: rows made anew');
+    assert.strictEqual(h.question(win, 'git-create-branch'), t, 'still asked');
+    assert.strictEqual(t.previousElementSibling, repainted, 'under its commit');
+    assert.strictEqual(input.value, 'topic', 'with the text typed into it');
+    assert.strictEqual(win.document.activeElement, input, 'and the keyboard');
+    // Asked for another commit, it moves there.
+    h.runMenuItem(win, commitRow(win, h.SHA_B), 'Create Branch...');
+    const moved = h.all(win, '.inline-question');
+    assert.strictEqual(moved.length, 1, 'one question');
+    assert.strictEqual(
+      moved[0].previousElementSibling,
+      commitRow(win, h.SHA_B),
+    );
+    // The log no longer lists that commit: its question is withdrawn.
+    relog([h.SHA_A]);
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'withdrawn');
+    assert.notStrictEqual(
+      win.document.activeElement,
+      win.document.body,
+      'the focus is not left on body',
+    );
+    // So is the question of a commit whose repository the views leave.
+    h.runMenuItem(win, commitRow(win, h.SHA_A), 'Create Branch...');
+    assert.ok(h.question(win, 'git-create-branch'), 'asked again');
+    switchWorkDir(win, '/ws/other');
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'at once');
+    assert.strictEqual(h.ofType(posted, 'gitAction').length, 0, 'no branch');
+    win.close();
+  });
+
+  // The question's opener is its commit row, a row of the graph the
+  // next repository's log replaces: the focus must not go back to it.
+  await test('C1 a commit question withdrawn because the views left its repository does not leave the focus on body', () => {
+    const {win, posted} = h.makePage();
+    h.runMenuItem(win, h.openScm(win, posted), 'Create Branch...');
+    const input = h.questionInput(h.question(win, 'git-create-branch'));
+    assert.strictEqual(win.document.activeElement, input, 'precondition');
+    switchWorkDir(win, '/ws/other');
+    answerScm(win, posted, '/ws/other', ['d'.repeat(40)]);
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'withdrawn');
+    assert.notStrictEqual(
+      win.document.activeElement,
+      win.document.body,
+      'the focus is not left on body',
+    );
+    win.close();
+  });
+
+  await test('C1 New File on a name that exists reports the refusal and asks nothing', () => {
+    const {win, posted} = h.makePage();
+    h.openExplorer(win, posted, FILE_ENTRIES);
+    h.runMenuItem(win, h.explorerRow(win, h.WD), 'New File...');
+    const box = win.document.querySelector('.explorer-input');
+    box.value = 'foo.py';
+    h.key(win, box, 'Enter');
+    // The daemon never writes over an entry for New File: there is
+    // nothing to answer "Replace it?" with.
+    exists(win, h.ofType(posted, 'fsAction').pop(), "'foo.py' already exists");
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
+    assert.strictEqual(actionError(win), "'foo.py' already exists");
+    win.close();
+  });
+
+  // What the tree shows when the daemon answers "exists" to a rename of
+  // *from* to the name *to*: [the case, the first listing, what happens
+  // before the answer, the row that asks].
+  const CLASH_ROWS = [
+    [
+      'a name box is open in the tree',
+      ['a', 'b'],
+      win => h.runMenuItem(win, h.explorerRow(win, h.WD), 'New File...'),
+      h.WD + '/b',
+    ],
+    [
+      'the top-level folder was pinned again with a trailing separator',
+      ['a'],
+      (win, posted) => {
+        switchWorkDir(win, h.WD + '/');
+        const list = h.ofType(posted, 'listDir').pop();
+        h.send(win, {
+          type: 'dirListing',
+          token: list.token,
+          path: list.path,
+          root: list.path,
+          entries: [{name: 'a', isDir: false}],
+        });
+      },
+      h.WD + '/',
+    ],
+  ];
+  for (const [name, listed, before, asks] of CLASH_ROWS) {
+    await test(`C1 a clash answered while ${name} is asked in the row the tree shows`, () => {
+      const {win, posted} = h.makePage();
+      h.openExplorer(
+        win,
+        posted,
+        listed.map(entry => ({name: entry, isDir: false})),
+      );
+      const request = renameTo(win, posted, h.WD + '/a', 'b');
+      before(win, posted);
+      exists(win, request);
+      const asked = h.all(win, '.inline-question');
+      assert.strictEqual(asked.length, 1, 'asked once');
+      assert.strictEqual(asked[0].parentNode.dataset.explorerPath, asks);
+      assert.strictEqual(actionError(win), null, 'and not reported');
+      win.close();
+    });
+  }
+
+  await test('C1 a clash under a folder that became a file is asked in the folder above, not in the file', () => {
+    const {win, posted} = h.makePage();
+    h.openExplorer(win, posted, FILE_ENTRIES);
+    h.click(win, h.explorerRow(win, h.WD + '/src'));
+    const sub = h.ofType(posted, 'listDir').pop();
+    h.send(win, {
+      type: 'dirListing',
+      token: sub.token,
+      path: sub.path,
+      root: h.WD,
+      entries: [{name: 'a', isDir: false}],
+    });
+    const request = renameTo(win, posted, h.WD + '/src/a', 'b');
+    // A refresh lists src as a file before the daemon answers.
+    h.click(win, h.byId(win, 'explorer-refresh'));
+    const root = h
+      .ofType(posted, 'listDir')
+      .filter(m => m.path === h.WD)
+      .pop();
+    h.send(win, {
+      type: 'dirListing',
+      token: root.token,
+      path: h.WD,
+      root: h.WD,
+      entries: [{name: 'src', isDir: false}],
+    });
+    exists(win, request);
+    const asked = h.all(win, '.inline-question');
+    assert.strictEqual(asked.length, 1, 'asked once');
+    assert.strictEqual(asked[0].parentNode, h.explorerRow(win, h.WD));
+    win.close();
+  });
+
+  await test('C1 a clash answered while the tree is kept, out of reach, for the next folder is reported', () => {
+    const {win, posted} = h.makePage();
+    h.openExplorer(win, posted, [
+      {name: 'a', isDir: false},
+      {name: 'b', isDir: false},
+    ]);
+    const request = renameTo(win, posted, h.WD + '/a', 'b');
+    switchWorkDir(win, '/ws/other');
+    const tree = h.byId(win, 'explorer-tree');
+    assert.ok(tree.hasAttribute('inert') && h.explorerRow(win, h.WD + '/b'));
+    exists(win, request);
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
+    assert.strictEqual(
+      actionError(win),
+      "A file or folder named 'b' already exists in the destination " +
+        'folder. Nothing was replaced.',
+    );
+    win.close();
+  });
+
+  await test('C1 a clash answered under a panel that fills the window is reported; in the Explorer that fills it, folded or not, and in a drawer over the chat that fills a phone, it is asked', () => {
+    const {win, posted} = h.makePage({scripts: ['panelExpand.js']});
+    // Connected, the page shows #app, which a panel can then fill.
+    h.send(win, {type: 'daemonStatus', connected: true});
+    const entries = ['a', 'b'].map(name => ({name, isDir: false}));
+    h.openExplorer(win, posted, entries);
+    const explorer = h.byId(win, 'explorer-tree').closest('.meta-section');
+    for (const [panel, folds] of [
+      [h.byId(win, 'app'), false],
+      [h.byId(win, 'sidebar'), false],
+      [explorer, false],
+      // A new version of the daemon folds every section of the stack:
+      // the one that fills the window shows what it holds all the same.
+      [explorer, true],
+    ]) {
+      const request = renameTo(win, posted, h.WD + '/a', 'b');
+      win.PanelExpand.expand(panel);
+      assert.strictEqual(win.PanelExpand.expanded(), panel, 'precondition');
+      if (folds) foldSections(win);
+      assert.strictEqual(explorer.classList.contains('collapsed'), folds);
+      exists(win, request);
+      const asked = h.all(win, '.inline-question');
+      if (panel === explorer) {
+        assert.strictEqual(asked.length, 1, 'asked in the Explorer on screen');
+        assert.strictEqual(
+          asked[0].parentNode,
+          h.explorerRow(win, h.WD + '/b'),
+        );
+        assert.strictEqual(actionError(win), null);
+        h.click(win, h.questionButton(asked[0], 'Keep existing'));
+      } else {
+        assert.strictEqual(asked.length, 0, 'not asked under #' + panel.id);
+        assert.strictEqual(
+          actionError(win),
+          "A file or folder named 'b' already exists in the destination " +
+            'folder. Nothing was replaced.',
+        );
+        h.toast(win, 'sidebar-action-error').remove();
+      }
+      win.PanelExpand.close();
+    }
+    win.close();
+    // On a phone the drawers open over a chat that fills the window.
+    const phone = h.makePage({narrow: true, scripts: ['panelExpand.js']});
+    h.send(phone.win, {type: 'daemonStatus', connected: true});
+    h.click(phone.win, h.byId(phone.win, 'meta-drawer-btn'));
+    h.openExplorer(phone.win, phone.posted, entries);
+    const request = renameTo(phone.win, phone.posted, h.WD + '/a', 'b');
+    phone.win.PanelExpand.expand(h.byId(phone.win, 'app'));
+    exists(phone.win, request);
+    const asked = h.all(phone.win, '.inline-question');
+    assert.strictEqual(asked.length, 1, 'asked in the drawer over the chat');
+    assert.strictEqual(
+      asked[0].parentNode,
+      h.explorerRow(phone.win, h.WD + '/b'),
+    );
+    phone.win.close();
+  });
+
+  await test('C1 a menu left open while the tree is built again asks in the row that shows the entry now; not when the entry is of another kind, or on another machine, by then', () => {
+    const {win, posted} = h.makePage();
+    h.openExplorer(win, posted, FILE_ENTRIES);
+    const old = h.explorerRow(win, h.WD + '/src');
+    h.rightClick(win, old);
+    switchWorkDir(win, h.WD + '/');
+    const list = h.ofType(posted, 'listDir').pop();
+    h.send(win, {
+      type: 'dirListing',
+      token: list.token,
+      path: list.path,
+      root: list.path,
+      entries: FILE_ENTRIES,
+    });
+    const now = h.explorerRow(win, h.WD + '/src');
+    assert.ok(now && now !== old, 'precondition: the row was made anew');
+    h.click(win, h.menuItem(win, 'Find in Folder...'));
+    assert.strictEqual(h.question(win, 'find-in-folder').parentNode, now);
+    assert.strictEqual(actionError(win), null, 'no notice that src is gone');
+    // Listed again as a file, the path names another entry: the menu
+    // of the folder deletes nothing.
+    h.rightClick(win, now);
+    h.click(win, h.byId(win, 'explorer-refresh'));
+    const again = h.ofType(posted, 'listDir').pop();
+    h.send(win, {
+      type: 'dirListing',
+      token: again.token,
+      path: again.path,
+      root: again.path,
+      entries: [{name: 'src', isDir: false}],
+    });
+    h.click(win, h.menuItem(win, 'Delete'));
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
+    assert.strictEqual(actionError(win), "The Explorer no longer shows 'src'.");
+    // Nor does the menu of this machine's src ask about the src that
+    // another machine lists at the same path.
+    h.toast(win, 'sidebar-action-error').remove();
+    h.rightClick(win, h.explorerRow(win, h.WD + '/src'));
+    const tabId = win._testApi.getActiveTabId();
+    h.send(win, {type: 'tabMachine', tabId, machine: 'gpu-box'});
+    h.send(win, {
+      type: 'machineWorkDirs',
+      machine: 'gpu-box',
+      workDir: h.WD,
+      recentWorkDirs: [{path: h.WD, ts: 1}],
+      error: '',
+    });
+    const remote = h.ofType(posted, 'listDir').pop();
+    assert.strictEqual(remote.machine, 'gpu-box', 'precondition');
+    h.send(win, {
+      type: 'dirListing',
+      token: remote.token,
+      path: remote.path,
+      root: remote.path,
+      entries: [{name: 'src', isDir: false}],
+      machine: 'gpu-box',
+    });
+    assert.ok(h.explorerRow(win, h.WD + '/src'), 'precondition: listed there');
+    h.click(win, h.menuItem(win, 'Delete'));
+    assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
+    assert.strictEqual(actionError(win), "The Explorer no longer shows 'src'.");
+    win.close();
+  });
+
+  await test('C1 a commit menu still asks after the views moved to another folder of its repository', () => {
+    const {win, posted} = h.makePage();
+    h.rightClick(win, h.openScm(win, posted));
+    switchWorkDir(win, h.WD + '/src');
+    answerScm(win, posted, h.WD, [h.SHA_A, h.SHA_B]);
+    h.click(win, h.menuItem(win, 'Create Branch...'));
+    const asked = h.question(win, 'git-create-branch');
+    assert.strictEqual(asked.previousElementSibling, commitRow(win, h.SHA_A));
+    assert.strictEqual(actionError(win), null, 'the repository is the same');
+    h.questionInput(asked).value = 'topic';
+    h.key(win, h.questionInput(asked), 'Enter');
+    const sent = h.ofType(posted, 'gitAction').pop();
+    assert.deepStrictEqual(
+      [sent.action, sent.workDir, sent.name, sent.sha],
+      ['createBranch', h.WD, 'topic', h.SHA_A],
+    );
+    win.close();
+  });
+
+  await test('C1 a commit menu whose commit is gone, or whose drawer is closed or section folded, asks nothing and leaves an open question alone', () => {
+    const gone =
+      'Source Control no longer shows the repository of commit ' +
+      h.SHA_B.slice(0, 7) +
+      '.';
+    // The log no longer lists the commit of the menu.
+    const {win, posted} = h.makePage();
+    h.openScm(win, posted);
+    h.click(win, h.byId(win, 'scm-refresh'));
+    answerScm(win, posted, h.WD, [h.SHA_A, h.SHA_B]);
+    h.runMenuItem(win, commitRow(win, h.SHA_A), 'Create Branch...');
+    h.questionInput(h.question(win, 'git-create-branch')).value = 'draft';
+    h.rightClick(win, commitRow(win, h.SHA_B));
+    h.click(win, h.byId(win, 'scm-refresh'));
+    answerScm(win, posted, h.WD, [h.SHA_A]);
+    h.click(win, h.menuItem(win, 'Create Tag...'));
+    const draft = h.question(win, 'git-create-branch');
+    assert.strictEqual(h.all(win, '.inline-question').length, 1, 'no new one');
+    assert.strictEqual(
+      h.questionInput(draft).value,
+      'draft',
+      'the draft stays',
+    );
+    assert.strictEqual(draft.previousElementSibling, commitRow(win, h.SHA_A));
+    assert.strictEqual(actionError(win), gone);
+    win.close();
+    // On the phone the drawer of the graph closes under the open menu.
+    const phone = h.makePage({narrow: true});
+    const drawerBtn = h.byId(phone.win, 'meta-drawer-btn');
+    h.click(phone.win, drawerBtn);
+    h.openScm(phone.win, phone.posted);
+    answerScm(phone.win, phone.posted, h.WD, [h.SHA_B]);
+    h.rightClick(phone.win, commitRow(phone.win, h.SHA_B));
+    h.click(phone.win, drawerBtn);
+    assert.ok(h.byId(phone.win, 'meta-panel').hasAttribute('inert'), 'closed');
+    h.click(phone.win, h.menuItem(phone.win, 'Create Branch...'));
+    assert.strictEqual(h.all(phone.win, '.inline-question').length, 0);
+    assert.strictEqual(actionError(phone.win), gone);
+    phone.win.close();
+    // A new version of the daemon folds the section of the graph under
+    // the open menu.
+    const folded = h.makePage();
+    h.openScm(folded.win, folded.posted);
+    const rowA = commitRow(folded.win, h.SHA_A);
+    h.runMenuItem(folded.win, rowA, 'Create Branch...');
+    const kept = h.question(folded.win, 'git-create-branch');
+    h.rightClick(folded.win, commitRow(folded.win, h.SHA_B));
+    foldSections(folded.win);
+    assert.ok(
+      rowA.closest('.meta-section').classList.contains('collapsed'),
+      'precondition: the section of the graph is folded',
+    );
+    h.click(folded.win, h.menuItem(folded.win, 'Create Branch...'));
+    assert.strictEqual(h.question(folded.win, 'git-create-branch'), kept);
+    assert.strictEqual(kept.previousElementSibling, rowA, 'not replaced');
+    assert.strictEqual(actionError(folded.win), gone);
+    // Cancelled, it does not send the focus to its row, out of sight.
+    h.questionInput(kept).focus();
+    h.key(folded.win, h.questionInput(kept), 'Escape');
+    assert.strictEqual(
+      folded.win.document.activeElement,
+      h.byId(folded.win, 'task-input'),
+    );
+    folded.win.close();
   });
 
   // ---- R2-1 -----------------------------------------------------------

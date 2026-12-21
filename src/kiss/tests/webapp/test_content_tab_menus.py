@@ -430,7 +430,10 @@ class TestContentTabMenuBar:
     ) -> None:
         """A tap on another menu opens it (a tap's compatibility
         pointer events must not open-then-close it), and on a phone
-        the Save button stays on screen next to the status."""
+        the Save button stays on screen next to the status.  On a
+        screen too short for the Edit menu the drop-down is cut and
+        scrolls, and it ends above the bottom safe-area inset of a
+        phone with a home indicator (34px), not inside it."""
         context = browser.new_context(
             ignore_https_errors=True,
             viewport={"width": 375, "height": 740},
@@ -457,6 +460,17 @@ class TestContentTabMenuBar:
             box = page.locator(_VIEW + ".content-save-btn").bounding_box()
             assert box is not None
             assert box["x"] + box["width"] <= 375
+            context.new_cdp_session(page).send(
+                "Emulation.setSafeAreaInsetsOverride", {"insets": {"bottom": 34}},
+            )
+            page.set_viewport_size({"width": 375, "height": 300})
+            _menu_btn(page, "Edit").tap()
+            cut = page.locator(_DROPDOWN).evaluate(
+                "menu => ({under: innerHeight - menu.getBoundingClientRect().bottom,"
+                " holds: menu.scrollHeight, shows: menu.clientHeight})",
+            )
+            assert cut["holds"] > cut["shows"], cut
+            assert cut["under"] == pytest.approx(34, abs=0.5), cut
         finally:
             context.close()
 

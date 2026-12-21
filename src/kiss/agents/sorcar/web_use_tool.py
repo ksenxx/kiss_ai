@@ -63,7 +63,7 @@ from websockets.sync.client import connect
 from kiss.agents.sorcar import my_chrome, tab_mirror, web_stealth
 from kiss.agents.sorcar.tab_mirror import MirrorError, TabGoneError
 from kiss.agents.sorcar.useful_tools import resolve_tool_path
-from kiss.core import guard_proxy, guest, user_context
+from kiss.core import browser_handoff, guard_proxy, guest, user_context
 from kiss.core.config import kiss_home, machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_tmp import kiss_tmp_dir
@@ -94,6 +94,7 @@ _ACCOUNTS_GOOGLE_URL_RE = re.compile(r"^https?://accounts\.google\.com/")
 _OWNERS_TOOLS = {
     "attach_to_chrome": "it drives a Chrome that runs on this machine",
     "use_my_chrome": my_chrome.NOT_FOR_A_GUEST,
+    "open_in_user_browser": "the browsers it opens a page in are its owner's",
     "show_browser": "the Browser tab and the machine's display are its owner's",
 }
 
@@ -4359,7 +4360,17 @@ class WebUseTool:
             else:
                 self._idle_mouse()
             self._pause(random.randint(500, 900))
-            previous, vendor = vendor, self._challenge_vendor()
+            previous = vendor
+            try:
+                vendor = self._challenge_vendor()
+            except (TimeoutError, web_stealth.playwright_api().TimeoutError):
+                # A cleared challenge POSTs its form back to the site, and
+                # the read waits on the document that answer brings: one
+                # slower than the read's 10 s (worldwide.espacenet.com,
+                # 19 Dec 2026) is waited for like the challenge itself.
+                # A wedged page fails the tree read that follows anyway.
+                logger.info("no document to read on %s yet", self._page.url)
+                continue
             if vendor is not None and vendor != previous:
                 # One interstitial replaced by another's (AWS WAF's token
                 # challenge handing over to its puzzle): the new page
@@ -4849,7 +4860,7 @@ class WebUseTool:
             logger.debug("Exception caught", exc_info=True)
             return f"Error scrolling {direction}: {e}"
 
-    def screenshot(self, file_path: str = "screenshot.png") -> str:
+    def screenshot(self, file_path: str = "screenshot.png", description: str = "") -> str:
         """Capture the current viewport of the Chromium browser as an image.
 
         Use to verify layout, captchas, or visual state of a web page currently
@@ -4860,6 +4871,8 @@ class WebUseTool:
         Args:
             file_path: Path where the PNG will be saved (default "screenshot.png"). Parent
                 directories are created if needed.
+            description: What the screenshot shows, in a few words (e.g. "Login form
+                after submit"). The user sees it under the picture in the chat.
 
         Returns:
             "Screenshot saved to <resolved_path>", or
@@ -5576,6 +5589,38 @@ class WebUseTool:
 
     use_my_chrome.__doc__ = my_chrome.use_my_chrome.__doc__
 
+    def open_in_user_browser(self, url: str) -> str:
+        """Open a sign-in, consent or authorization page in the user's own browser.
+
+        Call this the moment you have a URL the user would otherwise have to
+        open for an authentication step with a third-party website, app,
+        command-line tool or connector (an OAuth consent page, a device-code
+        page such as github.com/login/device, a `gh auth login` / `gcloud auth
+        login` link, a developer console where a token or API key is made).
+        Never just show such a URL and ask the user to open it: open it first,
+        then ask for the action. The page goes to the user's Chrome through
+        the KISS extension (where they are signed in, and you can complete the
+        page with use_my_chrome), else their default browser, else the Browser
+        tab streamed to every KISS surface (you complete it there with
+        go_to_url of the same URL).
+
+        Args:
+            url: The http(s) page to open.
+
+        Returns:
+            Where the page opened and what to do next: complete the page
+            yourself and ask the user only for a secret of theirs (password,
+            passkey, 2FA code, CAPTCHA), or ask the user to complete it in the
+            browser it opened in; the URL itself is shown to the user only
+            when no browser could be opened.
+        """
+        refusal = self._owners_tool("open_in_user_browser")
+        if refusal:
+            return refusal
+        if urlparse(url).scheme not in ("http", "https"):
+            return f"Error: only an http(s) URL can be opened for the user, not {url!r}."
+        return browser_handoff.browser_handoff_note(url, browser_handoff.open_for_user(url))
+
     def close(self) -> str:
         """Close the browser and release resources. Call when done with the session or before exit.
 
@@ -5936,9 +5981,10 @@ class WebUseTool:
             List of callables: go_to_url, click, type_text, press_key, scroll, screenshot,
             get_page_content, evaluate_script, list_console_messages,
             list_network_requests, wait_for, attach_to_chrome, use_my_chrome,
-            show_browser, close_browser. Does not include close. A guest of the
-            machine gets them without attach_to_chrome, use_my_chrome and
-            show_browser (:data:`_OWNERS_TOOLS`)."""
+            open_in_user_browser, show_browser, close_browser. Does not include
+            close. A guest of the machine gets them without attach_to_chrome,
+            use_my_chrome, open_in_user_browser and show_browser
+            (:data:`_OWNERS_TOOLS`)."""
         tools: list[Callable[..., str]] = [
             self.go_to_url,
             self.click,
@@ -5953,6 +5999,7 @@ class WebUseTool:
             self.wait_for,
             self.attach_to_chrome,
             self.use_my_chrome,
+            self.open_in_user_browser,
             self.show_browser,
             self.close_browser,
         ]

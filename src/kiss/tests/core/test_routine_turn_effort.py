@@ -20,9 +20,12 @@ import pytest
 
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent, is_routine_turn
+from kiss.core.kiss_error import StepLimitExceededError
+from kiss.core.models.model_families import same_model_and_effort
 from kiss.core.printer import Printer
 from kiss.core.tool_verdict import ALLOW, Verdict, refuse
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.core.models.test_bedrock_claude import _OPUS, _bedrock_server, _set_aws
 
 
 class CapturePrinter(Printer):
@@ -86,12 +89,15 @@ def test_is_routine_turn_rules() -> None:
     assert not is_routine_turn("Bash", {"command": "ls"}, "a b", refused=False)
 
 
-def _run(monkeypatch: pytest.MonkeyPatch, url: str, script_len: int, printer: Printer) -> KISSAgent:
+def _run(
+    monkeypatch: pytest.MonkeyPatch, url: str, script_len: int, printer: Printer,
+    model_config: dict[str, Any] | None = None, model_name: str = anthropic_server.MODEL,
+) -> KISSAgent:
     monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
     monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "local")
     agent = KISSAgent("routine-effort-test")
     agent.run(
-        model_name=anthropic_server.MODEL,
+        model_name=model_name,
         prompt_template="Summarize, then take notes, then finish.",
         tools=[summary, note],
         max_steps=script_len + 2,
@@ -99,6 +105,7 @@ def _run(monkeypatch: pytest.MonkeyPatch, url: str, script_len: int, printer: Pr
         verbose=False,
         printer=printer,
         tool_call_hook=_refuse_secret_notes,
+        model_config=model_config,
     )
     return agent
 
@@ -148,3 +155,77 @@ def test_no_override_without_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     # The routine turns are still marked, so cost_report can measure them.
     assert [c["routine"] for c in calls] == [False, True, False, True]
     assert all(c["effort"] == "" for c in calls)
+
+
+def test_run_effort_sets_every_turn_and_routine_effort_still_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A configuration's ``run_effort`` (``/eta``'s ``low``) is the effort of every turn.
+
+    A routine turn still runs at the routine effort, and the flag itself never reaches the
+    provider: it is a framework flag, which the adapter strips.
+    """
+    monkeypatch.setattr(DEFAULT_CONFIG, "routine_turn_effort", "medium")
+    printer = CapturePrinter()
+    with anthropic_server.serve(_SCRIPT) as (url, requests):
+        agent = _run(monkeypatch, url, len(_SCRIPT), printer, {"run_effort": "low"})
+    steps = [r for r in requests if r.get("stream")]
+    assert [r["output_config"]["effort"] for r in steps] == ["low", "medium", "low", "medium"]
+    assert all("run_effort" not in str(r) for r in steps)
+    calls = [e for e in printer.events if e["type"] == "llm_call"]
+    assert [c["effort"] for c in calls] == ["low", "medium", "low", "medium"]
+    assert agent.model.model_config == {"run_effort": "low"}, "each turn's override was restored"
+
+
+@pytest.mark.parametrize(
+    ("model_name", "model_config", "sent"),
+    [
+        (anthropic_server.MODEL, {"run_effort": "low"}, "low"),
+        (anthropic_server.MODEL, {"run_effort": "low", "reasoning_effort": "max"}, "low"),
+        ("claude-haiku-4-5", {"run_effort": "low"}, None),
+    ],
+)
+def test_the_dispatch_check_reads_run_effort_as_the_turns_are_sent_it(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    model_config: dict[str, Any],
+    sent: str | None,
+) -> None:
+    """A run at ``run_effort`` is the worker its requests ask for (audit 2026-12-20, F1).
+
+    The sub-agent dispatch check did not read the key: a ``/eta`` run at
+    ``low`` passed for its model at the catalog's level, so its ``-low``
+    child was let through as another worker and its ``-high`` one
+    refused.  ``run_effort`` outranks the configuration's own
+    ``reasoning_effort``, and a model that takes no effort is sent none.
+    """
+    script = [anthropic_server.tool_use_message("finish", {"result": "<p>done</p>"}, 1000, "t1")]
+    with anthropic_server.serve(script) as (url, requests):
+        _run(monkeypatch, url, len(script), CapturePrinter(), model_config, model_name)
+    [step] = [r for r in requests if r.get("stream")]
+    assert step.get("output_config", {}).get("effort") == sent
+    as_sent = {"reasoning_effort": sent} if sent else None
+    assert same_model_and_effort(model_name, model_name, model_config, as_sent)
+    # The name alone is that worker only where the run's effort changed nothing.
+    assert same_model_and_effort(model_name, model_name, model_config) == (sent is None)
+
+
+def test_run_effort_reaches_a_model_named_by_its_bedrock_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The effort goes by the entry a model was built with: a Bedrock id is no catalog key.
+
+    The scripted Bedrock endpoint answers with text and no tool call, so the one step the
+    run is given ends it; its request is what the test reads.
+    """
+    _set_aws(monkeypatch, AWS_BEARER_TOKEN_BEDROCK="bearer-token")
+    with _bedrock_server() as server:
+        monkeypatch.setenv("ANTHROPIC_BEDROCK_BASE_URL", server.base_url)
+        with pytest.raises(StepLimitExceededError):
+            KISSAgent("bedrock-effort-test").run(
+                model_name=_OPUS, prompt_template="Say ok.", tools=[note], max_steps=1,
+                max_budget=50.0, verbose=False, model_config={"run_effort": "low"},
+            )
+        assert [request["output_config"] for request in server.requests] == [{"effort": "low"}]
+    low = {"reasoning_effort": "low"}
+    assert same_model_and_effort(_OPUS, _OPUS, {"run_effort": "low"}, low)

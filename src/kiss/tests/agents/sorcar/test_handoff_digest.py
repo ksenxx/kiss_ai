@@ -25,6 +25,10 @@ from kiss.agents.sorcar.handoff_digest import (
     ARG_CHARS,
     HANDOFF_ARG_CHARS,
     LAST_CALLS,
+    STEP_ARG_CHARS,
+    STEP_RESULT_HEAD,
+    STEP_RESULT_TAIL,
+    STEP_WORDS_LABEL,
     SUMMARIES_CHARS,
     SUMMARY_CHARS,
     _python_symbols,
@@ -296,15 +300,55 @@ def test_handoff_digest_keeps_every_summary_whole_and_a_command_that_can_be_run_
         listed.index(text.strip()) for text in summaries
     )
     assert f"8. Bash(command={command}, description=Run) -> 1 failed" in digest
-    # The record a progress summary is written from keeps the short titles.
-    short = f"- Bash(command={command[:ARG_CHARS]}…, description=Run) -> 1 failed"
-    assert short in steps_digest(ran)
+    # The record a progress summary is written from holds the command whole as well.
+    whole = f"- Bash(command={command}, description=Run) -> 1 failed"
+    assert whole in steps_digest(ran)
+    # What a reply says stands apart from its calls: it was written before they ran.
+    said = [{"role": "model", "content": "2 of 3 pass.\n" + ran[0]["content"]}, ran[1]]
+    assert steps_digest(said, 7) == f"Step 7:\n{STEP_WORDS_LABEL}2 of 3 pass.\n{whole}"
+    assert steps_digest(ran, 7) == f"Step 7:\n{whole}"
     # An argument is cut where a command stops being one to run again.
     long = [
         {"role": "model", "content": _call("Write", content="x" * (HANDOFF_ARG_CHARS + 1))},
         {"role": "user", "content": "[Write]: ok"},
     ]
     assert f"1. Write(content={'x' * HANDOFF_ARG_CHARS}…) -> ok" in handoff_digest(long, [])
+
+
+def test_steps_digest_keeps_both_ends_of_a_result_and_what_an_edit_wrote() -> None:
+    """The record of the steps holds a test run's totals and the text an edit put in a file.
+
+    Nine runs of the shared bench (2026-12-19, opus-5.5-high): from a record that cut every
+    result after 300 characters and every argument after 120, the small model's summaries
+    conveyed 42% of the key facts of their steps and the task model's own 85% (one blind
+    judge, the same 27 comparisons); the totals of a test run and the function an edit added
+    were not in the record.  With both ends of a result, 600 characters of an argument and
+    the prompt that asks for outcomes: 73%.
+    """
+    output = "collected 101 items\n" + "." * 3000 + "\n101 passed in 0.15s"
+    added = "def resolve_style(style):\n" + "    seen = True\n" * 20 + "    return NAMES[style]"
+    assert ARG_CHARS < len(added) < STEP_ARG_CHARS
+    fits = "x" * (STEP_RESULT_HEAD + STEP_RESULT_TAIL)
+    ran = [
+        {
+            "role": "model",
+            "content": _call("Bash", command="pytest") + "\n" + _call("Edit", new_string=added)
+            + "\n" + _call("Read", file_path="a") + "\n" + _call("Write", content="y" * 700),
+        },
+        {
+            "role": "user",
+            "content": f"[Bash]: {output}\n\n[Edit]: ok\n\n[Read]: {fits}\n\n[Write]: ok",
+        },
+    ]
+    left_out = len(output) - STEP_RESULT_HEAD - STEP_RESULT_TAIL
+    assert steps_digest(ran) == (
+        "Step 1:\n"
+        f"- Bash(command=pytest) -> {output[:STEP_RESULT_HEAD]} …[{left_out} chars left out]… "
+        f"{output[-STEP_RESULT_TAIL:]}\n"
+        f"- Edit(new_string={' '.join(added.split())}) -> ok\n"
+        f"- Read(file_path=a) -> {fits}\n"
+        f"- Write(content={'y' * STEP_ARG_CHARS}…) -> ok"
+    )
 
 
 def test_handoff_digest_clips_the_summaries_older_than_its_budget() -> None:

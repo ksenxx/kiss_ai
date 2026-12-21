@@ -1924,6 +1924,36 @@ def test_main_signs_in(
     assert "Open this URL" not in capsys.readouterr().out
 
 
+def test_main_says_where_the_sign_in_page_opened(
+    server: _AuthMCPServer,
+    work_dir: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A page opened in the user's browser is not handed over as a link to open."""
+    from kiss.core.browser_handoff import DEFAULT_BROWSER, set_user_browser_opener
+
+    monkeypatch.chdir(work_dir)
+    opened: list[str] = []
+
+    def default_browser(url: str) -> tuple[str, int]:
+        opened.append(url)
+        return DEFAULT_BROWSER, 0
+
+    set_user_browser_opener(default_browser)
+    try:
+        browser = threading.Thread(target=_approve_when_ready, args=("authdemo",), daemon=True)
+        browser.start()
+        assert mcp_oauth.main(["authdemo", server.url]) == 0
+        browser.join(10)
+    finally:
+        set_user_browser_opener(None)
+    out = capsys.readouterr().out
+    assert "The sign-in page has opened in your browser: sign in and click Allow there." in out
+    assert f"If no browser window appeared, open:\n{opened[0]}" in out
+    assert "Open this URL" not in out
+
+
 def _approve_after_delay(name: str, delay: float) -> None:
     """Approve *name*'s sign-in *delay* seconds after its URL appeared."""
     deadline = time.monotonic() + 30

@@ -1574,10 +1574,14 @@ def dispatch_result(
     )
     parent_task_id = kwargs["parent_task_id"]
     machine_id = _machine_identity(kwargs["machine"])
+    tab_id = daemon_client.new_tab_id()
+    if job is not None:
+        job.tab_id = tab_id
     try:
         result = daemon_client.run(
             prompt,
             **kwargs,
+            tab_id=tab_id,
             # Whose the name was when read: the bind refuses another's.
             machine_id=machine_id,
             # The caller's worktrees, read at send time: a table that
@@ -2732,7 +2736,12 @@ class AgentJob:
             owner's remainder (:func:`reserved_budget`); it is cleared
             once the sub-task's real spend is on the owner's ledger
             (:func:`_attribute_dispatch_usage`), down to what a
-            sub-task left running had not spent.
+            sub-task left running had not spent.  A budget the user
+            gives the running sub-task by hand replaces it
+            (:func:`set_reserved_budget`).
+        tab_id: The tab the daemon shows the sub-task under, which that
+            function finds the job by; ``""`` until the job's thread
+            sends the run.
         settling: Whether the sub-task's spend is landing on the
             owner's ledger: set and cleared under
             :data:`_AGENT_JOBS_LOCK`, around the charge that runs
@@ -2781,6 +2790,7 @@ class AgentJob:
     siblings: int = 1
     inherit: bool = False
     budget: float | None = None
+    tab_id: str = ""
     settling: bool = False
     outcome: TaskResult | str | None = None
     result: str = ""
@@ -3294,6 +3304,31 @@ def reserved_budget(jobs: Sequence[AgentJob]) -> float:
     over (:func:`settle_lost_jobs`).
     """
     return sum(job.budget or 0.0 for job in jobs if not job.finished or job.left_running)
+
+
+@locked(_AGENT_JOBS_LOCK)
+def set_reserved_budget(tab_id: str, budget: float) -> None:
+    """Make *budget* what the job of the sub-task shown under *tab_id* holds for it.
+
+    The user gave a running task the budget *budget* by hand (the
+    daemon's ``setTaskBudget``).  When that task is a sub-task
+    dispatched from this process, its job's reservation
+    (:attr:`AgentJob.budget`) follows, so the shares of its owner's
+    later sub-tasks count what it may now spend: *budget*, less what a
+    dispatch that ended without the sub-task has charged the owner
+    already (:class:`_Unsettled`).  A job that holds nothing is left
+    alone: it never held a share (the daemon's default budget applied),
+    or its sub-task's spend is on the owner's ledger.  The owner's own
+    budget is not changed.
+
+    Args:
+        tab_id: The tab of the task whose budget was changed.
+        budget: The task's new budget, in USD.
+    """
+    for job in _AGENT_JOBS.values():
+        if tab_id and job.tab_id == tab_id and job.budget is not None:
+            charged = job.unsettled.spent[0] if job.unsettled is not None else 0.0
+            job.budget = max(0.0, budget - charged)
 
 
 def kill_jobs_of(owner: Any) -> list[str]:

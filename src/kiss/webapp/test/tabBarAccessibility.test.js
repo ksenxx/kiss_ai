@@ -20,6 +20,8 @@
 
 'use strict';
 
+/* global require, console, process */
+
 const assert = require('assert');
 const harness = require('./simplify2_harness');
 const {send, snapshotEntry} = harness;
@@ -509,7 +511,10 @@ function testRepaintKeepsEachTabsNode() {
     tabs: [snapshotEntry('parent', 'renamed chat', 'chat-A')],
   });
   assert.strictEqual(pressed.parent[1].textContent, 'renamed chat');
-  assert.strictEqual(pressed.parent[0].getAttribute('aria-label'), 'renamed chat');
+  assert.strictEqual(
+    pressed.parent[0].getAttribute('aria-label'),
+    'renamed chat',
+  );
   assertKept(['parent', 'sub-1', 'sub-2'], 'status and title repaints');
 
   // A tab leaves and another arrives: the rest stay where they were.
@@ -598,7 +603,14 @@ async function openFiles(narrow, files) {
   });
   for (const name of files) {
     const path = '/shared/' + name;
-    ui.send(ctx.win, {type: 'fileContent', tabId: 'a1', path, name, content: 'v1', version: '1'});
+    ui.send(ctx.win, {
+      type: 'fileContent',
+      tabId: 'a1',
+      path,
+      name,
+      content: 'v1',
+      version: '1',
+    });
     await ui.sleep(0);
   }
   return ctx;
@@ -621,8 +633,20 @@ async function testFocusSurvivesClosingTheFocusedTab() {
   const stacked = await openFiles(true, ['notes.txt', 'other.txt']);
   stacked.created[0].editor._type('edited');
   closeByKey(stacked.win, fileTab(stacked.win, 'notes.txt'));
-  const question = stacked.win.document.querySelector('.kiss-notification');
-  ui.click(stacked.win, ui.toastButton(question, "Don't save"));
+  // Asked in the file's own view, under its Save bar: the file, which
+  // was behind other.txt, came on screen for it.
+  const question = stacked.win.document.querySelector(
+    '.inline-question[data-question-id^="close-dirty-"]',
+  );
+  assert.ok(
+    question.previousElementSibling.classList.contains('content-save-bar'),
+  );
+  assert.strictEqual(
+    fileTab(stacked.win, 'notes.txt').getAttribute('aria-selected'),
+    'true',
+  );
+  assert.strictEqual(ui.all(stacked.win, '.kiss-notification').length, 0);
+  ui.click(stacked.win, ui.questionButton(question, "Don't save"));
   const next = fileTab(stacked.win, 'other.txt');
   assert.strictEqual(stacked.win.document.activeElement, next);
   assert.strictEqual(next.getAttribute('tabindex'), '0', 'the Tab stop');
@@ -731,7 +755,7 @@ function testRenamedTabKeepsAccessibleNameInSync() {
 
 function testRemoteControlOrderAndThemeAccessibility() {
   // The footer must read, in order: the button that folds the composer
-  // away, burger menu, Task info drawer toggle, New chat (+), the mic,
+  // away, burger menu, side panel drawer toggle, New chat (+), the mic,
   // then the "..." overflow control on the left; model picker,
   // spinner, send, stop on the right.  The theme toggle lives in the
   // "..." menu and must be a named, keyboard-activatable native button.
@@ -750,8 +774,13 @@ function testRemoteControlOrderAndThemeAccessibility() {
       'dictate-btn',
       'more-menu-wrap',
     ],
-    'footer tools must keep the order fold, burger, Task info, +, mic, "..."',
+    'footer tools must keep the order fold, burger, side panel, +, mic, "..."',
   );
+  // The drawer toggle is named for the panel it opens: the side panel,
+  // which holds no Task Info any more.
+  const metaBtn = win.document.getElementById('meta-drawer-btn');
+  assert.strictEqual(metaBtn.getAttribute('aria-label'), 'Side panel');
+  assert.strictEqual(metaBtn.dataset.tooltip, 'Side panel');
 
   const actions = Array.from(
     win.document.getElementById('input-actions').children,

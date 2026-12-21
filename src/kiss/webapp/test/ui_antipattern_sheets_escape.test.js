@@ -8,15 +8,17 @@
 // popup and hand focus back to the control that opened them (the "..."
 // button for Promptlets, whose own item is hidden with its menu); an inner
 // popup (promptlet editor, server-reset confirm) consumes Escape first,
-// and so does the composer's autocomplete, which the sheets no longer
-// cover; both toggles expose their state through aria-expanded.  Each
-// test fails on the old code.
+// and so do the composer's autocomplete, the list of a drop-down of
+// the bottom strip and the Connectors search box that holds a text,
+// which the sheets no longer cover; both toggles expose their state
+// through aria-expanded.  Each test fails on the old code.
 'use strict';
 
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const h = require('./ui_antipattern_harness');
+const harness = require('./simplify2_harness');
 
 const {test, report} = h.makeRunner();
 
@@ -127,6 +129,87 @@ async function main() {
     assert.ok(isOpen(win, 'settings-panel'), 'the settings stay open');
     escape(win);
     assert.ok(!isOpen(win, 'settings-panel'), 'the next Escape closes them');
+    win.close();
+  });
+
+  await test('the Connectors search box that holds a text consumes Escape; the settings stay open', () => {
+    const {win} = h.makePage();
+    const settingsRow = h.byId(win, 'settings-row');
+    h.click(win, settingsRow);
+    // The settings cover nothing: the Connectors tab beside them takes
+    // the typing.
+    const box = h.byId(win, 'meta-apps-query');
+    const type = text => {
+      box.focus();
+      box.value = text;
+      box.dispatchEvent(new win.Event('input', {bubbles: true}));
+    };
+    type('sl');
+    escape(win);
+    assert.strictEqual(box.value, '', 'Escape empties the box');
+    assert.strictEqual(win.document.activeElement, box);
+    assert.ok(isOpen(win, 'settings-panel'), 'the settings stay open');
+    escape(win);
+    assert.ok(!isOpen(win, 'settings-panel'), 'the next Escape closes them');
+    // Pressed elsewhere, the key is not the box's: the text stays.
+    h.click(win, settingsRow);
+    type('sl');
+    h.byId(win, 'settings-panel-close').focus();
+    escape(win);
+    assert.ok(!isOpen(win, 'settings-panel'), 'Escape closes the settings');
+    assert.strictEqual(box.value, 'sl');
+    win.close();
+  });
+
+  await test('the open list of a drop-down of the bottom strip consumes Escape; the settings stay open', async () => {
+    // The wide page with the lists of the strip's drop-downs
+    // (media/searchSelect.js, as chat.html loads it).
+    const {win} = harness.makePage({
+      bodyClass: 'remote-chat',
+      extraScripts: ['searchSelect.js'],
+      sourceUrl: 'ui-antipattern-main.js',
+      beforeScripts(w) {
+        harness.stubRaf(w);
+        harness.fakeMatchMedia(w, true);
+      },
+    });
+    h.send(win, {
+      type: 'configData',
+      config: {work_dir: '/work/ws'},
+      machine: 'laptop',
+    });
+    // A list follows its select through a MutationObserver: the
+    // records of the options just painted are delivered here, as a
+    // browser delivers them before the user's next press.
+    await harness.flushMicrotasks();
+    h.click(win, h.byId(win, 'settings-row'));
+    assert.ok(isOpen(win, 'settings-panel'), 'precondition: sheet open');
+    // The settings cover nothing: the strip under the composer is in
+    // reach, and the list of each of its drop-downs opens.
+    for (const id of ['chat-workdir', 'chat-machine']) {
+      const button = harness.stripButton(win, id);
+      const list = button.nextElementSibling;
+      assert.ok(list.classList.contains('search-select') && list.hidden);
+      h.click(win, button);
+      assert.ok(!list.hidden, 'precondition: the list of #' + id + ' is open');
+      assert.strictEqual(
+        win.document.activeElement,
+        list.querySelector('.search-select-search'),
+        'the keyboard is in its search box',
+      );
+      escape(win);
+      assert.ok(list.hidden, 'Escape closes the list');
+      assert.strictEqual(button.getAttribute('aria-expanded'), 'false');
+      assert.strictEqual(
+        win.document.activeElement,
+        button,
+        'and gives the keyboard back to its button',
+      );
+      assert.ok(isOpen(win, 'settings-panel'), 'the settings stay open');
+    }
+    escape(win);
+    assert.ok(!isOpen(win, 'settings-panel'), 'the next Escape closes them');
+    await harness.flushMicrotasks();
     win.close();
   });
 

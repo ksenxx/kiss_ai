@@ -19,6 +19,13 @@ a viewer does in the Browser tab reaches it.  Its session is attached
 while a surface shows the tab and at no other time: a browser tells
 its user about an attached debugger.
 
+A browser may take its debugger from a tab that is still there (Chrome
+does when the tab goes to a page no extension may debug) and refuse it
+for as long.  The Browser tab stays: the session is attached again
+``_ATTACH_INTERVAL`` seconds later, and at that pace while somebody
+watches and it cannot be attached, which the viewers are told in the
+browser's words.
+
 A browser draws no picture of a tab its window does not show (a tab
 behind another tab of the window, a minimised window) and casts none:
 it sends ``Page.screencastVisibilityChanged`` instead.  A screenshot
@@ -40,11 +47,12 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from kiss.agents.sorcar.tab_mirror import MirrorError, MirrorSession, TabGoneError
+from kiss.agents.sorcar.tab_mirror import MirrorError, MirrorSession, TabGoneError, Taken
 from kiss.server.frame_flow import FrameFlow
 
 logger = logging.getLogger(__name__)
 
+_ATTACH_INTERVAL = 2.0
 _DRAW_INTERVAL = 0.25
 # The screenshot that makes a browser draw a tab it does not show: of
 # the whole view (a clipped one draws the page at the clip's size), and
@@ -84,9 +92,9 @@ class MirroredTab:
             emit: Sends an event to one connection (its id) or, given
                 ``""``, to every client.
             on_detached: Called with this tab and the reason when the
-                session has ended on its own (the tab closed, its
-                debugger was cancelled, the connection was lost), or
-                found its tab gone when it was to be attached.
+                session has ended on its own for good (the tab closed,
+                its debugger was cancelled, the connection was lost),
+                or found its tab gone when it was to be attached.
             quality: The JPEG quality of the screencast's pictures.
             frame_interval: The least time between two frames sent on,
                 in seconds.
@@ -117,6 +125,9 @@ class MirroredTab:
         self._last_frame_at = 0.0
         self._flush_handle: asyncio.TimerHandle | None = None
         self._draw_handle: asyncio.TimerHandle | None = None
+        self._attach_handle: asyncio.TimerHandle | None = None
+        # What the viewers were told when the session could not be attached; "" once it is.
+        self._refusal = ""
 
     # ------------------------------------------------------------------
     # What the service asks of the tab
@@ -130,6 +141,9 @@ class MirroredTab:
             width: The most pixels its picture of the page has across.
             height: The most it has down.
         """
+        if conn_id not in self._viewers:
+            # With _sync's lines, the log says of a tab without a picture how far it got.
+            logger.info("browser mirror: %s is shown by %s", self.tab_id, conn_id)
         self._viewers[conn_id] = (width, height)
         await self._sync()
 
@@ -266,6 +280,7 @@ class MirroredTab:
         self._ended = True
         self._attached = False
         self._stop_casting()
+        self._cancel_attach_later()
         self._flow.close()
         detached = asyncio.shield(self._run(self._session.detach))
         self._worker.shutdown(wait=False)
@@ -294,9 +309,9 @@ class MirroredTab:
         them, and a browser casts a frame when the page has changed,
         the first one of a screencast aside.  A session that cannot be
         attached, or does not cast, is let go and the reason shown in
-        the tab; the next viewer to report tries again.  One whose tab
-        is gone has nothing to show: it has ended as if it had said so
-        itself.
+        the tab; it is tried again ``_ATTACH_INTERVAL`` seconds later,
+        and when a viewer reports.  One whose tab is gone has nothing
+        to show: it has ended as if it had said so itself.
         """
         async with self._syncing:
             if self._ended:
@@ -304,6 +319,7 @@ class MirroredTab:
             sizes = list(self._viewers.values())
             try:
                 if not sizes:
+                    self._refusal = ""
                     await self._let_go()
                     return
                 if self._attached:
@@ -315,6 +331,9 @@ class MirroredTab:
                     if self._ended:
                         return  # ended meanwhile: the detach waits behind this attach
                     self._attached = True
+                    self._refusal = ""
+                    self._cancel_attach_later()  # a viewer's report was faster
+                    logger.info("browser mirror: %s is attached", self.tab_id)
                     await self.call("Page.enable", {})
                     await self._report_state()
                 self._picture = ""  # who has come gets the first frame, whatever it shows
@@ -332,7 +351,29 @@ class MirroredTab:
                 self._on_detached(self, str(exc))
             except MirrorError as exc:
                 await self._let_go()
-                self._tell({"type": "browserError", "tab_id": self.tab_id, "text": str(exc)})
+                if str(exc) != self._refusal:  # in the log once, not at every try
+                    logger.info("browser mirror: %s is not attached: %s", self.tab_id, exc)
+                self._refusal = str(exc)
+                self._tell({"type": "browserError", "tab_id": self.tab_id, "text": self._refusal})
+                self._attach_later()
+
+    def _attach_later(self) -> None:
+        """Have the session attached again in ``_ATTACH_INTERVAL`` seconds, by one timer.
+
+        Not that of a mirror that has ended: a refusal may arrive after it.
+        """
+        if self._attach_handle is None and not self._ended:
+            self._attach_handle = self._loop.call_later(_ATTACH_INTERVAL, self._attach_again)
+
+    def _cancel_attach_later(self) -> None:
+        """Forget the try that is waited for, if one is: the session is attached, or has ended."""
+        if self._attach_handle is not None:
+            self._attach_handle.cancel()
+            self._attach_handle = None
+
+    def _attach_again(self) -> None:
+        self._attach_handle = None
+        asyncio.ensure_future(self._sync())
 
     async def _let_go(self) -> None:
         """Detach the session, which ends its screencast; a no-op when it is not attached."""
@@ -347,8 +388,23 @@ class MirroredTab:
         self._to_loop(self._on_event, method, params)
 
     def _on_session_detached(self, reason: str) -> None:
-        """The session has ended on its own, said on a thread of its own: told on the loop."""
-        self._to_loop(self._on_detached, self, reason)
+        """The session has ended on its own, said on a thread of its own: taken on the loop."""
+        self._to_loop(self._on_ended, reason)
+
+    def _on_ended(self, reason: str) -> None:
+        """The session has ended on its own: for good, unless its browser took the debugger away.
+
+        Then the tab may still be there (:class:`~kiss.agents.sorcar.tab_mirror.Taken`):
+        its Browser tab stays, and the session is attached again.  Not
+        that of a mirror that has ended meanwhile (its tab was closed).
+        """
+        if self._ended or not isinstance(reason, Taken):
+            self._on_detached(self, reason)
+            return
+        logger.info("browser mirror: %s: %s; the Browser tab stays", self.tab_id, reason)
+        self._attached = False
+        self._stop_casting()
+        self._attach_later()
 
     def _to_loop(self, callback: Callable[..., None], *args: Any) -> None:
         # A loop that is closed is that of a daemon that has shut down.
@@ -402,6 +458,8 @@ class MirroredTab:
                 "canGoForward": self.can_go_forward,
             }
         )
+        if self._refusal:  # a page takes a state for the end of an error, and this one holds
+            self._tell({"type": "browserError", "tab_id": self.tab_id, "text": self._refusal})
 
     def _tell(self, event: dict[str, Any], conn_id: str = "") -> None:
         """Send *event* on, unless the mirror has ended: its tab is closed on every surface."""

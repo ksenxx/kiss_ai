@@ -10,24 +10,28 @@ with two tools:
 
 * ``check_patent`` runs the deterministic gates a claim proofreader runs:
   section order, title and abstract limits, claim numbering, one sentence per
-  claim, dependency and multiple-dependent-claim rules, antecedent basis,
-  112(f) triggers, relative terms, fee thresholds, claim terms with no support
-  in the description, figure cross-references, reference-numeral consistency,
-  "patent profanity" and prior-art admissions, and the AI-slop gates shared
-  with ``/write_paper``.
+  claim, claims that repeat an earlier claim, dependency and
+  multiple-dependent-claim rules, fee thresholds, antecedent basis (a term
+  that only a claim outside the dependency chain introduces fails the gate;
+  the other gaps are listed to check), relative and undefined terms, 112(f)
+  triggers, a dependent claim of another class than its parent, acts recited
+  in a system claim, claim terms with no support in the description, figure
+  cross-references, reference-numeral consistency, "patent profanity" and
+  prior-art admissions, and the AI-slop gates shared with ``/write_paper``.
 * ``build_patent`` renders the draft to a filing-shaped ``.docx`` (the USPTO
   Patent Center format), a ``.pdf`` when ``pdflatex`` is installed, and a
   drawings ``.pdf`` with one ``FIG. N`` per sheet.
 
-The ``/review_patent`` SEA imports ``check_patent`` and the draft parser so the
-two agents read the same format.  Everything either agent writes is a draft for
-a registered practitioner to verify and sign (37 CFR 11.18(b)); nothing here is
-legal advice.
+The ``/review_patent`` SEA imports ``check_patent``, ``claim_gates`` and the
+draft parser so the two agents read the same format and run the same claim
+gates.  Everything either agent writes is a draft for a registered practitioner
+to verify and sign (37 CFR 11.18(b)); nothing here is legal advice.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 import uuid
 import zipfile
 from bisect import bisect_left, bisect_right
@@ -48,6 +52,8 @@ from kiss.agents.seas.write_paper.write_paper_sea import (
     _section,
     _summarize_log,
 )
+from kiss.agents.seas.write_patent import definiteness
+from kiss.agents.seas.write_patent.definiteness import _STOP_WORDS, _singular
 from kiss.core.utils import atomic_write_text, replace_waiting_for_readers
 
 TITLE_LIMIT = 500
@@ -62,6 +68,50 @@ FEE_THRESHOLDS = {"US": (3, 20), "EP": (0, 15)}
 SECOND_OPINION_MODEL = "gpt-5.6-sol"
 """The model that reviews the draft when the task names no other (``/review_paper`` uses it too)."""
 
+PRIOR_ART_SOURCES = """\
+These answer from a headless machine without a key (tested 2026-12-18):
+
+- Google Patents, the full text of US, EP and WO documents.  Search in the browser,
+  ``https://patents.google.com/?q=(terms)&before=priority:YYYYMMDD``, or as JSON from Bash:
+  ``curl -s -A 'Mozilla/5.0 (X11; Linux x86_64)'
+  'https://patents.google.com/xhr/query?url=q%3D(term1%2Bterm2)%26before%3Dpriority%3AYYYYMMDD%26num%3D10&exp='``
+  and read ``results.cluster[0].result[*].patent`` (publication_number, title,
+  priority_date, filing_date, publication_date, assignee, snippet).  It answers 503 after
+  about twenty calls in a row: pace them.  One document:
+  ``https://patents.google.com/patent/<number>/en`` (``curl -s -L`` with the same ``-A``
+  works) holds the claims, the description, the dates and the citing documents.  Read the
+  claims there, not in its PDF: many of those PDFs are scans with no text.
+- Espacenet for families and legal status, in the browser only (``curl`` gets 403):
+  ``https://worldwide.espacenet.com/patent/search?q=pn%3D<number>``; its Claims and
+  Description tabs load after a few seconds.
+- Papers: ``https://export.arxiv.org/api/query?search_query=all:<terms>&max_results=10``,
+  ``https://api.crossref.org/works?query=<terms>&rows=5&select=DOI,title,issued`` and
+  ``https://api.openalex.org/works?search=<terms>&per-page=5``.
+
+Lens, WIPO Patentscope, PQAI, FreePatentsOnline, Justia and Semantic Scholar block such a
+machine or want a key: do not spend steps on them.  Label every date you record as a
+priority, filing or publication date.  A reference is prior art only when it was published
+before the application's effective filing date, or is another's patent application filed
+before that date and published later (35 U.S.C. 102(a)(1) and (a)(2))."""
+"""Where to search the prior art, shared by the ``/write_patent`` and ``/review_patent`` prompts."""
+
+CLAIM_GATE_NOTE = """\
+How to read the claim gates.  They are heuristics, tuned on one split of the PEDANTIC corpus
+of examined US applications and measured once on the split held out from tuning (4,362
+sample claims of 1,113 applications, the corpus's test split).  Of the claims a gate marks,
+the examiner rejected this share for the same reason: antecedent basis 36%, undefined terms
+30%, terms of degree 27%, exemplary phrasing 64%, functional claiming 43%, a class other
+than the parent's 4% (2 of 49); ``acts recited in a system claim`` marked no held-out
+claim.  The two antecedent sections were measured on the tuning split only (10,174 sample
+claims of 2,597 applications): 57% for the claims under ``antecedent basis problems``,
+where a claim that the marked claim does not depend from introduces the term, and 36% for
+the claims under ``antecedent basis to check`` alone.  An examiner does not raise every
+defect, so a marked claim that drew no rejection is not thereby clean.  A FAIL line is a
+defect; a CHECK line is a candidate: read the claim and keep the finding only when a reader
+could not tell what the words refer to or how far they reach."""
+"""What the claim-gate lines are worth, shared by both prompts (rates of the held-out split
+of PEDANTIC; the two antecedent tiers on its tuning split)."""
+
 SYSTEM_PROMPT = f"""\
 # Patent-drafting agent
 
@@ -70,9 +120,11 @@ user's invention disclosure, code, paper, notes or chat, in the form a registere
 practitioner would file.  The output is a draft for that practitioner to verify and sign
 (37 CFR 11.18(b)); say so in your final summary and never present it as legal advice.  The
 rules below come from 37 CFR 1.52, 1.72, 1.75, 1.77 and 1.84, MPEP 608, 2106, 2173 and
-2181, and the USPTO's 2024-2026 eligibility memos (Ex parte Desjardins), all opened on the
-web on 2026-10-27; re-check a rule on uspto.gov or ecfr.gov when the user's jurisdiction or
-filing date makes it matter.
+2181 (9th Edition, Rev. 01.2024, the current one), the USPTO's 2024-2026 eligibility memos
+(Ex parte Desjardins, precedential since 2025-11-04) and, for EP drafts, EPC Rules 43, 45
+and 47 with the EPO Guidelines of April 2026, all re-checked on the web on 2026-12-18;
+re-check a rule on uspto.gov, ecfr.gov or epo.org when the user's jurisdiction or filing
+date makes it matter.
 
 ## Inputs and outputs
 
@@ -86,7 +138,15 @@ claim form) and options.  Read every source first.  Write these files, all next 
   ``## TECHNICAL FIELD``, ``## BACKGROUND``, ``## SUMMARY``,
   ``## BRIEF DESCRIPTION OF THE DRAWINGS``, ``## DETAILED DESCRIPTION``, ``## CLAIMS``,
   ``## ABSTRACT``.  Under CLAIMS put the line ``What is claimed is:`` and then ``1. ...``,
-  ``2. ...`` with each claim element on its own indented line.
+  ``2. ...`` with each claim element on its own indented line.  In the description an
+  equation stands on a line of its own, indented by four spaces, after a blank line;
+  indented lines that follow each other stay one block, which is printed line by line
+  with no paragraph number.  Greek letters and mathematical signs may be the Unicode
+  characters (``θ ≤ α₂``), and so may the subscripts and superscripts of the digits, of
+  the signs ``+ - = ( )`` and of some Latin letters: ``ₐ ₑ ₒ ₓ ₕ ₖ ₗ ₘ ₙ ₚ ₛ ₜ`` and
+  ``ⁱ ⁿ``.  Another subscript or superscript (``ᵢ``, ``ₔ``) or an accent drawn over a
+  letter (``x̄``) is not printable, and ``build_patent`` reports the character: name the
+  quantity instead (``x_i``, ``x_mean``).
 - ``<stem>_references.md``: every patent or publication you opened while searching, one per
   line with number or URL, date, assignee or authors, and one sentence on what it teaches
   and which claim element it is closest to.  This is the practitioner's input for the
@@ -108,25 +168,31 @@ claim form) and options.  Read every source first.  Write these files, all next 
    parameters and fallback designs you can see in the sources, because every one of them is
    a possible dependent claim or amendment and the specification must describe it now
    (nothing can be added after filing).
-2. Search the prior art before writing a single claim: Google Patents
-   (``https://patents.google.com/?q=(terms)&before=priority:YYYYMMDD``, then the
-   ``/patent/<number>/en`` page for claims and cited-by), Espacenet, USPTO Patent Public
-   Search, Lens, and arXiv/Semantic Scholar for papers.  At least 15 distinct references
-   opened, the closest 5 read in full.  Draft claim 1 to clear the closest reference by a
-   feature the sources support, not by a vague adjective.
+2. Search the prior art before writing a single claim, with the sources listed under
+   Prior-art sources below.  At least 15 distinct references opened, the closest 5 read in
+   full.  Draft claim 1 to clear the closest reference by a feature the sources support,
+   not by a vague adjective.
 3. Claim strategy before prose.  Three independent claims when the sources support them
    (method; system or apparatus; non-transitory computer-readable medium), each broad enough
    to be infringed by a competitor and narrow enough to clear the art you found; claim 1 the
    least restrictive.  Twenty claims total unless told otherwise (the USPTO basic fee covers 3
-   independent and 20 total; each claim over the line costs money).  Dependent claims form a
+   independent and 20 total; the EPO's covers 15, then EUR 290 for each claim up to the
+   50th and EUR 720 for each one after it since 2026-04-01).  Dependent claims form a
    ladder: each adds one concrete limitation the description supports, in the order you would
    retreat to under rejection; group them under their parent.  Transition ``comprising``
    (open); ``consisting of`` only on purpose.  Antecedent basis: introduce every element
    with ``a``/``an`` and refer back with ``the``, with the same words each time; never
    ``said``.  No ``means for`` unless the description names the exact structure (112(f));
    no ``about``, ``substantially``, ``such as``, ``for example``, ``preferably``, ``etc.`` in
-   a claim.  One sentence per claim ending in a period.  For EP/PCT drafts put reference
-   signs in brackets and use the two-part form (``characterised in that``) where the
+   a claim.  One sentence per claim ending in a period.  A method step that runs only
+   ``if`` or ``when`` a condition holds need not happen at all under the broadest reasonable
+   interpretation, so art without it still anticipates (Ex parte Schulhauser, MPEP 2111.04
+   II): claim the determination as a step of its own (``determining that X; in response to
+   the determining, ...``).  A dependent claim that swaps an element of its parent for
+   another does not include every limitation of the parent (35 U.S.C. 112(d), MPEP
+   608.01(n) III): write it as a further limitation or as a new independent claim.  For
+   EP/PCT drafts put reference signs in parentheses (EPC Rule 43(7)) and use the two-part
+   form (``characterised in that``) where the
    closest art shares a clear preamble with the claim (EPC Rule 43(1): "wherever
    appropriate"); a claim with no such art stays in one part, and ``check_patent`` only
    lists the one-part claims for your review.
@@ -136,7 +202,11 @@ claim form) and options.  Read every source first.  Write these files, all next 
    each element; give ranges with endpoints and example values; state the technical
    improvement and why it follows from the claimed features (this is what Step 2A prong two
    of the Alice/Mayo eligibility test and Desjardins look for: a stated improvement to how
-   the computer or model operates, not a business result).  BACKGROUND: two to four short
+   the computer or model operates, not a business result).  Check every number: recompute
+   each worked example against the condition of the claim it illustrates, count what you
+   call "N of M", and give a bound, a rate or a speed-up its derivation or its measurement.
+   Results that were simulated or predicted are labelled so, with every parameter stated,
+   and never written as measurements made (MPEP 608.01(p) II).  BACKGROUND: two to four short
    paragraphs on the technical problem, with no "prior art", "conventional", "well known"
    admissions and no characterization of specific references (the practitioner's call).  SUMMARY:
    mirrors the independent claims in prose ("In one aspect, a method includes...").  Say
@@ -147,7 +217,8 @@ claim form) and options.  Read every source first.  Write these files, all next 
 5. Run ``check_patent`` (absolute paths: a relative path resolves against the daemon's
    directory, not yours) and fix every FAIL and review every CHECK; then ``build_patent``
    and open the PDF pages that the report makes you doubt (``pdftoppm -png -r 60 -f N -l N``).
-   Zero FAIL lines before you finish.
+   Zero FAIL lines before you finish; Reading the claim gates below says what a line of
+   the claim gates is worth.
 6. Second opinion: dispatch ``run_agent(agent="review_patent", task="You ARE the review
    agent. Review <absolute draft path> for <jurisdiction>; write the review to
    <scratch>/review.txt", model=<second model>, wait="false")`` with a model other than
@@ -159,6 +230,14 @@ claim form) and options.  Read every source first.  Write these files, all next 
    editing.  A finding you reject gets one sentence of reason in the summary.  When the task
    asks to revise an existing draft, ``Read`` it before any ``Write``: a revision keeps the
    paragraphs and claims the reviewer did not fault.
+
+## Reading the claim gates
+
+{CLAIM_GATE_NOTE}
+
+## Prior-art sources
+
+{PRIOR_ART_SOURCES}
 
 ## Writing style
 
@@ -218,7 +297,7 @@ _CLAIMS_PREAMBLE = re.compile(
 )
 
 _CLAIM_REFERENCE = re.compile(
-    r"\b(any\s+(?:one\s+)?of\s+|either\s+)?claims?\s+"
+    r"\b((?:any\s+(?:one\s+)?|one\s+)of\s+|either\s+)?claims?\s+"
     r"(\d+(?:\s*,?\s*(?:,|or|and|to|through|-)\s*(?:claims?\s+)?\d+)*)",
     re.IGNORECASE,
 )
@@ -247,8 +326,6 @@ _MAX_LINKS = 20_000
 with every three dependencies, so under this limit it has fewer digits (3,200) than Python
 prints (4,300).
 """
-_MAX_ANTECEDENT_WORK = 2_000_000
-"""Characters the antecedent gate reads in one draft (:func:`_claim_gates`)."""
 _FIGURE_WORDING = r"(?-i:\b(?:Figure|Figs?\.)\s*\d|\bFIG\s+\d|\bfig\.?\s*\d)"
 """Figure references not written ``FIG. N`` (the ``(?-i:...)`` keeps the gate case-sensitive)."""
 _REFERENCE_NUMERAL = re.compile(r"\b([a-z][a-z-]{2,})\s+(\d{2,4}[a-z]?)\b")
@@ -259,15 +336,6 @@ _NUMERAL_SKIP = frozenset(
     "version versions number numbers value values size sizes port ports".split()
 )
 
-_INDEFINITE_TERMS = (
-    r"\b(?:about|substantially|approximately|generally|essentially|relatively|roughly"
-    r"|such as|for example|e\.g\.|etc\.|preferably|optionally|or the like|and/or|suitable"
-    r"|sufficient|effective amount|if desired|when desired)\b"
-)
-_MEANS_PLUS_FUNCTION = (
-    r"\b(?:means|step) for\b|\b(?:module|mechanism|element|unit|component|device) (?:for|that"
-    r"|configured to|adapted to|operable to)\b"
-)
 _TRANSITION = re.compile(
     r"\b(?:compris\w*|consist\w*|includ\w*|having|characteri[sz]ed)\b", re.IGNORECASE
 )
@@ -305,23 +373,6 @@ _PROSE_GATES = tuple(g for g in _GATES if g[0] in _PROSE_GATE_NAMES)
 """The ``/write_paper`` word gates that apply to patent prose (Markdown source, so no
 markdown-artifact gate; claims use ``rather than`` and ``not`` on purpose, so no antithesis)."""
 
-_STOP_WORDS = frozenset(
-    "of to and or in for with that which wherein whereby by from at on is are being having "
-    "comprising comprises including includes the a an said as into onto than then when where "
-    "each any one more least plurality via per such between among through during before after "
-    "under over not no first second third further also thereof therein thereto whether claim "
-    "claims".split()
-)
-_INTRODUCERS = ("a", "an", "at least one", "one or more", "a plurality of", "plurality of", "each")
-_DEFINITE_SKIP = frozenset(
-    "following same other respective step steps claim claims invention art like foregoing "
-    "above preceding".split()
-)
-_PHRASE_STOP = _STOP_WORDS - frozenset(
-    "first second third each any one more least plurality further also no not".split()
-)
-"""Words that end the noun phrase after ``a``/``the`` (ordinals and quantifiers stay in it)."""
-_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9'-]*|[,;:.()]")
 _ABBREVIATIONS = r"\b(?:FIGS?|Figs?|No|Nos|U\.S|e\.g|i\.e|etc|vs|Dr|St|Inc|Ltd|approx|et al)\."
 """Abbreviations whose period ends no sentence (whole words: not the ``al.`` of ``signal.``)."""
 
@@ -399,10 +450,12 @@ def section_name(line: str) -> str | None:
     """Return the canonical 37 CFR 1.77 section a heading *line* opens, or ``None``.
 
     A heading is a Markdown ``#`` line, a ``**bold**`` line or a bare uppercase line
-    whose text matches one of the known headings (a trailing colon is allowed).
+    whose text matches one of the known headings (a trailing colon is allowed).  A line
+    indented by four spaces or a tab is never one: it is text, such as the ``FIELD`` of a
+    record layout in a display block (:func:`blocks`).
     """
     stripped = line.strip()
-    if not stripped:
+    if not stripped or line.startswith(("    ", "\t")):
         return None
     marked = stripped.startswith("#") or (stripped.startswith("**") and stripped.endswith("**"))
     text = re.sub(r"^#+\s*|\s*#+$|\*\*", "", stripped).strip().rstrip(":").strip()
@@ -472,7 +525,7 @@ def _merged(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
-def claim_parents(text: str) -> tuple[list[tuple[int, int]], bool]:
+def claim_parents(text: str, number: int = 0) -> tuple[list[tuple[int, int]], bool]:
     """Return the claims *text* depends from and whether it names them in the alternative.
 
     The claims are ``(low, high)`` ranges, a single claim ``(n, n)``: sorted, joined where
@@ -483,10 +536,24 @@ def claim_parents(text: str) -> tuple[list[tuple[int, int]], bool]:
     its own (``claims 1-2, 5`` is 1 to 2 and 5); a list counts as alternative only when
     it is joined by ``or`` or follows ``any (one) of``/``either``; ``claims 1 and 2`` and
     the bare list ``claims 1, 2`` are not alternative (37 CFR 1.75(c), MPEP 608.01(n)).
+    A claim numbered *number* > 1 that names no claim by its number may name the claims
+    before it: ``according to any of the preceding claims`` and ``as claimed in any
+    preceding claim`` are claims 1 to *number* - 1 in the alternative, ``of the preceding
+    claims`` the same claims together, ``of the preceding claim`` the claim before it.
+    With *number* 0 (the default) these words name no claim.
     """
     m = _CLAIM_REFERENCE.search(text)
     if not m:
-        return [], True
+        before = re.search(
+            r"\b(any\s+(?:one\s+)?(?:of\s+)?|(?:one|either)\s+of\s+)?(?:the\s+)?"
+            r"(?:preceding|previous|foregoing|above)\s+claim(s?)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if number < 2 or not before:
+            return [], True
+        low = 1 if before.group(1) or before.group(2) else number - 1
+        return [(low, number - 1)], bool(before.group(1)) or low == number - 1
     ranges: list[tuple[int, int]] = []
     joiners: set[str] = set()
     for first, last, joiner in _CLAIM_ITEM.findall(m.group(2).lower()):
@@ -546,90 +613,6 @@ def _fee_weights(parents: dict[int, list[int]]) -> dict[int, int]:
     return weights
 
 
-def _singular(word: str) -> str:
-    """Return a crude singular of *word* (``nodes``->``node``, ``entries``->``entry``)."""
-    if word.endswith("ies") and len(word) > 4:
-        return word[:-3] + "y"
-    if word.endswith(("ches", "shes", "sses", "xes")):
-        return word[:-2]
-    if word.endswith("s") and not word.endswith("ss") and len(word) > 3:
-        return word[:-1]
-    return word
-
-
-_QUANTIFIERS = (("plurality", "of"), ("at", "least", "one"), ("one", "or", "more"), ("set", "of"))
-
-
-def _phrase_after(tokens: list[str], index: int) -> list[str]:
-    """Return up to four singularized words after *index* until a stop word or punctuation.
-
-    A leading quantifier (``plurality of``, ``at least one``, ``one or more``, ``set of``)
-    is skipped, so ``the plurality of nodes`` and ``a plurality of nodes`` both give ``node``.
-    """
-    lower = [t.lower() for t in tokens[index : index + 3]]
-    for quantifier in _QUANTIFIERS:
-        if tuple(lower[: len(quantifier)]) == quantifier:
-            index += len(quantifier)
-            break
-    words: list[str] = []
-    for token in tokens[index : index + 4]:
-        if not token[0].isalpha() or token.lower() in _PHRASE_STOP:
-            break
-        words.append(_singular(token.lower()))
-    return words
-
-
-def _spans(words: list[str]) -> set[str]:
-    """Return every contiguous span of *words* (``first node`` -> ``{first, node, first node}``).
-
-    An introduced phrase may carry a pre-modifier (``a first sorted run``) or a
-    post-modifier (``a spindle substantially aligned``); registering every span lets
-    ``the run``, ``the sorted run`` and ``the spindle`` all find their antecedent.
-    """
-    return {" ".join(words[i:j]) for i in range(len(words)) for j in range(i + 1, len(words) + 1)}
-
-
-def _prefixes(words: list[str]) -> set[str]:
-    """Return every prefix of *words* (``sorted run`` -> ``{sorted, sorted run}``)."""
-    return {" ".join(words[: i + 1]) for i in range(len(words))}
-
-
-def antecedent_problems(text: str, known: set[str]) -> tuple[list[str], set[str]]:
-    """Return the ``the X``/``said X`` phrases of claim *text* with no earlier introduction.
-
-    *known* holds the phrase spans introduced by the parent claims; the returned
-    set adds this claim's introductions (and its definite phrases, so a dependent
-    claim does not repeat its parent's problem).  Introductions are ``a``, ``an``,
-    ``at least one``, ``one or more``, ``a plurality of`` and ``each``; a definite
-    phrase resolves when one of its prefixes (``the compaction merges`` ->
-    ``compaction``) is a span of an introduced phrase (``a compaction``, ``a first
-    sorted run`` -> ``sorted run``, ``run``).  ``the X of the Y`` is an inherent
-    feature of Y and needs no introduction of its own (MPEP 2173.05(e): ``the outer
-    surface of the sphere``); the Y phrase is checked when the scan reaches it.
-    """
-    tokens = _TOKEN.findall(text)
-    lower = [t.lower() for t in tokens]
-    known = set(known)
-    problems: list[str] = []
-    i = 0
-    while i < len(tokens):
-        introducer = next((n for n in (3, 2, 1) if " ".join(lower[i : i + n]) in _INTRODUCERS), 0)
-        if introducer:
-            known |= _spans(_phrase_after(tokens, i + introducer))
-            i += introducer
-            continue
-        if lower[i] in ("the", "said"):
-            words = _phrase_after(tokens, i + 1)
-            after = lower[i + 1 + len(words) : i + 3 + len(words)]
-            inherent = len(after) == 2 and after[0] == "of" and after[1] in ("the", "said")
-            if words and words[0] not in _DEFINITE_SKIP and not (_prefixes(words) & known):
-                if not inherent:
-                    problems.append(f"{tokens[i]} {' '.join(tokens[i + 1 : i + 1 + len(words)])}")
-                known |= _spans(words)
-        i += 1
-    return problems, known
-
-
 def _sentence_count(claim: str) -> int:
     """Return how many sentences *claim* has (abbreviations and decimals are not boundaries)."""
     text = re.sub(_ABBREVIATIONS, "", claim)
@@ -637,8 +620,132 @@ def _sentence_count(claim: str) -> int:
     return 1 + len(re.findall(r"[.!?]\s+(?=[A-Z(\"])", text))
 
 
-def _claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
-    """Run the claim-set gates (37 CFR 1.75, MPEP 608.01(m)(n), 2173.05, 2181)."""
+def _repeated_claims(claims: list[tuple[int, int, str]]) -> list[str]:
+    """Return ``claim N (L<line>) repeats claim M`` for each claim worded as an earlier one.
+
+    The texts are compared without their numbers, case-folded (``Straße`` is ``STRASSE``)
+    and with every run of white space as one space.  Claims worded alike do not differ
+    substantially from each other (37 CFR 1.75(b)); an examiner objects to the second one
+    (MPEP 706.03(k)).
+    """
+    first: dict[str, int] = {}
+    repeats = []
+    for n, line, text in claims:
+        words = " ".join(text.casefold().split())
+        if words in first:
+            repeats.append(f"claim {n} (L{line}) repeats claim {first[words]}")
+        else:
+            first[words] = n
+    return repeats
+
+
+_VIA_CLAIM = re.compile(r"(.+) via claim (\d+)")
+"""An antecedent problem that a multiple dependent claim has through one of its parents."""
+
+
+def _via(parents: list[int]) -> str:
+    """Return how a line names the *parents* a problem is had through: `` via claims 1 to 3, 5``.
+
+    No parents give ``""``: the problem is had through every claim the claim depends from.
+    """
+    spans = [
+        str(low) if low == high else f"{low} to {high}"
+        for low, high in _merged([(parent, parent) for parent in parents])
+    ]
+    return f" via claim{'s' if len(parents) > 1 else ''} {', '.join(spans)}" if spans else ""
+
+
+def _antecedent_gaps(findings: list[tuple[int, str, str]]) -> list[tuple[int, str, list[int]]]:
+    """Return ``(claim, problem, parents)`` for each antecedent problem among *findings*.
+
+    A claim has one gap for each problem, however often it was found.  A problem that a
+    multiple dependent claim has through some of its parents only is one finding ``... via
+    claim N`` for each of them: one gap with those parents.  A problem had through every
+    claim the claim depends from has no parents.
+    """
+    gaps: dict[tuple[int, str], list[int]] = {}
+    for n, category, words in findings:
+        if category == "antecedent basis":
+            one_parent = _VIA_CLAIM.fullmatch(words)
+            if one_parent:
+                gaps.setdefault((n, one_parent.group(1)), []).append(int(one_parent.group(2)))
+            else:
+                gaps.setdefault((n, words), [])
+    return [(n, problem, via) for (n, problem), via in gaps.items()]
+
+
+def _antecedent_sections(
+    claims: list[tuple[int, int, str]],
+    parents: dict[int, list[int]],
+    findings: list[tuple[int, str, str]],
+    unread: int,
+) -> list[str]:
+    """Return the two sections of the antecedent problems among *findings*.
+
+    ``antecedent basis problems`` fails on a term that a claim outside the chain
+    introduces (``definiteness.introducing_claims``; the line names that claim) and on
+    claim *unread*, from which the scan did not read (0: it read every claim): its line
+    says that the scan did not run there, which is no gap found and no pass either.
+    ``antecedent basis to check`` lists the other problems.  A problem that a multiple
+    dependent claim has through several of its parents is one line that names them
+    (``via claims 1 to 3``), not a line for each.
+    """
+    lines = {n: line for n, line, _ in claims}
+    gaps = _antecedent_gaps(findings)
+    to_fix, to_check = [], []
+    if unread:
+        # First of the hits: the report lists only the first ``_MAX_ITEMS`` of a gate.
+        to_fix.append(
+            f"the scan did not run on claim {unread} (L{lines[unread]}) and the claims after it: "
+            f"more than {definiteness.MAX_ANTECEDENT_WORK} characters of claims and their "
+            "parents' phrases"
+        )
+    sources = definiteness.introducing_claims(claims, parents, gaps)
+    for (n, problem, via), source in zip(gaps, sources):
+        line = f"claim {n} (L{lines[n]}): {problem}{_via(via)}"
+        if source:
+            to_fix.append(f"{line}: claim {source} introduces it")
+        else:
+            to_check.append(line)
+    return _section(
+        "antecedent basis problems",
+        to_fix,
+        0,
+        "the claim does not depend from the claim that introduces the term: change the "
+        "dependency or introduce the term (MPEP 2173.05(e))",
+    ) + _section(
+        "antecedent basis to check",
+        to_check,
+        -1,
+        "introduce with 'a'/'an' first, unless the thing is inherent in a recited one or "
+        "already named in other words (MPEP 2173.05(e))",
+    )
+
+
+def claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
+    """Run the claim-set gates on the claims of *draft* and return their report lines.
+
+    Args:
+        draft: The parsed draft, or one made of extracted claims (``check_patent_claims``
+            of ``/review_patent``): only its ``CLAIMS`` section is read.
+        jurisdiction: ``"US"`` or ``"EP"``.  It sets the fee thresholds and whether the
+            multiple-dependent-claim rules of 37 CFR 1.75(c) fail the gate (``"US"``) or
+            are only listed, and adds the two-part-form list outside the US.
+
+    Returns:
+        The lines of one ``name: count (limit) PASS|FAIL|CHECK`` section per gate, in
+        this order.  Form (37 CFR 1.75, MPEP 608.01(m)): the ``What is claimed is:``
+        line, numbering, one sentence per claim, claims that repeat an earlier claim.
+        Dependencies (37 CFR 1.75(c), MPEP 608.01(n)): on a later, missing or own claim,
+        multiple dependent claims, an independent claim; with more than ``_MAX_LINKS``
+        dependencies the gates stop there and say so.  Fees.  Definiteness (35 U.S.C.
+        112(b), MPEP 2173.05, 2181; ``definiteness.findings``): ``antecedent basis
+        problems`` fails on a term that only a claim outside the chain introduces,
+        ``antecedent basis to check`` lists the other antecedent problems, then the
+        lists of indefinite and undefined terms, means-plus-function wording, a class
+        other than the parent's and acts recited in a system claim.  Last the lists of
+        ``said``, missing transitions and dependent claims without a further limitation.
+    """
     claims = draft.claims
     texts = {n: t for n, _, t in claims}
     report: list[str] = []
@@ -669,7 +776,13 @@ def _claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
         if not t.rstrip().endswith(".")
     ]
     report += _section("claims not one sentence", sentences + periods, 0, "MPEP 608.01(m)")
-    references = {n: claim_parents(t) for n, _, t in claims}
+    report += _section(
+        "claims repeating an earlier claim",
+        _repeated_claims(claims),
+        0,
+        "claims must differ substantially from each other (37 CFR 1.75(b), MPEP 706.03(k))",
+    )
+    references = {n: claim_parents(t, n) for n, _, t in claims}
     defined = sorted(references)
     multiple = {n for n, (ranges, _) in references.items() if _named(ranges) > 1}
     parents: dict[int, list[int]] = {}
@@ -727,44 +840,37 @@ def _claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
     if multiple and jurisdiction == "US":
         fees.append(f"multiple dependent claims {sorted(multiple)}: 37 CFR 1.16(j) fee")
     report += _section("excess-claim fees", fees, -1, "37 CFR 1.16(h)-(j) or EPO Rule 45")
-    known: dict[int, set[str]] = {}
-    antecedent: list[str] = []
-    work = 0
-    for n, line, t in claims:
-        # Each parent of a multiple dependent claim is a separate alternative: a phrase
-        # must have its antecedent in every one of them (37 CFR 1.75(c)).
-        alternatives = parents[n] or [0]
-        # Each alternative reads the claim and copies the phrases its parent introduced.
-        work += sum(len(t) + len(known.get(p, ())) for p in alternatives)
-        if work > _MAX_ANTECEDENT_WORK:
-            # First of the hits: the report lists only the first ``_MAX_ITEMS`` of a gate.
-            antecedent.insert(
-                0,
-                f"claim {n} (L{line}) and the claims after it not checked: more than "
-                f"{_MAX_ANTECEDENT_WORK} characters of claims and their parents' phrases",
-            )
-            break
-        results = {p: antecedent_problems(t, known.get(p, set())) for p in alternatives}
-        known[n] = set.intersection(*(known_p for _, known_p in results.values()))
-        for parent, (problems, _) in results.items():
-            via = f" via claim {parent}" if len(results) > 1 else ""
-            antecedent += [
-                f"claim {n} (L{line}): '{phrase}' has no antecedent{via}" for phrase in problems
-            ]
-    report += _section(
-        "antecedent basis", antecedent, 0, "introduce with 'a'/'an' first (MPEP 2173.05(e))"
-    )
+    findings, unread = definiteness.findings(claims, parents)
+    report += _antecedent_sections(claims, parents, findings, unread)
     report += _section(
         "indefinite terms in claims",
-        _claim_hits(claims, _INDEFINITE_TERMS),
+        _found(findings, "relative term", "exemplary phrasing"),
         -1,
         "MPEP 2173.05(b),(d)",
     )
     report += _section(
+        "undefined terms in claims",
+        _found(findings, "undefined term"),
+        -1,
+        "say in the claim what each one is (MPEP 2173.05(a),(u))",
+    )
+    report += _section(
         "means-plus-function in claims",
-        _claim_hits(claims, _MEANS_PLUS_FUNCTION),
+        _found(findings, "functional claiming"),
         -1,
         "112(f): the description must name the structure (MPEP 2181)",
+    )
+    report += _section(
+        "claims of another class than their parent",
+        _found(findings, "contradicting limitations"),
+        -1,
+        "a dependent claim keeps the class of the claim it depends from (35 U.S.C. 112(d))",
+    )
+    report += _section(
+        "acts recited in a system claim",
+        _found(findings, "omission of essential element or step"),
+        -1,
+        "say which element performs the act (MPEP 2172.01, 2173.05(p))",
     )
     report += _section("'said' in claims", _claim_hits(claims, r"\bsaid\b"), -1, "use 'the'")
     no_transition = [f"claim {n}" for n in independent if not _TRANSITION.search(texts[n])]
@@ -789,6 +895,33 @@ def _claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
             "independent claims not in two-part form", two_part, -1, "EPC Rule 43(1)"
         )
     return report
+
+
+def _found(findings: list[tuple[int, str, str]], *categories: str) -> list[str]:
+    """Return ``claim N: <words>`` for the *findings* of *categories*, in claim order."""
+    return [f"claim {n}: {words}" for n, category, words in findings if category in categories]
+
+
+def claim_findings(draft: Draft) -> list[tuple[int, str, str]]:
+    """Return the 35 U.S.C. 112(b) findings of the claims of *draft*.
+
+    Each is ``(claim number, category, words)`` with a category of
+    ``definiteness.CATEGORIES``: what :func:`claim_gates` prints under its two
+    antecedent sections (one finding for each parent a multiple dependent claim has
+    the problem through) and under its lists of indefinite and undefined terms,
+    means-plus-function wording, a class other than the parent's and acts recited in
+    a system claim.  A claim set with more than ``_MAX_LINKS`` dependencies gets none
+    (:func:`claim_gates` fails it earlier).
+    """
+    defined = sorted(n for n, _, _ in draft.claims)
+    parents: dict[int, list[int]] = {}
+    links = 0
+    for n, _, text in draft.claims:
+        parents[n] = _resolve(n, claim_parents(text, n)[0], defined)[0]
+        links += len(parents[n])
+        if links > _MAX_LINKS:
+            return []
+    return definiteness.findings(draft.claims, parents)[0]
 
 
 def _claim_hits(claims: list[tuple[int, int, str]], pattern: str) -> list[str]:
@@ -937,11 +1070,14 @@ def check_patent(draft_path: str, jurisdiction: str = "US") -> str:
         One ``name: count (limit) PASS|FAIL|CHECK`` line per gate with the offending
         lines or claims indented under it, then ``summary: N gate(s) failed``.  Gates:
         sections present and in order, title length and wording, abstract length and
-        wording, claim numbering, one sentence per claim, dependencies, antecedent
-        basis, indefinite and means-plus-function terms, fee thresholds, claim terms
-        the description never uses, figure cross-references and reference numerals,
-        invention talk, prior-art admissions, absolute terms, and the shared AI-slop
-        gates.  A FAIL is a defect to fix; a CHECK lists what to review.
+        wording, the claim gates of :func:`claim_gates` (numbering, one sentence per
+        claim, repeated claims, dependencies, fee thresholds, ``antecedent basis
+        problems`` and ``antecedent basis to check``, indefinite and undefined terms,
+        means-plus-function wording, a class other than the parent's, acts recited in
+        a system claim), claim terms the description never uses, figure
+        cross-references and reference numerals, invention talk, prior-art admissions,
+        absolute terms, and the shared AI-slop gates.  A FAIL is a defect to fix; a
+        CHECK lists what to review.
     """
     path = Path(draft_path).expanduser()
     if not path.is_file():
@@ -993,7 +1129,7 @@ def check_patent(draft_path: str, jurisdiction: str = "US") -> str:
         0,
         "MPEP 608.01(b): no 'said', 'means', merits",
     )
-    report += _claim_gates(draft, jurisdiction)
+    report += claim_gates(draft, jurisdiction)
     report += _section(
         "claim terms absent from the description",
         _unsupported_claim_terms(draft),
@@ -1021,12 +1157,21 @@ def check_patent(draft_path: str, jurisdiction: str = "US") -> str:
         "each one narrows the claims; keep only if truly indispensable",
     )
     # Tables, fences and images are blanked, not dropped: the hits keep their line numbers.
-    prose = "\n".join(
+    lines = [
         "" if line.lstrip().startswith(("|", "```", "![")) else line for line in source.splitlines()
-    )
+    ]
+    prose = "\n".join(lines)
     for name, pattern, limit, note in _PROSE_GATES:
         report += _section(name, _hits(prose, pattern), limit, note)
-    report += _section("duplicated sentences", _duplicated_sentences(prose), 0)
+    # The claims are blanked as well: independent claims that mirror each other (a method,
+    # a system, a medium) recite the same limitations, and the summary may recite them too.
+    # So is the line that heads them: a bare ``WHAT IS CLAIMED IS:`` is their preamble.
+    headings = {number for name, number in draft.order if name == "CLAIMS"}
+    unclaimed = "\n".join(
+        "" if owner == "CLAIMS" or number in headings else line
+        for number, ((owner, _), line) in enumerate(zip(draft.lines, lines), 1)
+    )
+    report += _section("duplicated sentences", _duplicated_sentences(unclaimed), 0)
     report.append(
         f"words: {len(description.split())} description, {words} abstract; "
         f"{len(draft.claims)} claims"
@@ -1084,10 +1229,14 @@ def blocks(draft: Draft) -> list[tuple[str, str]]:
 
     Kinds: ``title``, ``heading``, ``para`` (a numbered specification paragraph),
     ``claim`` (lines joined by newlines), ``free`` (the claims preamble and the
-    abstract, which are not numbered) and ``table`` (a Markdown pipe table: rows
-    joined by newlines, cells by tabs, header row first).  Figures are not blocks:
-    the specification must not contain drawings (37 CFR 1.58(a)); ``build_patent``
-    puts them on sheets.
+    abstract, which are not numbered), ``table`` (a Markdown pipe table: rows
+    joined by newlines, cells by tabs, header row first) and ``display`` (a paragraph
+    whose every line starts with four spaces or a tab, such as one equation per line:
+    its lines joined by newlines, each run of spaces one space, Markdown marks kept;
+    never a table, whatever pipes its lines have).
+    A table or a display is part of the paragraph above it and has no number of its
+    own (37 CFR 1.52(b)(6)).  Figures are not blocks: the specification must not
+    contain drawings (37 CFR 1.58(a)); ``build_patent`` puts them on sheets.
     """
     out: list[tuple[str, str]] = [("title", _plain(draft.title))]
     for name, _ in draft.order:
@@ -1101,11 +1250,15 @@ def blocks(draft: Draft) -> list[tuple[str, str]]:
             continue
         kind = "free" if name == "ABSTRACT" else "para"
         for paragraph in re.split(r"\n\s*\n", draft.text(name)):
+            lines = [line for line in paragraph.splitlines() if line.strip()]
+            if lines and all(line.startswith(("    ", "\t")) for line in lines):
+                out.append(("display", "\n".join(" ".join(line.split()) for line in lines)))
+                continue
             rows = table_rows(paragraph)
             if rows:
                 out.append(("table", "\n".join("\t".join(row) for row in rows)))
                 continue
-            text = " ".join(line.strip() for line in paragraph.splitlines() if line.strip())
+            text = " ".join(line.strip() for line in lines)
             if text:
                 out.append((kind, _plain(text)))
     return out
@@ -1201,6 +1354,8 @@ def write_docx(path: Path, parts: list[tuple[str, str]]) -> int:
             body.append(_docx_paragraph(text, number=f"[{count:04d}]"))
         elif kind == "table":
             body.append(_docx_table(text))
+        elif kind == "display":
+            body.append(_docx_paragraph("    " + text))  # its later lines are indented alike
         else:
             body.append(_docx_paragraph(text))
     document = (
@@ -1220,25 +1375,83 @@ def write_docx(path: Path, parts: list[tuple[str, str]]) -> int:
     return count
 
 
+_TEX_SYMBOLS = (
+    "α \\alpha β \\beta γ \\gamma δ \\delta ε \\varepsilon ζ \\zeta η \\eta θ \\theta ι \\iota "
+    "κ \\kappa λ \\lambda μ \\mu ν \\nu ξ \\xi π \\pi ρ \\rho ς \\varsigma σ \\sigma τ \\tau "
+    "υ \\upsilon φ \\varphi χ \\chi ψ \\psi ω \\omega ϑ \\vartheta ϕ \\phi ϵ \\epsilon "
+    "Γ \\Gamma Δ \\Delta Θ \\Theta Λ \\Lambda Ξ \\Xi Π \\Pi Σ \\Sigma Φ \\Phi Ψ \\Psi Ω \\Omega "
+    "≤ \\leq ≥ \\geq ≠ \\neq ≈ \\approx ≡ \\equiv ≅ \\cong ∼ \\sim ∝ \\propto ≪ \\ll ≫ \\gg "
+    "− - ∓ \\mp ∗ \\ast ⋅ \\cdot ∘ \\circ ∑ \\sum ∏ \\prod ∫ \\int √ \\surd ∞ \\infty "
+    "∂ \\partial ∇ \\nabla ∈ \\in ∉ \\notin ∋ \\ni ⊂ \\subset ⊃ \\supset ⊆ \\subseteq "
+    "⊇ \\supseteq ∪ \\cup ∩ \\cap ∅ \\emptyset ∧ \\wedge ∨ \\vee ∀ \\forall ∃ \\exists "
+    "⊕ \\oplus ⊗ \\otimes ⊥ \\perp ∥ \\parallel ∣ \\mid ∠ \\angle ∴ \\therefore "
+    "↔ \\leftrightarrow ↦ \\mapsto ⇐ \\Leftarrow ⇒ \\Rightarrow ⇔ \\Leftrightarrow "
+    "⌈ \\lceil ⌉ \\rceil ⌊ \\lfloor ⌋ \\rfloor ′ ^{\\prime} ″ ^{\\prime\\prime} ℓ \\ell "
+    "ℝ \\mathbb{R} ℕ \\mathbb{N} ℤ \\mathbb{Z} ℚ \\mathbb{Q} ℂ \\mathbb{C}"
+).split()
+"""Characters pdflatex has no text glyph for, each followed by its math-mode LaTeX."""
+
+
+def _tex_scripts() -> dict[str, str]:
+    """Return the math-mode LaTeX of the Unicode super- and subscripts of ASCII characters.
+
+    They are the digits, Latin letters and signs of the block Superscripts and Subscripts
+    (``x₂``, ``tₙ``, ``10⁻⁴``).  A sub- or superscript of another character or block
+    (``ₔ``, a schwa; ``ᵢ``) gets none: pdflatex reports ``Unicode character ₔ (U+2094)``
+    and the build writes no PDF.  ``¹``, ``²`` and ``³`` need none: the text fonts have them.
+    """
+    out = {}
+    for code in range(0x2070, 0x209D):
+        kind, _, base = unicodedata.decomposition(chr(code)).partition(" ")
+        char = chr(int(base, 16)).replace("−", "-") if base else ""
+        if char.isascii() and char:
+            mark = "^" if kind == "<super>" else "_"
+            out[chr(code)] = f"\\ensuremath{{{mark}{{{char}}}}}"
+    return out
+
+
 _TEX_ESCAPES = str.maketrans(
     {
         "\\": r"\textbackslash{}",
         "~": r"\textasciitilde{}",
         "^": r"\textasciicircum{}",
+        "\u2009": r"\,",  # thin space
+        "\u202f": r"\,",  # narrow no-break space
+        "\u200b": r"\hspace{0pt}",  # zero-width space
         **{char: "\\" + char for char in "&%$#_{}"},
+        **{
+            char: f"\\ensuremath{{{math}}}"
+            for char, math in zip(_TEX_SYMBOLS[::2], _TEX_SYMBOLS[1::2])
+        },
+        # The Greek letters drawn like Latin ones have no LaTeX command: print the Latin.
+        **dict(zip("ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο", "ABEZHIKMNOPTYXo")),
+        **_tex_scripts(),
     }
 )
+_TEX_LIGATURES = re.compile(r"(?<=[-<>'`,!?])(?=[-<>'`,])")
+"""Between two characters of the kinds that the T1 fonts join into one glyph: ``--`` (a
+dash), ``<<`` and ``>>`` (guillemets), ``,,``, ``''`` and two backticks (double quotes), a
+backtick after ``!`` or ``?`` (``¡``, ``¿``)."""
 
 
 def _tex(text: str) -> str:
-    """Escape *text* for LaTeX in one pass, so an escape's own braces are not re-escaped."""
-    return text.translate(_TEX_ESCAPES)
+    """Escape *text* for LaTeX in one pass, so an escape's own braces are not re-escaped.
+
+    The PDF shows the characters of the draft: Greek letters, mathematical signs and the
+    Unicode sub- and superscripts of digits, Latin letters and signs (:func:`_tex_scripts`)
+    are set in math mode (pdflatex rejects them in text), and ``--``, ``<<``, ``>>`` and
+    ``,,`` stay two characters instead of becoming a dash, a guillemet and a low quote.
+    An apostrophe and a backtick print as the curly single quotes the T1 fonts have for
+    them (``’``, ``‘``); two in a row stay two of these instead of becoming a double quote.
+    """
+    return _TEX_LIGATURES.sub("{}", text.translate(_TEX_ESCAPES))
 
 
 _TEX_HEAD = (
     "\\documentclass[12pt]{article}\n"
     "\\usepackage[letterpaper,top=2cm,left=2.5cm,right=2cm,bottom=2cm]{geometry}\n"
-    "\\usepackage[T1]{fontenc}\n\\usepackage{graphicx}\n\\usepackage{tabularx}\n"
+    "\\usepackage[T1]{fontenc}\n\\usepackage{amssymb}\n\\usepackage{graphicx}\n"
+    "\\usepackage{tabularx}\n"
     "\\renewcommand{\\baselinestretch}{1.5}\n\\setlength{\\parindent}{0pt}\n"
     "\\setlength{\\parskip}{0.6em}\n\\begin{document}\n"
 )
@@ -1279,7 +1492,8 @@ def specification_tex(parts: list[tuple[str, str]]) -> str:
             out.append(f"\\textbf{{[{count:04d}]}}\\hspace{{1em}}{_tex(text)}\n\n")
         else:
             lines = [_tex(line) for line in text.split("\n")]
-            out.append("\\newline\\hspace*{2em}".join(lines) + "\n\n")
+            first = "\\hspace*{2em}" if kind == "display" else ""
+            out.append(first + "\\newline\\hspace*{2em}".join(lines) + "\n\n")
     out.append("\\end{document}\n")
     return "".join(out)
 
@@ -1303,9 +1517,11 @@ def _pdf(tex_path: Path, source: str, tex_bin: str) -> list[str]:
 
     No file is opened for writing under the name it is published as, which may have become
     a link to the draft since the build checked: the source is staged and renamed over
-    *tex_path*, and pdflatex writes under a job name of this build's own, whose ``.pdf``,
-    ``.aux`` and ``.log`` are then renamed into place.  The PDF reported is therefore the
-    one this build made, never the one an earlier build left.
+    *tex_path*, and pdflatex writes under a job name of this build's own, whose ``.pdf``
+    is then renamed into place.  The PDF reported is therefore the one this build made,
+    never the one an earlier build left.  Nothing else of the job stays in the directory:
+    not its ``.aux`` and ``.log`` (the errors are read from pdflatex's output), and not
+    the PDF of a run that failed, which the report calls not written.
     """
     atomic_write_text(tex_path, source, create_mode=0o666, follow_symlink=False)
     pdflatex = _find_tex_binary("pdflatex", tex_bin)
@@ -1324,24 +1540,20 @@ def _pdf(tex_path: Path, source: str, tex_bin: str) -> list[str]:
         f"-jobname={job}",
         tex_path.name,
     ]
-    staged = {suffix: tex_path.with_name(job + suffix) for suffix in (".pdf", ".aux", ".log")}
+    staged = tex_path.with_name(f"{job}.pdf")
+    pdf = tex_path.with_suffix(".pdf")
     try:
         _run(command, tex_path.parent)
         code, log = _run(command, tex_path.parent)
-        made = [suffix for suffix, file in staged.items() if file.is_file()]
-        for suffix in made:
-            replace_waiting_for_readers(staged[suffix], tex_path.with_suffix(suffix))
+        written = not code and staged.is_file()
+        if written:
+            replace_waiting_for_readers(staged, pdf)
     finally:
-        for file in staged.values():
+        for file in tex_path.parent.glob(f"{job}.*"):
             file.unlink(missing_ok=True)
     errors, _, _, pages = _summarize_log(log)
     report = _section(f"{tex_path.name} errors", errors, 0)
-    pdf = tex_path.with_suffix(".pdf")
-    report.append(
-        f"pdf: {pdf} ({pages} pages)"
-        if ".pdf" in made and not code
-        else f"pdf: {pdf} not written FAIL"
-    )
+    report.append(f"pdf: {pdf} ({pages} pages)" if written else f"pdf: {pdf} not written FAIL")
     return report
 
 
@@ -1349,13 +1561,11 @@ def _outputs(path: Path) -> list[Path]:
     """Return the files a build of draft *path* writes.
 
     The ``.docx``, and for the specification and the drawings the LaTeX source and
-    what pdflatex makes of it.
+    the PDF pdflatex makes of it.
     """
     drawings = path.with_name(f"{path.stem}_drawings.tex")
     return [path.with_suffix(".docx")] + [
-        tex.with_suffix(suffix)
-        for tex in (path, drawings)
-        for suffix in (".tex", ".pdf", ".aux", ".log")
+        tex.with_suffix(suffix) for tex in (path, drawings) for suffix in (".tex", ".pdf")
     ]
 
 
@@ -1363,7 +1573,9 @@ def build_patent(draft_path: str, tex_bin: str = "") -> str:
     """Render a Markdown patent draft to a filing-shaped DOCX, a PDF and a drawings PDF.
 
     Args:
-        draft_path: Path of the ``.md`` draft (the layout ``check_patent`` expects).
+        draft_path: Path of the ``.md`` draft (the layout ``check_patent`` expects).  A
+            paragraph whose every line starts with four spaces or a tab (a block of
+            equations, one per line) keeps its lines and gets no paragraph number.
         tex_bin: Directory holding ``pdflatex`` (default: ``PATH``, then TeX Live).
 
     Returns:
@@ -1372,6 +1584,8 @@ def build_patent(draft_path: str, tex_bin: str = "") -> str:
         pages), then the specification ``.pdf`` and the ``_drawings.pdf`` (one
         ``FIG. N`` per sheet) when ``pdflatex`` is installed, with LaTeX errors and
         page counts, and the counts of numbered paragraphs, claims and abstract words.
+        Beside these files the build leaves the ``.tex`` source of each PDF and no
+        ``.aux`` or ``.log``; the PDF of a LaTeX run that failed is not written.
         Nothing is written, and the one line returned says why, when a file of the
         build is the draft itself (a ``.tex`` or ``.docx`` passed as the draft, a link
         to it), when the draft repeats a section or when a claim number is too long

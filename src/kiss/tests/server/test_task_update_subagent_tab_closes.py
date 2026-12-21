@@ -4,7 +4,7 @@
 # add your name here
 """End-to-end tests: a finished task-update child never re-opens its tab.
 
-The task-info panel polls ``getTaskUpdate`` while a tab shows a running
+The Task Info line polls ``getTaskUpdate`` while a tab shows a running
 task; the daemon answers by asking the ``/eta`` agent about that task
 (:func:`kiss.server.task_update.run_task_update_sea`) as an in-process
 sub-agent of it.  Like every sub-agent, it has a nested tab only while

@@ -7,11 +7,11 @@
 
 // End-to-end (jsdom) tests for the two refresh buttons of media/main.js:
 //
-//   * the first row of the Chats sidebar, above the "+ New", Projects
-//     and Settings rows and the search box, holds a button that
-//     reloads the whole app page
-//     (the browser's reload, which the standalone app window and a
-//     home-screen app have no address bar for);
+//   * the strip that ends the task-info panel (#meta-footer) begins
+//     with a button that reloads the whole app page (the browser's
+//     reload, which the standalone app window and a home-screen app
+//     have no address bar for); the Chats sidebar has no such button
+//     over its "+ New", Projects and Settings rows and its search box;
 //   * every content tab that shows something on disk (a code file, a
 //     .md / .html file, a PDF or image, a report, a folder listing) has
 //     a button at its top right that re-reads it from disk through
@@ -62,25 +62,38 @@ function refreshBtns(win) {
   );
 }
 
-function testSidebarRefreshButtonReloadsTheApp() {
+function testStripRefreshButtonReloadsTheApp() {
   const {win, reloads} = makePage();
-  const row = win.document.getElementById(
-    'sidebar-tab-history-panel',
-  ).firstElementChild;
-  assert.ok(
-    row.classList.contains('sidebar-refresh-row'),
-    "the refresh row is the panel's first",
-  );
-  const btn = row.querySelector('#chats-refresh-btn');
-  assert.ok(btn, 'the row holds the refresh button');
+  const doc = win.document;
+  const strip = doc.getElementById('meta-panel').lastElementChild;
+  assert.strictEqual(strip.id, 'meta-footer', 'the strip ends the panel');
+  const btn = doc.getElementById('app-refresh-btn');
   assert.strictEqual(
-    row.lastElementChild,
+    strip.firstElementChild,
     btn,
-    "the button is at the row's right end",
+    "the button is at the strip's left end",
   );
-  // The row is the button alone (the panel has no "Chats" title row);
-  // the "+ New", Projects and Settings rows come under it and the
-  // search box follows them.
+  assert.strictEqual(
+    btn.nextElementSibling.getAttribute('aria-label'),
+    'Appearance',
+    'the appearance buttons follow it',
+  );
+  // The Chats panel has no button that reloads the app and no "Chats"
+  // title row.  Its first row is for the button that makes the panel
+  // fill the window (media/panelExpand.js, which this page does not
+  // load) and is empty; the "+ New", Projects and Settings rows come
+  // under it and the search box follows them.
+  assert.strictEqual(
+    doc.querySelectorAll('[aria-label="Refresh the app"]').length,
+    1,
+    'one button reloads the app',
+  );
+  const row = doc.getElementById('sidebar-tab-history-panel').firstElementChild;
+  assert.ok(
+    row.classList.contains('sidebar-expand-row'),
+    "the expand button's row is the panel's first",
+  );
+  assert.strictEqual(row.childElementCount, 0, 'the row holds no button');
   assert.strictEqual(row.textContent.trim(), '');
   assert.strictEqual(row.parentNode.querySelector('.sidebar-hdr'), null);
   const newChat = row.nextElementSibling;
@@ -95,13 +108,14 @@ function testSidebarRefreshButtonReloadsTheApp() {
     'the search box follows the three rows',
   );
   assert.strictEqual(btn.getAttribute('aria-label'), 'Refresh the app');
+  assert.strictEqual(btn.dataset.tooltip, 'Refresh the app');
   assert.ok(btn.querySelector('svg'), 'the button shows an icon');
   assert.strictEqual(reloads.length, 0, 'no reload before the click');
   click(win, btn);
   assert.strictEqual(reloads.length, 1, 'the click reloads the page');
   win.close();
   console.log(
-    '  ok - the refresh button, in the row above "+ New", reloads the app',
+    "  ok - the refresh button, at the left end of the task-info panel's strip, reloads the app",
   );
 }
 
@@ -288,7 +302,7 @@ function testBinaryAndDirectoryFloatReportInBarVirtualHasNone() {
 
 (async () => {
   try {
-    testSidebarRefreshButtonReloadsTheApp();
+    testStripRefreshButtonReloadsTheApp();
     await testEditableFileButtonSitsInSaveBarAndReloadsFromDisk();
     await testMarkdownButtonInBarAndBareHtmlButtonFloats();
     testBinaryAndDirectoryFloatReportInBarVirtualHasNone();

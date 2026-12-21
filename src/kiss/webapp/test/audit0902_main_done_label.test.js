@@ -4,9 +4,10 @@
 // add your name here
 
 // End-to-end (JSDOM) tests for the time a task that is over leaves in
-// its tab's status label (#status-text) and so in the Task Info
-// panel's Time row (#meta-time): "2m 5s", whichever way the task
-// ended and whether the page saw it end or replays its history row.
+// its tab's status label (#status-text) and so in the Time row of its
+// Task Info line (#meta-time): "2m 5s", whichever way the task ended
+// and whether the page saw it end or replays its history row.  Another
+// task of the thread tells its time in a Task Info line of its own.
 //
 // The daemon stamps `startTs` / `endTs` on the terminal event and the
 // time is computed from that span.  When the span is missing the page
@@ -62,10 +63,32 @@ function statusText(win) {
   return win.document.getElementById('status-text').textContent;
 }
 
-/** The Task Info panel's Time row, once the page's observers have run. */
+/**
+ * The Time row of the Task Info line of the tab's own task, once the
+ * page's observers have run.
+ */
 async function timeRow(win) {
   await flushMicrotasks();
   return win.document.getElementById('meta-time').textContent;
+}
+
+/**
+ * The Time row of the Task Info line of task *taskId*, another task of
+ * the thread: the line stands folded in that task's own region and a
+ * click on its header opens it.
+ */
+function neighbourTimeRow(win, taskId) {
+  const line = win.document.querySelector(
+    `#output > .adjacent-task[data-task-id="${taskId}"] > .chat-line.task-info`,
+  );
+  assert.ok(line, `task ${taskId} has a Task Info line of its own`);
+  harness.click(win, line.firstElementChild);
+  const rows = {};
+  for (const item of line.querySelectorAll('.meta-list > .meta-item')) {
+    rows[item.querySelector('.meta-label').textContent] =
+      item.querySelector('.meta-value').textContent;
+  }
+  return rows['Time:'];
 }
 
 /**
@@ -356,7 +379,7 @@ async function testStatusOnlyEndReadsTheTabsClock() {
 }
 
 // A file opened from a chat covers it (the stacked layout) and has no
-// task of its own, so the Task Info panel keeps describing the chat
+// task of its own, so the Task Info line keeps describing the chat
 // behind it.  When that chat's task ends, the row shows the recorded
 // time there too, whichever way the page learns of the end.
 async function testFileViewShowsTheTimeOfTheChatBehindIt() {
@@ -397,10 +420,12 @@ async function testFileViewShowsTheTimeOfTheChatBehindIt() {
   console.log('  ok - a file view shows the time of the chat behind it');
 }
 
-// While the reader is parked on an earlier task of the thread the
-// panel's rows describe that task, and so does the Time row.  jsdom
-// lays nothing out, so the first region of the thread is the one on
-// screen: the neighbour spliced in above.
+// Every task of the thread tells its own time.  An earlier task has a
+// Task Info line of its own, whose Time row is the time that task
+// took; the Time row of the tab's own task stays that task's while
+// the reader is on the earlier one.  jsdom lays nothing out, so the
+// first region of the thread is the one on screen: the neighbour
+// spliced in above.
 async function testNeighbourTaskShowsItsOwnTime() {
   const {win} = makePage();
   const tabId = win._testApi.getActiveTabId();
@@ -420,7 +445,8 @@ async function testNeighbourTaskShowsItsOwnTime() {
     task_id: '6',
     extra: JSON.stringify({startTs: end - 400_000, endTs: end - 355_000}),
   });
-  assert.strictEqual(await timeRow(win), '45s', "the neighbour's time");
+  assert.strictEqual(neighbourTimeRow(win, '6'), '45s', 'its own time');
+  assert.strictEqual(await timeRow(win), '2m 5s', "the tab's row is its own");
   assert.strictEqual(
     win.document.getElementById('meta-time').style.color,
     'var(--dim)',
@@ -429,10 +455,15 @@ async function testNeighbourTaskShowsItsOwnTime() {
   assert.strictEqual(statusText(win), '2m 5s', "the tab's label is its own");
   // A neighbour whose reply carries no span has no time to show.
   send(win, {...neighbour, task: 'task 5', task_id: '5'});
-  assert.strictEqual(await timeRow(win), DASH);
-  // The tab's next replay takes the rows back, though its label reads
-  // the same as before.
+  assert.strictEqual(neighbourTimeRow(win, '5'), DASH);
+  assert.strictEqual(await timeRow(win), '2m 5s', 'with two tasks above');
+  // The tab's next replay shows its task alone, and the same time.
   send(win, own);
+  assert.strictEqual(
+    win.document.querySelectorAll('#output .adjacent-task').length,
+    0,
+    'the replay brings the transcript of the one task',
+  );
   assert.strictEqual(await timeRow(win), '2m 5s');
   win.close();
   console.log('  ok - a neighbouring task shows its own time');

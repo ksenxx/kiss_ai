@@ -57,6 +57,7 @@ import binascii
 import collections
 import contextlib
 import errno
+import functools
 import hashlib
 import html
 import json
@@ -88,7 +89,7 @@ from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, Protocol, cast, overload
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import websockets
 from websockets.asyncio.server import Server as WebSocketServer
@@ -119,6 +120,7 @@ from kiss.agents.sorcar.persistence import (
     _shutdown_persist_in_flight_results,
     task_end_ms,
 )
+from kiss.agents.sorcar.run_config import set_user_budget, valid_budget
 from kiss.agents.sorcar.sea_settings import file_stamp
 from kiss.agents.sorcar.useful_tools import _worktree_index, remap_vanished_worktree
 from kiss.core import guest, singularity, tls_certs, tool_interrupt, user_config, user_context
@@ -159,6 +161,8 @@ from kiss.server import (
     access,
     agent_state,
     deferred_restart,
+    drive_home,
+    file_links,
     html_views,
     machine_brand,
     machine_enrolment,
@@ -175,7 +179,7 @@ from kiss.server.commands import (
     sea_commands_event,
     str_field,
 )
-from kiss.server.dictation import DictationStreams
+from kiss.server.dictation import DictationStreams, transcribe_command
 from kiss.server.helpers import (
     MEDIA_DIR,
     filled_media,
@@ -189,7 +193,9 @@ from kiss.server.install_problems import NOTICE_ID as INSTALL_PROBLEMS_NOTICE_ID
 from kiss.server.install_problems import install_problems_notice
 from kiss.server.json_printer import (
     JsonPrinter,
+    named_senders,
     named_tab,
+    shown_to,
     stamp_event_ts,
     task_metrics_from_session,
     with_synthesized_events,
@@ -198,19 +204,16 @@ from kiss.server.server import AgentServer
 from kiss.server.services import Services
 from kiss.server.signin import send_signin
 from kiss.server.speech import (
-    DEFAULT_AUDIO_MODEL,
     MODEL_NAME,
     SpeakerIdentifier,
     default_models_dir,
     download_once,
     save_voice_recording,
-    transcribe_pcm,
     update_voice_recording_info,
 )
 from kiss.server.stall_watchdog import start_stall_watchdog
 from kiss.server.task_update import (
     TaskUpdate,
-    TaskUpdateRunner,
     is_side_channel,
     starting_update,
 )
@@ -224,6 +227,12 @@ __all__ = ["RemoteAccessServer", "WebPrinter"]
 
 simpleapp = singularity.module("simpleapp.hosted")
 """The Baby TV app (private), served under ``/simpleapp``; None in a release."""
+
+sdlc = singularity.module("sdlc.hosted")
+"""The SDLC app (private), served under ``/sdlc``; None in a release."""
+
+connect_hosted = singularity.module("connect.hosted_client")
+"""What keeps the connectors in step with KISS Connect (private); None in a release."""
 
 private_webapp = singularity.module("webapp")
 """The private parts of the web app (:mod:`kiss.core.singularity`); None in a release."""
@@ -313,7 +322,10 @@ def _open_regular_file(path: Path, work_dir: str = "") -> BinaryIO:
     For a guest of the machine the file is opened the way
     :func:`kiss.core.guest.open_file` opens one: a symbolic link that a
     program of the guest puts in its place once the path was resolved
-    opens nothing of anybody else's.
+    opens nothing of anybody else's.  A file the doors may not show
+    whoever is current (:func:`kiss.core.guest.browsable`) is not
+    opened: a ``/file/`` link opens its file here again at every
+    request, so it stops opening once the folder is no longer shared.
 
     Args:
         path: The resolved file.
@@ -321,9 +333,12 @@ def _open_regular_file(path: Path, work_dir: str = "") -> BinaryIO:
             :func:`kiss.core.guest.policy`; the owner needs none.
 
     Raises:
-        OSError: *path* cannot be opened or is not a regular file.
+        OSError: *path* cannot be opened, is not a regular file or
+            (``FileNotFoundError``) is not shown to whoever is current.
         kiss.core.guest.Refused: A guest may not read it.
     """
+    if not guest.browsable(str(path), work_dir):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
     fd = guest.open_file(
         path,
         os.O_RDONLY
@@ -457,6 +472,9 @@ _BIND_RETRYABLE_ERRNOS: frozenset[int] = frozenset({
 })
 
 _VERSION_CHECK_INTERVAL: float = 3600
+# How often the daemon looks for running tasks whose time-left estimate
+# is due again (``RemoteAccessServer._sweep_task_estimates``).
+_TASK_ETA_SWEEP_S = 30.0
 # How often an armed "Update when idle" re-checks the agent registry for
 # in-flight tasks before launching the installer.
 _IDLE_UPDATE_POLL_S: float = 5.0
@@ -1235,6 +1253,16 @@ own, and such an answer may need a worker of the default executor: the
 calls must never be what holds those workers.
 """
 
+_SDLC_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="kiss-web-sdlc")
+"""Workers of the SDLC pages' calls (:meth:`RemoteAccessServer._serve_sdlc_socket`).
+
+A call reads and writes the app's store and may ask a model: it must
+never hold a worker of the default executor, nor the event loop.
+"""
+
+_SDLC_GUEST_TOKEN_WAIT = 10.0
+"""Seconds a tester's page has to send the token of its link (``/sdlc/guest-ws``)."""
+
 _PLAIN_HTTP_REFUSAL = (
     b"HTTP/1.1 400 Bad Request\r\n"
     b"Content-Type: text/plain; charset=utf-8\r\n"
@@ -1242,6 +1270,19 @@ _PLAIN_HTTP_REFUSAL = (
     b"Content-Length: 58\r\n\r\n"
     b"Plain HTTP is served to this computer only; use https://.\n"
 )
+
+
+def _queue_sdlc_frame(
+    loop: asyncio.AbstractEventLoop, outbox: asyncio.Queue[str | None], frame: str | None,
+) -> None:
+    """Queue *frame* for an SDLC page from any thread; ``None`` ends the page's socket.
+
+    Args:
+        loop: The event loop that serves the page's socket.
+        outbox: The frames of that page (:meth:`RemoteAccessServer._write_sdlc_frames`).
+        frame: A text frame, or None to close the socket.
+    """
+    loop.call_soon_threadsafe(outbox.put_nowait, frame)
 
 
 async def _peek_first_byte(sock: Any) -> bytes:
@@ -1678,6 +1719,24 @@ def _inline_binary_mime(path: Path) -> str:
     """The MIME type *path* is served inline as, or ``""`` for text/other."""
     mime = mimetypes.guess_type(path.name, strict=False)[0] or ""
     return mime if mime in _INLINE_BINARY_MIMES else ""
+
+
+# A video or a sound file opens in a player tab that streams it from a
+# /file/ link (kiss.server.file_links) instead of carrying it in the
+# reply: one answer to a ``Range`` request carries at most this much,
+# and an answer to a request without one (a download) the whole file
+# up to the second cap.  An answer is one body, held in memory several
+# times over on its way out (the read, the serialized answer, the
+# transport's buffer), so a bigger file is never answered whole and the
+# reply that links it says so (``noDownload``).
+_FILE_LINK_CHUNK_BYTES = 8 * 1024 * 1024
+_FILE_LINK_WHOLE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _stream_mime(path: Path) -> str:
+    """The ``video/*`` or ``audio/*`` type *path* is played as, or ``""``."""
+    mime = mimetypes.guess_type(path.name, strict=False)[0] or ""
+    return mime if mime.startswith(("video/", "audio/")) else ""
 
 
 def _download_mime(path: Path) -> str:
@@ -3689,7 +3748,7 @@ URGENT_REPLY_TYPES = frozenset({
 """Replies that go ahead of the frames queued for their connection.
 
 The sidebar panels' lists (the CHATS rows a page opens on, the machines
-of the chat header, the Schedule, Apps, Skills, Spend and
+of the bottom strip, the Schedule, Apps, Skills, Spend and
 Recommendations panels): a few
 kilobytes each, asked for by the user and waited for on screen, with
 no ordering relation to a task's stream.  Sent in queue order they
@@ -3709,18 +3768,24 @@ that carries keys, the list reaches another daemon only as the reply to
 its own request (``getProjects``), never as a broadcast.
 """
 
-OWNER_EVENT_TYPES = frozenset({"remotePasswordChanged", "recentWorkDirs"})
+OWNER_EVENT_TYPES = frozenset(
+    {"remotePasswordChanged", "recentWorkDirs", "remote_url", "update_available"},
+)
 """Events that say what is the owner's and are sent to no guest, whatever emits them.
 
 ``remotePasswordChanged`` is the remote password a save found changed.
 ``recentWorkDirs`` is the list of the folders used on this machine, kept
 in the machine's settings, which a guest's ``pickWorkDir`` broadcasts as
 the owner's does (the settings a guest is sent, ``configData``, hold an
-empty list).
+empty list).  ``remote_url`` is how the machine is reached: the address
+of its tunnel, its addresses on the local network with its port, and
+the page of its ntfy topic, which anybody who knows it can post to in
+the machine's name.  ``update_available`` offers a newer release, which
+only the owner installs or puts off.
 """
 
 EVERYBODY_EVENT_TYPES = frozenset({"tasks_updated"})
-"""Events that name no tab and still reach every peer of every user.
+"""Events that name no tab and reach more peers than their sender's.
 
 An event addressed to no tab and no connection is its sender's: it goes
 to the peers of the user the calling code runs for, a guest's when a
@@ -3728,9 +3793,13 @@ guest's command or task emits it and the owner's otherwise
 (:meth:`WebPrinter._send_global`).  What the owner's settings, folders,
 machines, Browser tab or updates say therefore never reaches a guest,
 and a guest's never the owner.  The types listed here carry nothing of
-anybody (``tasks_updated`` makes each page ask for its own list again),
-so they keep going to everybody.  Anything else that several users must
-hear is sent to each of them (:meth:`WebPrinter.broadcast_to_user`).
+anybody (``tasks_updated`` makes each page ask for its own list again).
+On a machine of one user they go to every peer.  Where the machine has
+guests, when one comes still tells that its sender is at work: it goes
+to the sender's peers and to the peers of the users the sender shares
+with (:func:`kiss.server.access.nudged`), and to nobody else.  Anything
+else that several users must hear is sent to each of them
+(:meth:`WebPrinter.broadcast_to_user`).
 """
 
 
@@ -4315,17 +4384,13 @@ class WebPrinter(JsonPrinter):
         # announcement of a new one, which a save that found another
         # password stored than before sends its page
         # (``remotePasswordChanged``), not at all, like the other
-        # events that say what is the owner's.  Nor does a guest
-        # get the machine's ntfy topic, which anybody who knows it can
-        # post to in the machine's name.
+        # events that say what is the owner's (``OWNER_EVENT_TYPES``).
         if conn_id:
             for_guest = conn_id in self.guest_conns
         else:
             for_guest = user_context.current() is not None
         if for_guest and event.get("type") in OWNER_EVENT_TYPES:
             return
-        if for_guest and event.get("type") == "remote_url":
-            event.pop("ntfyUrl", None)
         if event.get("type") == "configData":
             cfg = event.get("config")
             if isinstance(cfg, dict) and not cfg.get("work_dir"):
@@ -4343,7 +4408,7 @@ class WebPrinter(JsonPrinter):
             # reserved under ``delivery_lock`` by ``replay_snapshot``
             # (supply the payload), or a ``ready``-driven one delivered
             # to one connection.
-            data = json.dumps(event)
+            data = json.dumps(self._shown_in_tab(event))
             if slot is not None:
                 slot.set_result(data)
             else:
@@ -4360,7 +4425,7 @@ class WebPrinter(JsonPrinter):
             # Encoded first: a transcript payload can be large, and the
             # lock serializes every task's deliveries.
             kept = self._tab_stamped_task_record(event)
-            data = "" if record_only else json.dumps(event)
+            data = "" if record_only else json.dumps(self._shown_in_tab(event))
             locked_call(self.delivery_lock, self._deliver_tab_stamped, event, kept, data)
             return
 
@@ -4391,6 +4456,18 @@ class WebPrinter(JsonPrinter):
         if talk and not record_only:
             self._fanout_talk(event)
 
+    def _shown_in_tab(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Return *event*, which is sent for the tab it names, as that tab's user is sent it.
+
+        A transcript is recorded once, for all its readers: a prompt
+        in it names its sender to those of them who see that user
+        (:func:`~kiss.server.json_printer.shown_to`).  Whose the tab
+        is, is asked only for an event that names a sender.
+        """
+        if not named_senders(event):
+            return event
+        return shown_to(self.tab_user(str(event.get("tabId") or "")), event)
+
     def _fanout_talk(self, event: dict[str, Any]) -> None:
         """Fan out a ``talk`` event, playing its clip here for headless clients.
 
@@ -4399,7 +4476,11 @@ class WebPrinter(JsonPrinter):
         run on this machine) has no player of its own, so the daemon
         plays the clip once on this machine's speakers
         (:mod:`kiss.server.talk_player`) before every client receives
-        the event as usual.
+        the event as usual.  A task of the owner's only: the machine
+        and its speakers are the owner's, and what the task of a guest
+        says (a sub-agent's or a scheduled task's, which a local client
+        runs: the calling code then runs for that guest,
+        :mod:`kiss.core.user_context`) is for the pages that show it.
 
         The copies are resolved and sent under ``delivery_lock``, as every
         other fan-out is: a tab whose subscription is retired meanwhile
@@ -4410,7 +4491,11 @@ class WebPrinter(JsonPrinter):
             event: The ``talk`` event (no ``tabId`` stamp).
         """
         targets = set(self._fanout_targets(event.get("taskId")))
-        if targets and self._local_client_addressed(targets):
+        if (
+            targets
+            and user_context.current() is None
+            and self._local_client_addressed(targets)
+        ):
             self._play_talk_clip_locally(event)
         locked_call(self.delivery_lock, self._fanout_stamped, event)
 
@@ -4529,9 +4614,16 @@ class WebPrinter(JsonPrinter):
             event = {k: v for k, v in event.items() if k != "tabId"}
             encoded = ""
         base = (encoded or json.dumps(event))[:-1]
+        # A message typed into the task names who typed it to the tabs
+        # of the users who see that user (``shown_to``); no other event
+        # of a task differs from tab to tab, and none is looked into
+        # (this runs once per streamed token).
+        named = event.get("type") == "prompt" and bool(named_senders(event))
         for tab_id in targets:
             self._track_worktree_event(event, tab_id, event.get("taskId"))
-            copy = f'{base}, "tabId": {json.dumps(tab_id)}}}'
+            shown = shown_to(self.tab_user(tab_id), event) if named else event
+            stem = base if shown is event else json.dumps(shown)[:-1]
+            copy = f'{stem}, "tabId": {json.dumps(tab_id)}}}'
             if tab_id in headless:
                 self._send_to_local_clients(copy, tab_id)
             else:
@@ -4714,7 +4806,11 @@ class WebPrinter(JsonPrinter):
         stream and to every local peer: it tells of the tab and of the
         task of a sub-agent of it (``openSubagentTab``), which no other
         user's link is to learn.  One of :data:`EVERYBODY_EVENT_TYPES`
-        goes to every peer.  Any other is its sender's: it goes to the
+        goes to every peer on a machine of one user; where the machine
+        has guests, to the peers of the user the calling code runs for
+        and of the users that one shares with
+        (:func:`~kiss.server.access.nudged`).  Any other is its
+        sender's: it goes to the
         peers of the guest whose
         command or task the calling code runs, and to the owner's (the
         browsers no guest's token admitted, the local and the
@@ -4730,6 +4826,14 @@ class WebPrinter(JsonPrinter):
         about = named_tab(event)
         everybody = kind in EVERYBODY_EVENT_TYPES
         ctx = user_context.current()
+        if everybody and not about:
+            # Where the machine has more users than its owner, whoever the
+            # sender shares with is told, and nobody else (``access.nudged``).
+            audience = access.nudged(ctx.user if ctx is not None else "")
+            if audience is not None:
+                for user in audience:
+                    self._send_to_user(user, data, links)
+                return
         if ctx is not None and not about and not everybody:
             self._send_to_user(ctx.user, data, links)
             return
@@ -5458,66 +5562,65 @@ _FONT_VARS_CSS = (
 """The Claude apps' fallback font stacks as ``--theme-*`` variables."""
 
 _DARK_THEME_CSS = (
-    # Claude Code Desktop's dark look: a near-black canvas (#0b0b0b)
-    # with panels one shade up (#151515) and raised surfaces - composer,
-    # menus, dialogs - two shades up (#1f1f1f); hairlines and hover
-    # fills are white at low alpha instead of fixed greys, so they read
-    # the same on every surface; text in three steps (#f0efec, #9c9a92,
-    # #898781); ONE accent blue (#4d9fff) for links, focus and
-    # selection; a near-white primary button; inline code in the
-    # app's soft red (textPreformat-foreground).  The values are the
-    # tokens of claude.ai's design system and of the app's replica on
-    # claude.com/product/claude-code, checked against screen recordings
-    # of the app.  The variable names are the ones the page's
-    # stylesheets and Monaco already read.
-    "      --theme-foreground: #f0efec;\n"
-    "      --theme-descriptionForeground: #9c9a92;\n"
+    # The dark look, in cool blue-greys with blue and cyan as the only
+    # brand hues: a blue-black canvas (#0b0f14) with panels one shade
+    # up (#121820) and raised surfaces - composer, menus, dialogs - two
+    # shades up (#1a212b); hairlines and hover fills are white at low
+    # alpha instead of fixed greys, so they read the same on every
+    # surface; text in three slate steps (#e7edf3, #93a1b0, #8391a0);
+    # the accent blue (#4d9fff) for links, focus, selection and the
+    # primary button; inline code in cyan (textPreformat-foreground).
+    # Red and yellow are kept for errors and warnings only.  The
+    # variable names are the ones the page's stylesheets and Monaco
+    # already read.
+    "      --theme-foreground: #e7edf3;\n"
+    "      --theme-descriptionForeground: #93a1b0;\n"
     "      --theme-errorForeground: #ff5a5a;\n"
-    "      --theme-icon-foreground: #c3c2b7;\n"
+    "      --theme-icon-foreground: #b8c4d0;\n"
     "      --theme-focusBorder: #4d9fff;\n"
-    "      --theme-editor-background: #0b0b0b;\n"
-    "      --theme-editor-foreground: #f0efec;\n"
+    "      --theme-editor-background: #0b0f14;\n"
+    "      --theme-editor-foreground: #e7edf3;\n"
     "      --theme-editor-selectionBackground: #1d3d63;\n"
-    "      --theme-editor-inactiveSelectionBackground: #2a2a2a;\n"
+    "      --theme-editor-inactiveSelectionBackground: #232b36;\n"
     "      --theme-editor-selectionHighlightBackground: #4d9fff26;\n"
-    "      --theme-editorLineNumber-foreground: #727272;\n"
-    "      --theme-editorLineNumber-activeForeground: #f0efec;\n"
-    "      --theme-editorWidget-background: #1f1f1f;\n"
+    "      --theme-editorLineNumber-foreground: #6b7787;\n"
+    "      --theme-editorLineNumber-activeForeground: #e7edf3;\n"
+    "      --theme-editorWidget-background: #1a212b;\n"
     "      --theme-editorWarning-foreground: #e3c07b;\n"
-    "      --theme-sideBar-background: #151515;\n"
+    "      --theme-sideBar-background: #121820;\n"
     "      --theme-sideBar-border: #ffffff14;\n"
     "      --theme-panel-border: #ffffff1a;\n"
     "      --theme-widget-border: #ffffff1a;\n"
     "      --theme-widget-shadow: #00000073;\n"
-    "      --theme-editorGroupHeader-tabsBackground: #0b0b0b;\n"
+    "      --theme-editorGroupHeader-tabsBackground: #0b0f14;\n"
     "      --theme-tab-activeForeground: #ffffff;\n"
-    "      --theme-tab-inactiveForeground: #9c9a92;\n"
+    "      --theme-tab-inactiveForeground: #93a1b0;\n"
     "      --theme-tab-activeBorderTop: #ffffff26;\n"
     "      --theme-list-hoverBackground: #ffffff13;\n"
     "      --theme-list-inactiveSelectionBackground: #ffffff26;\n"
-    "      --theme-input-background: #1f1f1f;\n"
-    "      --theme-input-foreground: #f0efec;\n"
+    "      --theme-input-background: #1a212b;\n"
+    "      --theme-input-foreground: #e7edf3;\n"
     "      --theme-input-border: #ffffff26;\n"
-    "      --theme-input-placeholderForeground: #898781;\n"
-    "      --theme-button-background: #efefef;\n"
-    "      --theme-button-foreground: #0b0b0b;\n"
-    "      --theme-button-hoverBackground: #d7d7d7;\n"
+    "      --theme-input-placeholderForeground: #8391a0;\n"
+    "      --theme-button-background: #4d9fff;\n"
+    "      --theme-button-foreground: #0b0f14;\n"
+    "      --theme-button-hoverBackground: #7ab8ff;\n"
     "      --theme-textLink-foreground: #4d9fff;\n"
     "      --theme-textLink-activeForeground: #6aabf1;\n"
-    "      --theme-textCodeBlock-background: #151515;\n"
-    "      --theme-textPreformat-foreground: #fa8080;\n"
+    "      --theme-textCodeBlock-background: #121820;\n"
+    "      --theme-textPreformat-foreground: #5fd4e6;\n"
     "      --theme-toolbar-hoverBackground: #ffffff1a;\n"
     "      --theme-scrollbarSlider-background: #ffffff33;\n"
-    "      --theme-terminal-foreground: #c3c2b7;\n"
-    "      --theme-terminal-ansiBlack: #1f1f1f;\n"
+    "      --theme-terminal-foreground: #b8c4d0;\n"
+    "      --theme-terminal-ansiBlack: #1a212b;\n"
     "      --theme-terminal-ansiRed: #ff5a5a;\n"
     "      --theme-terminal-ansiGreen: #4cc38a;\n"
     "      --theme-terminal-ansiYellow: #e3c07b;\n"
     "      --theme-terminal-ansiBlue: #4d9fff;\n"
     "      --theme-terminal-ansiMagenta: #b796ff;\n"
     "      --theme-terminal-ansiCyan: #5ac8d8;\n"
-    "      --theme-terminal-ansiWhite: #c3c2b7;\n"
-    "      --theme-terminal-ansiBrightBlack: #727272;\n"
+    "      --theme-terminal-ansiWhite: #b8c4d0;\n"
+    "      --theme-terminal-ansiBrightBlack: #6b7787;\n"
     "      --theme-terminal-ansiBrightRed: #ff8d77;\n"
     "      --theme-terminal-ansiBrightGreen: #6fd6a3;\n"
     "      --theme-terminal-ansiBrightYellow: #f0d28f;\n"
@@ -5530,78 +5633,78 @@ _DARK_THEME_CSS = (
     "      --theme-charts-yellow: #e3c07b;\n"
     "      --theme-charts-purple: #b796ff;\n"
 )
-"""Claude Code Desktop's dark palette as ``--theme-*`` variables."""
+"""The dark blue-grey palette as ``--theme-*`` variables."""
 
 _LIGHT_THEME_CSS = (
-    # Claude Code Desktop's light look, one line per dark line: an
-    # off-white canvas (#fafafa) with panels a shade down (#f5f5f3) and
-    # white raised surfaces; hairlines and hover fills are near-black
-    # (#0b0b0b) at low alpha; text #0b0b0b / #5e5d59 / #6e6d67, the two
+    # The light look, one line per dark line: a cool off-white canvas
+    # (#f8fafc) with panels a shade down (#f1f5f9) and white raised
+    # surfaces; hairlines and hover fills are the blue-black text colour
+    # (#0b0f14) at low alpha; text #0b0f14 / #4a5666 / #5b6778, the two
     # secondary steps dark enough for the tinted side panels and the
-    # sunken tool card (6.04:1 and 4.75:1 on #f5f5f3, 5.78:1 and 4.55:1
-    # on the card); the accent blue is #1f6fe5 and the primary button
-    # near-black.
-    "      --theme-foreground: #0b0b0b;\n"
-    "      --theme-descriptionForeground: #5e5d59;\n"
+    # sunken tool card (6.81:1 and 5.24:1 on #f1f5f9); the accent blue
+    # #1f6fe5 also fills the primary button, and inline code is a deep
+    # cyan.
+    "      --theme-foreground: #0b0f14;\n"
+    "      --theme-descriptionForeground: #4a5666;\n"
     "      --theme-errorForeground: #c83839;\n"
-    "      --theme-icon-foreground: #52514e;\n"
+    "      --theme-icon-foreground: #465263;\n"
     "      --theme-focusBorder: #1f6fe5;\n"
-    "      --theme-editor-background: #fafafa;\n"
-    "      --theme-editor-foreground: #0b0b0b;\n"
+    "      --theme-editor-background: #f8fafc;\n"
+    "      --theme-editor-foreground: #0b0f14;\n"
     "      --theme-editor-selectionBackground: #cde2fb;\n"
-    "      --theme-editor-inactiveSelectionBackground: #e8e8e6;\n"
+    "      --theme-editor-inactiveSelectionBackground: #e2e8f0;\n"
     "      --theme-editor-selectionHighlightBackground: #1f6fe526;\n"
-    "      --theme-editorLineNumber-foreground: #9a9a9a;\n"
-    "      --theme-editorLineNumber-activeForeground: #0b0b0b;\n"
+    "      --theme-editorLineNumber-foreground: #8794a3;\n"
+    "      --theme-editorLineNumber-activeForeground: #0b0f14;\n"
     "      --theme-editorWidget-background: #ffffff;\n"
     "      --theme-editorWarning-foreground: #9a6700;\n"
-    "      --theme-sideBar-background: #f5f5f3;\n"
-    "      --theme-sideBar-border: #0b0b0b14;\n"
-    "      --theme-panel-border: #0b0b0b1a;\n"
-    "      --theme-widget-border: #0b0b0b1a;\n"
+    "      --theme-sideBar-background: #f1f5f9;\n"
+    "      --theme-sideBar-border: #0b0f1414;\n"
+    "      --theme-panel-border: #0b0f141a;\n"
+    "      --theme-widget-border: #0b0f141a;\n"
     "      --theme-widget-shadow: #00000026;\n"
-    "      --theme-editorGroupHeader-tabsBackground: #fafafa;\n"
-    "      --theme-tab-activeForeground: #0b0b0b;\n"
-    "      --theme-tab-inactiveForeground: #5e5d59;\n"
-    "      --theme-tab-activeBorderTop: #0b0b0b26;\n"
-    "      --theme-list-hoverBackground: #0b0b0b0d;\n"
-    "      --theme-list-inactiveSelectionBackground: #0b0b0b14;\n"
+    "      --theme-editorGroupHeader-tabsBackground: #f8fafc;\n"
+    "      --theme-tab-activeForeground: #0b0f14;\n"
+    "      --theme-tab-inactiveForeground: #4a5666;\n"
+    "      --theme-tab-activeBorderTop: #0b0f1426;\n"
+    "      --theme-list-hoverBackground: #0b0f140d;\n"
+    "      --theme-list-inactiveSelectionBackground: #0b0f1414;\n"
     "      --theme-input-background: #ffffff;\n"
-    "      --theme-input-foreground: #0b0b0b;\n"
-    "      --theme-input-border: #0b0b0b26;\n"
-    "      --theme-input-placeholderForeground: #6e6d67;\n"
-    "      --theme-button-background: #191919;\n"
+    "      --theme-input-foreground: #0b0f14;\n"
+    "      --theme-input-border: #0b0f1426;\n"
+    "      --theme-input-placeholderForeground: #5b6778;\n"
+    "      --theme-button-background: #1f6fe5;\n"
     "      --theme-button-foreground: #ffffff;\n"
-    "      --theme-button-hoverBackground: #3c3c3c;\n"
+    "      --theme-button-hoverBackground: #1757ac;\n"
     "      --theme-textLink-foreground: #1f6fe5;\n"
     "      --theme-textLink-activeForeground: #1757ac;\n"
-    "      --theme-textCodeBlock-background: #f4f4f2;\n"
-    "      --theme-textPreformat-foreground: #a42528;\n"
-    "      --theme-toolbar-hoverBackground: #0b0b0b0f;\n"
-    "      --theme-scrollbarSlider-background: #0b0b0b33;\n"
-    "      --theme-terminal-foreground: #3d3d3a;\n"
-    "      --theme-terminal-ansiBlack: #0b0b0b;\n"
+    "      --theme-textCodeBlock-background: #edf2f7;\n"
+    "      --theme-textPreformat-foreground: #0b7285;\n"
+    "      --theme-toolbar-hoverBackground: #0b0f140f;\n"
+    "      --theme-scrollbarSlider-background: #0b0f1433;\n"
+    "      --theme-terminal-foreground: #334155;\n"
+    "      --theme-terminal-ansiBlack: #0b0f14;\n"
     "      --theme-terminal-ansiRed: #c83839;\n"
     "      --theme-terminal-ansiGreen: #2d8a4e;\n"
     "      --theme-terminal-ansiYellow: #9a6700;\n"
     "      --theme-terminal-ansiBlue: #1f6fe5;\n"
     "      --theme-terminal-ansiMagenta: #8e6bd9;\n"
     "      --theme-terminal-ansiCyan: #0f7b8a;\n"
-    "      --theme-terminal-ansiWhite: #73726c;\n"
-    "      --theme-terminal-ansiBrightBlack: #52514e;\n"
+    "      --theme-terminal-ansiWhite: #64748b;\n"
+    "      --theme-terminal-ansiBrightBlack: #465263;\n"
     "      --theme-terminal-ansiBrightRed: #e5484d;\n"
     "      --theme-terminal-ansiBrightGreen: #3aa35f;\n"
     "      --theme-terminal-ansiBrightYellow: #b07d00;\n"
     "      --theme-terminal-ansiBrightBlue: #4d8ff0;\n"
     "      --theme-terminal-ansiBrightMagenta: #9775fa;\n"
     "      --theme-terminal-ansiBrightCyan: #1794a6;\n"
-    "      --theme-terminal-ansiBrightWhite: #9a9a9a;\n"
+    "      --theme-terminal-ansiBrightWhite: #8794a3;\n"
     "      --theme-charts-green: #2d8a4e;\n"
     "      --theme-charts-red: #e5484d;\n"
     "      --theme-charts-yellow: #9a6700;\n"
     "      --theme-charts-purple: #8e6bd9;\n"
 )
-"""Claude Code Desktop's light palette as ``--theme-*`` variables."""
+"""The light blue-grey palette as ``--theme-*`` variables."""
 
 _DARK_HIGH_CONTRAST_CSS = (
     # The dark palette at full contrast, one line per line of
@@ -5609,8 +5712,8 @@ _DARK_HIGH_CONTRAST_CSS = (
     # borders in place of the low-alpha hairlines, no shadows (the
     # borders separate the surfaces) and the brighter step of each of
     # the dark palette's hues.  Every text colour reaches a contrast of
-    # at least 7:1 on the canvas (WCAG AAA); the primary button stays
-    # the dark look's white fill with black text.
+    # at least 7:1 on the canvas (WCAG AAA); the primary button is a
+    # white fill with black text.
     "      --theme-foreground: #ffffff;\n"
     "      --theme-descriptionForeground: #ffffffcc;\n"
     "      --theme-errorForeground: #ff8080;\n"
@@ -5623,7 +5726,7 @@ _DARK_HIGH_CONTRAST_CSS = (
     "      --theme-editor-selectionHighlightBackground: #7ab8ff4d;\n"
     "      --theme-editorLineNumber-foreground: #ffffffb3;\n"
     "      --theme-editorLineNumber-activeForeground: #ffffff;\n"
-    "      --theme-editorWidget-background: #0b0b0b;\n"
+    "      --theme-editorWidget-background: #0b0f14;\n"
     "      --theme-editorWarning-foreground: #f0d28f;\n"
     "      --theme-sideBar-background: #000000;\n"
     "      --theme-sideBar-border: #ffffff8c;\n"
@@ -5645,12 +5748,12 @@ _DARK_HIGH_CONTRAST_CSS = (
     "      --theme-button-hoverBackground: #d7d7d7;\n"
     "      --theme-textLink-foreground: #7ab8ff;\n"
     "      --theme-textLink-activeForeground: #a8d1ff;\n"
-    "      --theme-textCodeBlock-background: #0b0b0b;\n"
+    "      --theme-textCodeBlock-background: #0b0f14;\n"
     "      --theme-textPreformat-foreground: #ffffff;\n"
     "      --theme-toolbar-hoverBackground: #ffffff33;\n"
     "      --theme-scrollbarSlider-background: #ffffff80;\n"
     "      --theme-terminal-foreground: #ffffff;\n"
-    "      --theme-terminal-ansiBlack: #3d3d3a;\n"
+    "      --theme-terminal-ansiBlack: #334155;\n"
     "      --theme-terminal-ansiRed: #ff8080;\n"
     "      --theme-terminal-ansiGreen: #6fd6a3;\n"
     "      --theme-terminal-ansiYellow: #f0d28f;\n"
@@ -5678,8 +5781,7 @@ _LIGHT_HIGH_CONTRAST_CSS = (
     # _LIGHT_THEME_CSS: a white canvas with black text, solid black
     # borders, no shadows and the darker step of each of the light
     # palette's hues, each at a contrast of at least 7:1 on the canvas
-    # (WCAG AAA); the primary button stays the light look's black fill
-    # with white text.
+    # (WCAG AAA); the primary button is a black fill with white text.
     "      --theme-foreground: #000000;\n"
     "      --theme-descriptionForeground: #000000cc;\n"
     "      --theme-errorForeground: #a8201f;\n"
@@ -5939,15 +6041,27 @@ def _build_share_page(title: str, body_html: str) -> str:
     )
 
 
+@singularity.takes_over("multiuser.access")
+def _names_machine() -> bool:
+    """Whether the page served before any sign-in may name this machine: for its one user, yes.
+
+    The page is the same for whoever reaches the port.  A daemon that
+    others sign in to as well leaves the machine's name out of it; the
+    owner's page names the machine once the owner has signed in.
+    """
+    return True
+
+
 def _page_title() -> str:
     """Return the remote page's ``<title>``: ``KISS Sorcar: <machine name>``.
 
     The machine name is ``platform.node()`` (the same host name the
     task settings report as "Machine info"), so a user with several
     KISS servers open can tell the browser tabs apart.  Falls back to
-    the bare product name when the host name is unknown.
+    the bare product name when the host name is unknown, or is not
+    for everybody who is served the page (:func:`_names_machine`).
     """
-    node = platform.node().strip()
+    node = platform.node().strip() if _names_machine() else ""
     return f"{PRODUCT_NAME}: {node}" if node else PRODUCT_NAME
 
 
@@ -6001,8 +6115,8 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
         f'<link href="{_media_url("remote-codex.css")}" rel="stylesheet">\n'
         "  <style>\n"
         "    html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; }\n"
-        "    body { background: var(--theme-editor-background, #0b0b0b);\n"
-        "            color: var(--theme-editor-foreground, #f0efec); }\n"
+        "    body { background: var(--theme-editor-background, #0b0f14);\n"
+        "            color: var(--theme-editor-foreground, #e7edf3); }\n"
         "    " + _THEME_VARS_CSS
         + "    " + _SHARE_PAGE_LIGHT_VARS_CSS
         + "    " + _HIGH_CONTRAST_VARS_CSS + "  </style>"
@@ -6098,6 +6212,11 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
         # The autocomplete of the text boxes other than the composer
         # (media/textAutocomplete.js).
         "TEXT_AUTOCOMPLETE_SRC": _media_url("textAutocomplete.js"),
+        # The list, with a search box, of the drop-downs of the strip at
+        # the bottom of the window (media/searchSelect.js).
+        "SEARCH_SELECT_SRC": _media_url("searchSelect.js"),
+        # What a drag carries and what a drop brings (media/dragDrop.js).
+        "DRAG_DROP_SRC": _media_url("dragDrop.js"),
         "MAIN_SRC": _media_url("main.js"),
         # The button that makes a panel fill the window (media/panelExpand.js).
         "PANEL_EXPAND_SRC": _media_url("panelExpand.js"),
@@ -6165,8 +6284,8 @@ def _build_manifest() -> str:
             "scope": "/",
             "display": "standalone",
             # The light palette's canvas, the page's first paint.
-            "background_color": "#fafafa",
-            "theme_color": "#fafafa",
+            "background_color": "#f8fafc",
+            "theme_color": "#f8fafc",
             "icons": [
                 {"src": _media_url("kiss-icon.png"), "sizes": "512x512", "type": "image/png"},
                 {"src": _media_url("kiss-icon.svg"), "sizes": "any", "type": "image/svg+xml"},
@@ -6509,9 +6628,9 @@ def _error_page(status: int, heading: str, advice: str, details: str) -> Respons
         # The light palette: its canvas, text, secondary text and link.
         "<style>body{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,"
         "Helvetica,Arial,sans-serif;margin:0;padding:48px 20px;"
-        "max-width:36em;line-height:1.5;color:#0b0b0b;background:#fafafa}"
+        "max-width:36em;line-height:1.5;color:#0b0f14;background:#f8fafc}"
         "h1{font-size:1.4em;font-weight:600;margin:0 0 .5em}"
-        "details{margin-top:2em;color:#5e5d59}summary{cursor:pointer}"
+        "details{margin-top:2em;color:#4a5666}summary{cursor:pointer}"
         "a{color:#1f6fe5;text-decoration:none}a:hover{text-decoration:underline}"
         "</style></head><body>"
         f"<h1>{html.escape(heading)}</h1>"
@@ -6519,7 +6638,7 @@ def _error_page(status: int, heading: str, advice: str, details: str) -> Respons
         f"<p><a href=\"/\">Go to the {html.escape(PRODUCT_NAME)} start page</a></p>"
         "<details><summary>For the server administrator</summary>"
         f"<p>{html.escape(details)}</p></details>"
-        f"<p style=\"color:#898781;font-size:.85em\">HTTP {status}</p>"
+        f"<p style=\"color:#8391a0;font-size:.85em\">HTTP {status}</p>"
         "</body></html>"
     )
     return _http_response(
@@ -6636,15 +6755,21 @@ def _sender_stamps(cmd: dict[str, Any]) -> dict[str, Any]:
     """Return the stamps that say whose command *cmd* is, for a command built on its behalf.
 
     ``ServerApi.dispatch`` stamps every command of a connection with
-    its sender (``user``, ``isOwner``).  A handler that builds further
-    commands for that connection and hands them straight to the
-    backend copies the stamps, so that each is answered as its
-    sender's: a command without them is the owner's.
+    its sender (``user``, ``isOwner``; a server that tells one stay of
+    a user from the next adds ``userEpoch``).  A handler that builds
+    further commands for that connection and hands them straight to
+    the backend copies the stamps, so that each is answered as its
+    sender's: a command without them is the owner's.  A ``/file/``
+    link keeps them for as long as it lasts
+    (:meth:`RemoteAccessServer._file_link`).
 
     Args:
         cmd: The stamped command that caused the new ones.
     """
-    return {"user": cmd.get("user", ""), "isOwner": cmd.get("isOwner", True)}
+    stamps = {"user": cmd.get("user", ""), "isOwner": cmd.get("isOwner", True)}
+    if "userEpoch" in cmd:
+        stamps["userEpoch"] = cmd["userEpoch"]
+    return stamps
 
 
 _browser_handoffs_lock = threading.Lock()
@@ -6755,7 +6880,9 @@ class RemoteAccessServer:
         # every unstamped command — and the @-mention file scan — at
         # the whole disk.  ``""`` (a home directory that is a root)
         # leaves ``AgentServer`` its own (also root-guarded) fallback.
-        self.work_dir: str = startup_work_dir(work_dir)
+        # Where the users of the machine have a Drive home, the owner's
+        # is the folder when none was chosen (``drive_home``).
+        self.work_dir: str = drive_home.default_work_dir(startup_work_dir(work_dir), work_dir)
         # Whether this daemon owns the cron scheduler (see
         # :meth:`_serve_async`).  ``False`` for a private daemon that
         # must never run the user's scheduled jobs nor take part in the
@@ -6769,8 +6896,6 @@ class RemoteAccessServer:
         self._dictation = DictationStreams(self._send_voice_partial)
 
         self._printer = WebPrinter()
-        # Task-update reports for the task-info panel (getTaskUpdate).
-        self._task_updates = TaskUpdateRunner()
         self._printer.work_dir = self.work_dir
         self._agent_server = self._new_agent_server()
         if self.work_dir:
@@ -6858,6 +6983,9 @@ class RemoteAccessServer:
         self._merges_given_up: set[str] = set()
         # The HTML documents pages staged for "Open in Browser".
         self._html_views = html_views.HtmlViews()
+        # The videos and sounds content tabs play, and the files they
+        # download, by the token of their /file/ link.
+        self._file_links = file_links.FileLinks()
         self._watchdog_task: asyncio.Task[None] | None = None
         self._ping_tasks: dict[Any, asyncio.Task[None]] = {}
         self._tunnel_check_task: asyncio.Task[None] | None = None
@@ -6868,6 +6996,7 @@ class RemoteAccessServer:
         self._machine_keys_cache: tuple[object, dict[bytes, str]] = (None, {})
         self._latest_version: str | None = None
         self._version_check_task: asyncio.Task[None] | None = None
+        self._task_eta_sweep_task: asyncio.Task[None] | None = None
         self._machines_watch_task: asyncio.Task[None] | None = None
         self._user_settings_watch_task: asyncio.Task[None] | None = None
         self._shutdown_initiated = False
@@ -7016,6 +7145,12 @@ class RemoteAccessServer:
             if path == simpleapp.WS_PATH:
                 return None
             return _http_response(*await asyncio.to_thread(simpleapp.http_reply, path))
+        if sdlc is not None and (path == sdlc.PREFIX or path.startswith(sdlc.PREFIX + "/")):
+            # The SDLC app (singularity.sdlc): its two sockets, the pages of
+            # the team and of an outside tester, and the pages' files.
+            if path in (sdlc.WS_PATH, sdlc.GUEST_WS_PATH):
+                return None
+            return _http_response(*await asyncio.to_thread(sdlc.http_reply, path))
         if path == "/sw.js":
             # The offline app-shell service worker (media/sw.js with
             # the precache manifest filled in).  Served from the site
@@ -7058,6 +7193,10 @@ class RemoteAccessServer:
                 "application/json; charset=utf-8",
                 json.dumps(standalone_app.app_window_state()).encode(),
             )
+        if path == standalone_app.APP_WINDOW_POSITION_API:
+            # The standalone app's popup asks where the window server
+            # has its window (macOS, media/appWindow.js).
+            return await self._app_window_position(connection, request)
         if path == DAEMON_API:
             # The page asks, on every auth_ok, which daemon process it
             # reached; a changed answer after a reconnect reloads it.
@@ -7135,6 +7274,8 @@ class RemoteAccessServer:
             return _http_response(200, "application/gzip", body)
         if path.startswith("/view/"):
             return await self._html_view_response(path)
+        if path.startswith("/file/"):
+            return await asyncio.to_thread(self._file_link_response, path, request)
         if path.startswith("/media/"):
             media_body = await asyncio.to_thread(_read_media_file, path[7:])
             if media_body is not None:
@@ -7184,6 +7325,119 @@ class RemoteAccessServer:
         return _http_response(
             200, "text/html; charset=utf-8", document, html_views.RESPONSE_HEADERS,
         )
+
+    def _file_link_response(self, path: str, request: Request) -> Response:
+        """Answer ``GET /file/<token>/<name>`` with the bytes of the file the token links.
+
+        The link ``openFile`` gave a video or a sound file the page
+        plays, or a file no tab can show (:mod:`kiss.server.file_links`).
+        A request with a ``Range`` header (a ``<video>`` element's) gets
+        that part, at most :data:`_FILE_LINK_CHUNK_BYTES` of it, as a
+        206 answer; one without, or with one in another unit than
+        bytes, gets the whole file, up to
+        :data:`_FILE_LINK_WHOLE_MAX_BYTES`, uncompressed
+        (``Accept-Ranges`` keeps :func:`speed_up_response` off it).
+        ``?download=1`` makes the
+        answer an attachment typed by :func:`_download_mime`.  The file
+        is opened again for each request as ``openFile`` opens it, for
+        the sender the link was given to (:meth:`_open_linked_file`), and
+        the answer is sandboxed and never sniffed, so no document it
+        holds runs in the page's origin.  The name after the token only
+        labels the file.  Blocking (reads the file).
+
+        Args:
+            path: The request's URL-decoded path, starting ``/file/``.
+            request: The HTTP request.
+
+        Returns:
+            The bytes, a 416 answer for a range past the file's end,
+            or an error page for a token no link has or a file that
+            can no longer be read.
+        """
+        try:
+            query = urlsplit(request.path).query
+        except ValueError:  # a target no URL parser takes links no file
+            query = ""
+        try:
+            opened = self._file_links.open(path.split("/")[2], self._open_linked_file)
+        except (OSError, guest.Refused) as exc:
+            return _error_page(
+                404,
+                "This file can no longer be read",
+                f"It may have been moved or deleted. Open it again from {PRODUCT_NAME}.",
+                f"Opening the linked file failed: {exc}",
+            )
+        if opened is None:
+            return _error_page(
+                404,
+                "This file link is no longer valid",
+                f"Open the file again from {PRODUCT_NAME}.",
+                "No file is linked under this /file/ token: links are kept "
+                "in memory only, the oldest dropped first.",
+            )
+        file, f = opened
+        download = parse_qs(query).get("download") == ["1"]
+        mime = (not download and _stream_mime(file)) or _download_mime(file)
+        headers = [
+            ("Accept-Ranges", "bytes"),
+            ("Content-Security-Policy", "sandbox"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+        ]
+        if download:
+            headers.append(
+                ("Content-Disposition", f"attachment; filename*=UTF-8''{quote(file.name)}"),
+            )
+        with f:
+            size = os.fstat(f.fileno()).st_size
+            range_header = request.headers.get("Range", "")
+            if not file_links.counts_bytes(range_header):
+                if size > _FILE_LINK_WHOLE_MAX_BYTES:
+                    return _error_page(
+                        413,
+                        "This file is too large to fetch whole",
+                        "Play it in its tab, or copy it off the machine another way.",
+                        f"{size} bytes; a /file/ answer without a Range "
+                        f"header carries at most {_FILE_LINK_WHOLE_MAX_BYTES}.",
+                    )
+                return _http_response(200, mime, f.read(), headers)
+            span = file_links.byte_range(range_header, size, _FILE_LINK_CHUNK_BYTES)
+            body = b""
+            if span is not None:
+                f.seek(span[0])
+                body = f.read(span[1] - span[0] + 1)
+        if span is None or not body:
+            return _http_response(416, mime, b"", [*headers, ("Content-Range", f"bytes */{size}")])
+        last = span[0] + len(body) - 1
+        return _http_response(
+            206, mime, body, [*headers, ("Content-Range", f"bytes {span[0]}-{last}/{size}")],
+        )
+
+    def _open_linked_file(self, path: Path, work_dir: str, sender: dict[str, Any]) -> BinaryIO:
+        """Open the file *path* of a ``/file/`` link for *sender*, whom the link was given to.
+
+        A request for a link shows no credential but the link itself,
+        so the link is good only while the daemon still works for the
+        sender of the ``openFile`` that it answered
+        (``TaskRunner._removed_user_refusal``).  This daemon serves one
+        user, the owner, whose links always open; one that serves
+        several opens none for a guest whose stay ended since: taken
+        off the allowed users, the address let in again or not.  The
+        file is then opened as :func:`_open_regular_file` opens it.
+
+        Args:
+            path: The resolved file.
+            work_dir: The work folder of the command.
+            sender: The stamps of who sent the command (:func:`_sender_stamps`).
+
+        Raises:
+            OSError: As :func:`_open_regular_file`; ``FileNotFoundError``
+                also for a sender nothing is done for here any more.
+            kiss.core.guest.Refused: A guest may not read it.
+        """
+        if self._agent_server._removed_user_refusal(sender):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+        return _open_regular_file(path, work_dir)
 
     def _machine_keys(self) -> dict[bytes, str]:
         """Return the public key of every registered machine, with the machine's registry name.
@@ -7298,6 +7552,64 @@ class RemoteAccessServer:
         """
         return _connection_peer_is_loopback(connection)
 
+    def _on_this_machine(self, connection: ServerConnection, request: Request) -> bool:
+        """Whether *request* is that of a browser page or a program on this machine itself.
+
+        A direct loopback peer (no forwarded client IP: a visitor the
+        cloudflared tunnel relays is a loopback peer too) whose request
+        names this machine (:func:`_names_this_machine`: not a page of
+        another site in a browser here).
+
+        Args:
+            connection: The connection the request arrived on.
+            request: The HTTP request.
+
+        Returns:
+            True for a requester on this machine.
+        """
+        return (
+            _connection_peer_is_loopback(connection)
+            and sorcar_api.is_loopback_ip(self._client_ip(connection))
+            and _names_this_machine(request)
+        )
+
+    async def _app_window_position(
+        self, connection: ServerConnection, request: Request,
+    ) -> Response:
+        """Answer the standalone app's popup that asks where its window is.
+
+        ``GET /api/app-window-position?bounds=<left>,<top>,<width>,<height>``
+        (:data:`standalone_app.APP_WINDOW_POSITION_API`) names the
+        bounds the popup's page reads.  The answer is
+        ``{"position": [left, top], "fit": true}``
+        (:func:`standalone_app.app_window_position_answer`): the
+        window's place on the window server, ``null`` when that cannot
+        be told or the query names no bounds, and whether a window
+        larger than its display is to be fitted into it.  The app's
+        browser runs on this machine, so only a requester on it is
+        answered (:meth:`_on_this_machine`); anybody else is refused
+        (403) before the window server is asked, which starts a
+        process each time.
+
+        Args:
+            connection: The connection the request arrived on.
+            request: The HTTP request.
+
+        Returns:
+            The JSON answer, or the refusal.
+        """
+        if not self._on_this_machine(connection, request):
+            return _http_response(
+                403, "application/json; charset=utf-8",
+                b'{"error": "Only the app on this machine has a window to ask about"}',
+            )
+        answer = await asyncio.to_thread(
+            standalone_app.app_window_position_answer, urlsplit(request.path).query
+        )
+        return _http_response(
+            200, "application/json; charset=utf-8", json.dumps(answer).encode(),
+        )
+
     async def _trajectory_refusal(
         self, connection: ServerConnection, request: Request,
     ) -> Response | None:
@@ -7322,7 +7634,8 @@ class RemoteAccessServer:
         not served either: the session token of an allowed user, sent
         where the password goes, is answered 403 with
         :data:`kiss.server.users.OWNER_ONLY`, for the trajectories are
-        those of every job on the machine, whoever ran it.  A wrong
+        those of the owner's runs: a run made for a guest saves none
+        (``Base._save``).  A wrong
         non-empty password counts toward the per-IP lockout shared
         with the handshake (429 while it holds); a credential-less
         request, every page's first fetch, does not, nor does a
@@ -7344,13 +7657,9 @@ class RemoteAccessServer:
                 403, "application/json; charset=utf-8",
                 b'{"error": "This private server serves no trajectory data"}',
             )
-        ip = self._client_ip(connection)
-        if (
-            _connection_peer_is_loopback(connection)
-            and sorcar_api.is_loopback_ip(ip)
-            and _names_this_machine(request)
-        ):
+        if self._on_this_machine(connection, request):
             return None
+        ip = self._client_ip(connection)
         lock_remaining = self._auth_lock_remaining(ip)
         if lock_remaining > 0.0:
             return _http_response(
@@ -7533,11 +7842,17 @@ class RemoteAccessServer:
         Args:
             websocket: The WebSocket server connection.
         """
+        # (``request`` is None only before the opening handshake, done by now.)
+        ws_path = websocket.request.path if websocket.request is not None else ""
+        if sdlc is not None and ws_path.split("?", 1)[0] == sdlc.GUEST_WS_PATH:
+            # The page of an outside tester of the SDLC app: the token of
+            # its link admits it to its one ticket, and it never passes
+            # the ``auth`` handshake, which would make it the owner's.
+            await self._serve_sdlc_guest(websocket)
+            return
         auth = await self._server_api.authenticate(websocket)
         if auth is None:
             return
-        # (``request`` is None only before the handshake, done by now.)
-        ws_path = websocket.request.path if websocket.request is not None else ""
         # The standalone app's popup window (kiss-app on macOS) marks
         # its connection; the daemon quits a browser whose popup closed.
         # The app is the owner's: no guest's connection is its window.
@@ -7553,6 +7868,9 @@ class RemoteAccessServer:
                 await self._hold_app_window(websocket, app_bounds, app_browser)
             else:
                 await self._serve_simpleapp(websocket, auth)
+            return
+        if sdlc is not None and urlsplit(ws_path).path == sdlc.WS_PATH:
+            await self._serve_sdlc(websocket, auth)
             return
         is_local = auth.kind == "local" and not auth.link
         # Whose chat tabs the connection is told and makes: a guest's when
@@ -7620,7 +7938,7 @@ class RemoteAccessServer:
             # guest's first: its teardown needs what it kept, the
             # page's takes a page that never opened.
             if guest_user:
-                self._guest_connected(conn_id, guest_user)
+                self._guest_connected(conn_id, guest_user, auth.token)
             if page:
                 self._page_opened(conn_id, auth.token)
             async for message in websocket:
@@ -7680,19 +7998,28 @@ class RemoteAccessServer:
             try:
                 if is_local:
                     self._printer.unregister_local_tabs(conn_id)
+                # Whether the browser said that its page is going away
+                # (closed, loaded anew, gone to another address): it
+                # closed the connection first, with that code.  Every
+                # other end leaves the page there, connecting again
+                # (_app_window_ended).
+                left = (
+                    websocket.close_code == standalone_app.APP_WINDOW_GONE_CLOSE_CODE
+                    and websocket.protocol.close_rcvd_then_sent is True
+                )
                 # Each service is told on its own: one that fails (a
                 # thread that cannot start) costs neither the others
                 # their notice nor the connection its release below.
-                for gone_for in (
-                    self._agent_server.drop_connection_state,
-                    self._agent_server.browser_tabs.viewer_gone,
-                    self._agent_server.terminals.viewer_gone,
-                    self._server_api.remote_views.viewer_gone,
-                    self.user_browser.disconnected,
-                    self._viewer_gone,
+                for gone_for, facts in (
+                    (self._agent_server.drop_connection_state, ()),
+                    (self._agent_server.browser_tabs.viewer_gone, ()),
+                    (self._agent_server.terminals.viewer_gone, ()),
+                    (self._server_api.remote_views.viewer_gone, ()),
+                    (self.user_browser.disconnected, ()),
+                    (self._viewer_gone, (left,)),
                 ):
                     try:
-                        gone_for(conn_id)
+                        gone_for(conn_id, *facts)
                     except Exception:
                         logger.warning(
                             "Connection teardown step %s failed",
@@ -7836,6 +8163,143 @@ class RemoteAccessServer:
             await self._shut_out(websocket)
             return
         await self._printer._timed_send(websocket, json.dumps(reply))
+
+    async def _serve_sdlc(self, websocket: ServerConnection, auth: sorcar_api.Auth) -> None:
+        """Serve a team page of the SDLC app for as long as its socket stays open (``/sdlc/ws``).
+
+        The page (``singularity.sdlc.hosted``) passed the web app's
+        ``auth`` handshake.  Its calls are made as the guest whose
+        session token admitted it, else as the owner of the machine
+        (``owner@<hostname>`` in the app while the machine is signed in
+        nowhere).  Another daemon's link is nobody's page: it is closed.
+
+        Args:
+            websocket: The page's connection, past its handshake.
+            auth: What its handshake admitted it as.
+        """
+        if auth.link or auth.machine or auth.user_browser:
+            return
+        user = self._session_user(auth.token) if auth.token else users.owner_now()
+        if auth.token and not user:
+            await self._shut_out(websocket)
+            return
+        opener = functools.partial(sdlc.open_socket, user, not auth.token)
+        await self._serve_sdlc_socket(websocket, opener, auth)
+
+    async def _serve_sdlc_guest(self, websocket: ServerConnection) -> None:
+        """Serve the page of an outside tester of the SDLC app (``/sdlc/guest-ws``).
+
+        The first frame is ``{"token": "<of the tester's link>"}``.  A
+        link that works is answered ``{"ok": true}`` and the socket then
+        serves the calls the app allows a tester about the link's one
+        ticket; any other first frame, or none within
+        :data:`_SDLC_GUEST_TOKEN_WAIT` seconds, closes the socket.
+
+        Args:
+            websocket: The page's connection, which passed no handshake.
+        """
+        try:
+            first = json.loads(await asyncio.wait_for(websocket.recv(), _SDLC_GUEST_TOKEN_WAIT))
+        except (ValueError, TimeoutError, websockets.exceptions.ConnectionClosed):
+            return
+        opener = functools.partial(sdlc.open_guest_socket, first)
+        await self._serve_sdlc_socket(websocket, opener, None, '{"ok": true}')
+
+    async def _serve_sdlc_socket(
+        self,
+        websocket: ServerConnection,
+        opener: Callable[[Callable[[str], None], Callable[[], None]], int | None],
+        auth: sorcar_api.Auth | None,
+        greeting: str = "",
+    ) -> None:
+        """Answer the frames of an SDLC page until its socket closes.
+
+        A frame is ``{"id", "method", "params"}``, with the password
+        again when a password admitted the page, as every frame of the
+        web app carries it.  Each runs on a worker
+        (``singularity.sdlc.hosted.call``), several at a time, and its
+        answer and the events the app sends unasked reach the page in
+        the order they were queued (:meth:`_write_sdlc_frames`).  Such a
+        socket never joins the printer's clients.  A frame with a wrong
+        password, a password that stopped being in force and a guest's
+        session that ended shut the page out, as on ``/ws``.
+
+        Args:
+            websocket: The page's connection, admitted.
+            opener: Registers the socket with the app, given what sends
+                a text frame to the page and what ends the socket, both
+                callable from any thread; answers the number of the
+                app's connection, or None when the app does not admit
+                the socket, which is then closed.
+            auth: What the web app's handshake admitted the page as;
+                None for a tester's page, admitted by its link.
+            greeting: The frame the page is sent first, if any.
+        """
+        loop = asyncio.get_running_loop()
+        outbox: asyncio.Queue[str | None] = asyncio.Queue()
+        send = functools.partial(_queue_sdlc_frame, loop, outbox)
+        number = await loop.run_in_executor(
+            _SDLC_EXECUTOR, opener, send, functools.partial(send, None),
+        )
+        if number is None:
+            return
+        if greeting:
+            outbox.put_nowait(greeting)
+        conn_state: dict[str, Any] = {}
+        password_watch: asyncio.Task[None] | None = None
+        if auth is not None:
+            conn_state.update(password=auth.password, token=auth.token)
+        if auth is not None and auth.kind == "remote":
+            self._password_sessions[websocket] = conn_state
+            password_watch = asyncio.create_task(self._watch_password_session(websocket))
+        writer = asyncio.create_task(self._write_sdlc_frames(websocket, outbox))
+        try:
+            async for message in websocket:
+                try:
+                    frame = json.loads(message)
+                except ValueError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                if auth is not None and not (
+                    self._frame_password_accepted(frame, auth.kind, conn_state)
+                    and (not auth.token or self._session_user(auth.token))
+                ):
+                    await self._shut_out(websocket)
+                    break
+                loop.run_in_executor(_SDLC_EXECUTOR, sdlc.call, number, frame)
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        finally:
+            writer.cancel()
+            if password_watch is not None:
+                password_watch.cancel()
+            self._password_sessions.pop(websocket, None)
+            sdlc.close_socket(number)
+
+    async def _write_sdlc_frames(
+        self, websocket: ServerConnection, outbox: asyncio.Queue[str | None],
+    ) -> None:
+        """Send an SDLC page the frames queued for it, in their order; ``None`` ends its socket.
+
+        A password session whose password is no longer in force is sent
+        nothing more (:meth:`_password_session_stale`): its watch shuts
+        it out.  A page that stopped reading is dropped by the bounded
+        send every frame goes through, which ends its handler.
+
+        Args:
+            websocket: The page's connection.
+            outbox: The frames, as the app's workers queue them.
+        """
+        while True:
+            frame = await outbox.get()
+            if frame is None:
+                await websocket.close()
+                return
+            if self._password_session_stale(websocket):
+                continue
+            if not await self._printer._timed_send(websocket, frame):
+                return
 
     def _frame_password_accepted(
         self, cmd: dict[str, Any], kind: sorcar_api.AuthKind, conn_state: dict[str, Any],
@@ -8894,14 +9358,15 @@ class RemoteAccessServer:
     async def _handle_voice_transcribe(
         self, cmd: dict[str, Any], endpoint: Any,
     ) -> None:
-        """Translate a remote-web client's post-wake speech to English.
+        """Write down a remote-web client's speech, as it was said.
 
         voice.js cannot call gpt-audio itself (the API key lives on
         this machine), so after the in-page wake-word detector hears
         "Hey Sorcar" it captures the utterance that follows and ships
         it here as ``{type: 'voiceTranscribe', audio: <base64 16kHz
-        mono s16le PCM>}``.  The audio is translated into English by
-        the KISS transcription agent (:func:`transcribe_pcm`) — which
+        mono s16le PCM>}``.  The words are written down in the language
+        they were said in, never translated, by
+        the KISS transcription agent (:func:`transcribe_command`) — which
         also reports the language that was spoken — the speaker is
         identified locally (best effort), and the client gets back
         ``{type: 'voiceSpeech', text, speaker, language, round}``, which
@@ -8911,7 +9376,7 @@ class RemoteAccessServer:
         dictation, so a cancelled dictation's late reply is refused
         instead of being taken for the next one's.  An
         empty/undecodable audio
-        payload or a failed translation replies with an empty ``text``
+        payload or a failed transcription replies with an empty ``text``
         so the page can clear its transcribing indicator.  The audio of
         the owner's utterance is kept for debugging
         (:func:`save_voice_recording`); a guest's is not.
@@ -8919,20 +9384,23 @@ class RemoteAccessServer:
         A client that prepended the wake word's own audio to the
         capture marks the message ``wakePrefixed: true``; the
         transcript must then re-confirm the wake word (the dual wake
-        check of :func:`transcribe_pcm`) or the utterance is rejected
+        check of :func:`~kiss.server.speech.transcribe_pcm`) or the
+        utterance is rejected
         with an empty ``text``.  Such a client also sends
         ``wakeSamples`` — the sample count of the prepended audio —
         so speaker identification runs on the capture alone (the
         pre-wake ring may carry another voice).  ``wakeAgreed: true``
         says both of the page's recognizers (grammar and grammar-free)
         heard the wake word; only then may a non-English transcript
-        that lost the word in translation still be accepted.  Messages
+        whose wake word is not in Latin letters still be accepted.  Messages
         without ``wakePrefixed`` (older clients) keep the lenient
         behavior.
 
-        ``dictation: true`` marks speech typed with the composer's mic,
+        ``dictation: true`` marks speech typed with a mic (the
+        composer's, the user chat's, Baby TV's red button),
         which follows no wake word: its transcript comes back whole (a
-        first word that sounds like the wake word is the user's) and
+        first word that sounds like the wake word is the user's;
+        :func:`kiss.server.dictation.transcribe_said`) and
         its speaker is not identified, since the page types the words
         for the user and names no speaker.  The page has sent such an
         utterance's audio ahead while it recorded it
@@ -8989,16 +9457,18 @@ class RemoteAccessServer:
                 else:
                     result = await self._loop.run_in_executor(
                         None,
-                        transcribe_pcm,
-                        pcm,
-                        DEFAULT_AUDIO_MODEL,
-                        expect_wake_prefix,
-                        wake_agreed,
+                        partial(
+                            transcribe_command,
+                            pcm,
+                            expect_wake_prefix=expect_wake_prefix,
+                            wake_agreed=wake_agreed,
+                            wake_samples=wake_samples,
+                        ),
                     )
                 text = result["text"]
                 language = result["language"]
             except Exception:
-                # A failed translation must still reply with empty
+                # A failed transcription must still reply with empty
                 # text so the client can clear its transcribing
                 # spinner (F4-15).
                 logger.warning(
@@ -9081,6 +9551,11 @@ class RemoteAccessServer:
     # ``chatId`` rather than let it flow into path or reply construction.
     _cmd_str = staticmethod(str_field)
 
+    def _reader(self, cmd: dict[str, Any]) -> str:
+        """Return who reads the reply to *cmd*, as ``shown_to`` is told: ``""`` for the owner."""
+        viewer = self._agent_server._sender(cmd).viewer
+        return "" if viewer.owner else viewer.user
+
     def _cmd_work_dir(self, cmd: dict[str, Any]) -> str:
         """Return the command's ``workDir``, else the daemon work dir.
 
@@ -9099,13 +9574,22 @@ class RemoteAccessServer:
         the guest's context (``ServerApi.dispatch``); one that reached
         this outside it is refused, not served as the owner.
 
+        Nor does the owner's command work in a folder of another user
+        of the machine that was not shared with the owner
+        (:func:`kiss.core.guest.another_users`): it works in the
+        daemon's work dir, so no handler lists, searches or runs git
+        there.
+
         Raises:
             kiss.core.guest.Refused: A guest's command, handled outside
                 the guest's context.
         """
         if cmd.get("isOwner") is False and not guest.active():
             raise guest.Refused(users.OWNER_ONLY)
-        return guest.work_dir(self._cmd_str(cmd, "workDir")) or self._agent_server.work_dir
+        folder = guest.work_dir(self._cmd_str(cmd, "workDir"))
+        if folder and guest.another_users(folder):
+            folder = ""
+        return folder or self._agent_server.work_dir
 
     def _resolve_tab_file(
         self,
@@ -9154,7 +9638,10 @@ class RemoteAccessServer:
                 nor where a link in it leads.  A candidate the guest
                 may not read (a pending worktree, the repository of a
                 removed one) is passed over instead: it is not what
-                was asked for.
+                was asked for.  So is, for anybody, a candidate the
+                doors may not show them
+                (:func:`kiss.core.guest.browsable`): the path is
+                answered as one that names no file.
         """
         try:
             path = Path(_expand_user(raw_path))
@@ -9177,8 +9664,10 @@ class RemoteAccessServer:
                     candidates.append(Path(wt_dir) / path)
             for candidate in candidates:
                 resolved = candidate.resolve()
-                if not guest.readable(str(resolved), work_dir) and (
-                    resolved.is_file() or (not file_only and resolved.is_dir())
+                if (
+                    not guest.readable(str(resolved), work_dir)
+                    and guest.browsable(str(resolved))
+                    and (resolved.is_file() or (not file_only and resolved.is_dir()))
                 ):
                     return resolved
         except (OSError, ValueError) as exc:
@@ -9242,7 +9731,7 @@ class RemoteAccessServer:
             if merged is False:
                 return None
             path = remap_vanished_worktree(path)
-            if inside_kiss_worktree(path) or not path.is_file():
+            if inside_kiss_worktree(path) or not guest.browsable(str(path)) or not path.is_file():
                 return None
             if merged and GitWorktreeOps.is_ignored(path.parent, path):
                 return None
@@ -9273,21 +9762,33 @@ class RemoteAccessServer:
             {"type": "fileContent", "path": ..., "name": ..., "tabId": ...,
              "binary": true, "mime": "application/pdf" | "image/...",
              "size": <bytes>, "base64": <bytes>}   # PDF / image viewer
+            {"type": "fileContent", "path": ..., "name": ..., "tabId": ...,
+             "binary": true, "mime": "video/..." | "audio/...",
+             "size": <bytes>, "url": "/file/<token>/<name>"}   # player
             {"type": "fileContent", "path": ..., "name": ...,
              "tabId": ..., "error": <message>}  # on failure
             {"type": "fileContent", "path": <resolved abs path>,
              "name": <basename>, "tabId": ..., "error": <message>,
-             "unsupported": true}   # a file no tab can show
+             "unsupported": true, "size": <bytes>, "mime": <type or "">,
+             "url": "/file/<token>/<name>",
+             "tooLarge": true (past its cap)}   # content no tab can show
 
         A PDF or image (``_INLINE_BINARY_MIMES``, up to
         ``_OPEN_BINARY_MAX_BYTES``) is served base64-encoded so the
         client can show it in a viewer tab instead of refusing it as a
         binary file.
 
-        Any other binary file (NUL byte in the first 8 KiB) is one no
-        tab can show, whatever its size: its ``error`` reply is flagged
-        ``unsupported`` and names the resolved file, so the client can
-        have it opened by the machine's default application
+        A video or a sound file (``video/*``, ``audio/*``) carries none
+        of its bytes: its ``url`` is a ``/file/`` link
+        (:meth:`_file_link`) the client's player streams it from.
+
+        Any other binary file (NUL byte in the first 8 KiB), and any
+        file past its cap, is one whose content no tab can show: its
+        ``error`` reply is flagged ``unsupported``, names the resolved
+        file and says its size and type, and its ``url`` (with
+        ``?download=1``) downloads it,
+        so the client can show what it is in a tab, offer the download,
+        and have it opened by the machine's default application
         (:meth:`_handle_open_with_default_app`) or ask for its bytes.
         A command flagged ``download`` asks for those: the bytes of any
         regular file up to ``_OPEN_BINARY_MAX_BYTES``, in the binary
@@ -9389,18 +9890,43 @@ class RemoteAccessServer:
                 preview = not download and path.suffix.lower() in _PREVIEW_SUFFIXES
                 cap = _OPEN_BINARY_MAX_BYTES if mime else _OPEN_FILE_MAX_BYTES
                 with _open_regular_file(path, work_dir) as f:
-                    data = f.read() if preview else f.read(cap + 1)
+                    size = os.fstat(f.fileno()).st_size
+                    # A video or a sound file: the client plays it from a
+                    # /file/ link, so only its head is read.  Only a
+                    # binary one is: a playlist or lyrics named like a
+                    # sound file is text, and opens as text.
+                    stream = "" if download else _stream_mime(path)
+                    data = f.read(8192) if stream else b""
+                    if b"\0" not in data:
+                        stream = ""
+                        data += f.read() if preview else f.read(cap + 1 - len(data))
+                if stream:
+                    reply["path"] = str(path)
+                    reply["name"] = path.name
+                    reply["binary"] = True
+                    reply["mime"] = stream
+                    reply["size"] = size
+                    reply.update(self._file_link(cmd, path, work_dir, size))
+                    return reply
                 binary = not mime and b"\0" in data[:8192]
-                if binary:
-                    # No tab can show it, small or large: the reply
-                    # names the resolved file, which the client has
-                    # opened outside the page.
+                oversize = len(data) > cap
+                if (binary or (oversize and not preview)) and not download:
+                    # No tab can show its content (a binary file of any
+                    # size, a file past its cap): the reply names the
+                    # resolved file and says what it is, and the client
+                    # shows that in a tab, with the file's download
+                    # link and, on this machine, an open in its default
+                    # application.
                     reply["unsupported"] = True
                     reply["path"] = str(path)
                     reply["name"] = path.name
-                oversize = len(data) > cap
+                    reply["size"] = size
+                    reply["mime"] = mimetypes.guess_type(path.name, strict=False)[0] or ""
+                    reply.update(self._file_link(cmd, path, work_dir, size))
                 if oversize and not preview:
                     reply["error"] = f"File too large to display: {raw_path}"
+                    if not download:
+                        reply["tooLarge"] = True
                     return reply
                 if mime:
                     # A PDF or an image: the client shows the bytes in
@@ -9451,6 +9977,29 @@ class RemoteAccessServer:
 
         reply = await asyncio.to_thread(_read_file)
         await self._reply_direct(endpoint, reply, "openFile")
+
+    def _file_link(
+        self, cmd: dict[str, Any], path: Path, work_dir: str, size: int,
+    ) -> dict[str, Any]:
+        """Issue an ``openFile`` reply's ``/file/`` link to *path* (:mod:`kiss.server.file_links`).
+
+        Args:
+            cmd: The ``openFile`` command: the link is its sender's
+                (:meth:`_open_linked_file`).
+            path: The resolved file ``openFile`` found the requester may read.
+            work_dir: The work folder of a guest's command; the owner's is ``""``.
+            size: The file's size.
+
+        Returns:
+            The reply's fields for it: the link's address as ``url`` and,
+            for a file too big for the link to answer whole
+            (:data:`_FILE_LINK_WHOLE_MAX_BYTES`), ``noDownload``.
+        """
+        token = self._file_links.issue(path, work_dir, _sender_stamps(cmd))
+        link: dict[str, Any] = {"url": f"/file/{token}/{quote(path.name)}"}
+        if size > _FILE_LINK_WHOLE_MAX_BYTES:
+            link["noDownload"] = True
+        return link
 
     def _written_for_guest(self, path: Path, data: bytes, work_dir: str) -> bool:
         """Write *data* to the file *path* for a guest of the machine; whether it was one's save.
@@ -9939,6 +10488,7 @@ class RemoteAccessServer:
             "truncated": False,
         }
         viewer = self._agent_server._sender(cmd).viewer
+        reader = self._reader(cmd)
 
         def _load_tasks() -> tuple[list[dict[str, Any]], bool]:
             if task_id_filter.strip():
@@ -9962,21 +10512,30 @@ class RemoteAccessServer:
             budget = _SHARE_TASKS_MAX_REPLY_BYTES
             for row in reversed(rows):
                 task_id = str(row.get("task_id") or "")
-                entry = {
+                # A message in a transcript names who typed it to who
+                # sees that user (``shown_to``), as a replay does.
+                entry = shown_to(reader, {
                     "task": row.get("task", ""),
                     "task_id": task_id,
                     # The settings event lets the export's synthesized
                     # task panels carry the same settings info the live
                     # panel shows (see shareTaskPanel in media/main.js).
+                    # While the task runs its row is behind it (the
+                    # events table is written asynchronously): the
+                    # printer's live recording is its transcript, as it
+                    # is of a sub-agent (_share_subagent_entries).  The
+                    # page fills from these events what its screen has
+                    # not loaded of the task.
                     "events": with_synthesized_events(
-                        cast("list[dict[str, Any]]", row.get("events") or []),
+                        peek(task_id)
+                        or cast("list[dict[str, Any]]", row.get("events") or []),
                         row,
                     ),
                     # The row's tokens / cost / steps / start and end
                     # times: the Tokens, Cost, Steps and Time rows of
                     # the saved page's task info (taskPanelInfoHTML).
                     "metrics": task_metrics_from_session(row),
-                }
+                })
                 budget -= len(json.dumps(entry))  # ASCII: length == byte size
                 if budget < 0:
                     truncated = True
@@ -9993,7 +10552,7 @@ class RemoteAccessServer:
                     truncated = True
                     break
                 budget -= sub_bytes
-                entry["subagents"] = subs
+                entry["subagents"] = [shown_to(reader, sub) for sub in subs]
                 entries.append(entry)
             entries.reverse()
             return entries, truncated
@@ -10156,8 +10715,13 @@ class RemoteAccessServer:
             "token": self._cmd_str(cmd, "token"),
         }
         try:
-            reply["events"] = await asyncio.to_thread(
+            events = await asyncio.to_thread(
                 self._agent_server.task_events_piece, task_id, seg, upto,
+            )
+            # A message in the piece names who typed it to who sees
+            # that user, as in the replay that the piece was left out of.
+            reply = await asyncio.to_thread(
+                shown_to, self._reader(cmd), {**reply, "events": events},
             )
         except Exception as exc:
             logger.warning("getTaskEvents: load failed", exc_info=True)
@@ -10555,7 +11119,11 @@ class RemoteAccessServer:
 
         Handles the ``fsAction`` command the remote Explorer view sends
         for New File..., New Folder..., Rename..., Delete, Paste (copy
-        / move), Find in Folder... and Compare Selected; see
+        / move), Find in Folder... and Compare Selected, and for each
+        file of the viewer's computer dropped on one of its folders
+        (``upload``: ``data`` is the file's bytes in base64, at most
+        :data:`_OPEN_BINARY_MAX_BYTES` of them once decoded, the most
+        a download carries); see
         :func:`kiss.server.fs_actions.fs_action`.  ``path`` (and
         ``dest`` for ``copy`` / ``move`` / ``compare``) must name
         existing entries; ``rename``'s ``dest`` is the new path.  Paths
@@ -10572,7 +11140,7 @@ class RemoteAccessServer:
         Args:
             cmd: The parsed ``fsAction`` command (``action``, ``path``,
                 optional ``dest``, ``name``, ``query``, ``overwrite``,
-                ``workDir``, ``tabId``, ``token``).
+                ``data``, ``workDir``, ``tabId``, ``token``).
             endpoint: The requesting WSS connection.
         """
         from kiss.server.fs_actions import FS_ACTIONS, fs_action
@@ -10630,6 +11198,23 @@ class RemoteAccessServer:
                         return {
                             "error": f"Not inside the workspace: {raw_dest}",
                         }
+                data = b""
+                if action == "upload":
+                    raw_data = cmd.get("data")
+                    try:
+                        if not isinstance(raw_data, str):
+                            raise ValueError("no text")
+                        # Strict: a character outside the alphabet is a damaged
+                        # file, not one to write with the bytes it leaves.
+                        data = base64.b64decode(raw_data, validate=True)
+                    except ValueError:  # binascii.Error, or a character beyond ASCII
+                        return {"error": "upload failed: the data is not base64"}
+                    if len(data) > _OPEN_BINARY_MAX_BYTES:
+                        limit = _OPEN_BINARY_MAX_BYTES // (1024 * 1024)
+                        return {
+                            "error": f"File too large to upload: {self._cmd_str(cmd, 'name')}"
+                            f" (the limit is {limit} MB)",
+                        }
                 # The checks above and the action are two steps: the
                 # action is given the workspace too, so a folder an
                 # external writer swaps for a link in between is
@@ -10642,6 +11227,7 @@ class RemoteAccessServer:
                     query=self._cmd_str(cmd, "query"),
                     overwrite=cmd.get("overwrite") is True,
                     root=work_dir,
+                    data=data,
                 )
                 result.setdefault("path", path)
                 return result
@@ -10692,18 +11278,20 @@ class RemoteAccessServer:
         """Send a client the task update for the task its tab shows.
 
         Handles the ``getTaskUpdate`` command polled by ``media/main.js``
-        for the top of the task-info panel's Task Info section, which shows
+        for the top of the chat's Task Info line, which shows
         the :mod:`~kiss.agents.seas.eta.eta_sea` agent's short answer
         to what the task RUNNING in the tab (:meth:`_tab_task_state`)
         has done so far, never a file the task left on disk.
-        :class:`TaskUpdateRunner` owns the updates: this poll makes it
+        :class:`~kiss.server.task_update.TaskUpdateRunner` owns the updates: this poll makes it
         run the agent when the tab's task has no update yet (so from
         the task's start), when the update is
         :data:`~kiss.server.task_update.UPDATE_INTERVAL_S` old, or when
         the poll carries ``refresh: true`` (the panel's refresh button);
         the reply reflects the state right after that decision, so a
-        task's first poll and a refresh answer ``running: true`` at once
-        and the answer itself arrives with a later poll.
+        poll that starts a run answers ``running: true`` at once and
+        the answer itself arrives with a later poll, while a poll that
+        finds the update the daemon's own sweep had run
+        (:meth:`_sweep_task_estimates`) carries the answer at once.
 
         The reply is sent directly to the requesting *endpoint* — never
         broadcast — with the shape::
@@ -10795,20 +11383,19 @@ class RemoteAccessServer:
                 # more.  The panel is told the update its task has, if
                 # any; a run that ended without a row has none.
                 update = (
-                    await asyncio.to_thread(self._task_updates.kept, task_id) if named else None
+                    await asyncio.to_thread(agent_server.task_updates.kept, task_id)
+                    if named else None
                 )
             elif named and not await asyncio.to_thread(task_end_ms, task_id):
                 # The update is part of the task: its agent runs for the
                 # user the task runs for (a guest's in that guest's
                 # context, whoever asks), and only who may send the task
                 # a message has it run ahead of its time.
-                runner = agent_server._tab_viewer(state.tab_id)
-                ctx = None if runner.owner else user_store.context(runner.user)
                 force = force and not await asyncio.to_thread(
                     agent_server._drive_refusal, agent_server._sender(cmd), tab_id, state,
                 )
                 update = await asyncio.to_thread(
-                    user_context.run_in, ctx, self._task_updates.poll, task_id, agent, force,
+                    self._poll_task_update, state.tab_id, task_id, agent, force,
                 )
             else:
                 # The task has no row yet, or the row named is finished: a
@@ -10823,6 +11410,46 @@ class RemoteAccessServer:
                     reply["unchanged"] = True
                     del reply["content"]
         await self._reply_direct(endpoint, reply, "getTaskUpdate")
+
+    def _poll_task_update(
+        self, tab_id: str, task_id: str, agent: Any, force: bool = False,
+    ) -> TaskUpdate:
+        """Poll as the user running the task, whether or not a panel is open."""
+        runner = self._agent_server._tab_viewer(tab_id)
+        ctx = None if runner.owner else user_store.context(runner.user)
+        with user_context.use(ctx):
+            return self._agent_server.task_updates.poll(task_id, agent, force)
+
+    async def _task_eta_sweep_loop(self) -> None:
+        """Run :meth:`_sweep_task_estimates` every :data:`_TASK_ETA_SWEEP_S` seconds."""
+        while True:
+            await asyncio.sleep(_TASK_ETA_SWEEP_S)
+            try:
+                await asyncio.to_thread(self._sweep_task_estimates)
+            except Exception:
+                logger.warning("Task estimate sweep failed", exc_info=True)
+
+    def _sweep_task_estimates(self) -> None:
+        """Poll this server's top-level tasks. Only the shared runner starts due updates."""
+        from kiss.agents.sorcar.sorcar_agent import _persisted_task_id
+
+        for state in agent_state.snapshot():
+            agent = state.agent
+            if (
+                state.admitted_by is not self._agent_server._admission
+                or state.is_subagent
+                or not state.is_task_active
+                or state.followup_queue_closed
+                or agent is None
+                or is_side_channel(agent)
+            ):
+                continue
+            # As in getTaskUpdate, a reused tab may still name its previous
+            # task until the new one has a history row of its own.
+            task_id = _persisted_task_id(agent)
+            if not task_id or state.task_id != task_id or task_end_ms(task_id):
+                continue
+            self._poll_task_update(state.tab_id, task_id, agent)
 
     def _active_tabs_holding_runs(self, hold: object) -> list[str]:
         """Return the tasks in flight; with none, admit no new one for *hold* seconds.
@@ -10867,17 +11494,24 @@ class RemoteAccessServer:
              "tabs": ["<tabId>(task=<task_id>)", ...],
              "restartPendingFile": "<path>"}
 
-        Inactive tabs are filtered out; ``count`` is the length of the
-        ``tabs`` list, matching the format emitted by the signal-
-        handler log line above.  ``restartPendingFile`` is where an
-        installer that defers its restart records it, for
+        Inactive tabs are filtered out; ``tabs`` has the format emitted
+        by the signal-handler log line above.  ``restartPendingFile``
+        is where an installer that defers its restart records it, for
         :meth:`_deferred_restart_loop` to finish once the tasks are
         done; an installer that gets none from an older daemon tells
         the user to re-run it instead.
 
-        The owner and the programs of this machine are told every task
-        that runs here, whoever it runs for: a restart ends them all.  A
-        guest is told the tasks that guest may follow, and nothing
+        ``tabs`` names the running tasks the asker may follow
+        (``access.may_follow``): their own and those shared with them.
+        For the owner and the programs of this machine ``count`` is
+        every task that runs here, whoever it runs for, since a restart
+        ends them all: a task of another user that was not shared with
+        the owner is one more in ``count`` and has no entry in
+        ``tabs`` (no tab, no task id).  With one user the two agree,
+        and the answer is made here, without the history: only a
+        machine that has or had guests, with a task in flight, asks
+        which of them the owner may follow.  A guest's ``count`` is the
+        length of the guest's ``tabs``, and a guest is told nothing
         about the machine's restart.
 
         Args:
@@ -10889,13 +11523,16 @@ class RemoteAccessServer:
         """
         if user_context.current() is None:
             active_tabs = self._active_tabs_holding_runs(hold)
-            pending = str(self._restart_pending_path())
+            count, pending = len(active_tabs), str(self._restart_pending_path())
+            if active_tabs and access.viewer_of({}).others:
+                followed = await asyncio.to_thread(self._agent_server._active_tabs)
+                active_tabs = [tab for tab in active_tabs if tab in followed]
         else:
             active_tabs = await asyncio.to_thread(self._agent_server._active_tabs)
-            pending = ""
+            count, pending = len(active_tabs), ""
         await self._reply_direct(endpoint, {
             "type": "activeTasksResponse",
-            "count": len(active_tabs),
+            "count": count,
             "tabs": active_tabs,
             "restartPendingFile": pending,
         }, "activeTasksQuery")
@@ -11934,6 +12571,12 @@ class RemoteAccessServer:
             # server that stamps one marked the sender with.
             if stamp in cmd:
                 run_cmd[stamp] = cmd[stamp]
+        # The budget the user set in the tab's Task Info is the last word
+        # on what the task may spend: marked as theirs, no project,
+        # setting, SEA or cap replaces it (``run_config.user_budget``).
+        budget = valid_budget(cmd.get("maxBudget"))
+        if budget is not None:
+            set_user_budget(run_cmd, budget)
         # The tab is shown running from here on, unless the prompt is not
         # its sender's to send where it goes (a chat shared read-only):
         # ``_cmd_run`` then gives it back, and nothing was announced.
@@ -13605,13 +14248,16 @@ class RemoteAccessServer:
         once the printer, the agent server and the API are there.
         """
 
-    def _viewer_gone(self, conn_id: str) -> None:
+    def _viewer_gone(self, conn_id: str, left: bool) -> None:
         """Forget the closed connection *conn_id* in what this daemon runs between its users.
 
         One user has nobody to talk to: nothing is kept of a connection here.
 
         Args:
             conn_id: The id of the connection that closed.
+            left: Whether the browser said, as it closed the connection,
+                that its page is going away: closed, loaded anew, or
+                gone to another address.
         """
 
     def _start_user_services(self) -> None:
@@ -13708,9 +14354,10 @@ class RemoteAccessServer:
     def _page_closed(self, conn_id: str) -> None:
         """Note that the page of the connection *conn_id* is gone (:meth:`_page_opened`)."""
 
-    def _guest_connected(self, conn_id: str, user: str) -> None:
+    def _guest_connected(self, conn_id: str, user: str, token: str) -> None:
         """Note that the connection *conn_id* of the guest *user* is being served.
 
+        *token* is the digest of the session token that admitted it.
         For a subclass that serves guests: this daemon admits none.
         Must not wait: the connection's handler calls it on the event loop.
         An error ends the connection, and :meth:`_guest_disconnected`
@@ -13797,6 +14444,8 @@ class RemoteAccessServer:
             # caller stops the tasks they started before it seals the
             # stores they write (:meth:`_shutdown_children`).
             await asyncio.to_thread(self._services.stop)
+            if connect_hosted is not None:
+                connect_hosted.stop()
             await asyncio.to_thread(self._stop_sea_command_watcher)
             if not self._listened:
                 await asyncio.to_thread(self._stop_guest_services)
@@ -13832,13 +14481,14 @@ class RemoteAccessServer:
         # leave them running in an embedder that caught the error).
         for task in (
             self._machine_inbox_task, self._watchdog_task, self._version_check_task,
-            self._machines_watch_task, self._user_settings_watch_task,
-            self._deferred_restart_task,
+            self._task_eta_sweep_task, self._machines_watch_task,
+            self._user_settings_watch_task, self._deferred_restart_task,
         ):
             if task is not None:
                 task.cancel()
         self._machine_inbox_task = self._watchdog_task = None
         self._version_check_task = self._machines_watch_task = None
+        self._task_eta_sweep_task = None
         self._user_settings_watch_task = self._deferred_restart_task = None
         self._close_ws_listeners()
         self._ws_server = None
@@ -14176,6 +14826,15 @@ class RemoteAccessServer:
         # The services.d helpers find this daemon through the endpoint
         # file, so they start now, not after the tunnel wait below.
         self._services.start()
+        # The SDLC app (singularity.sdlc) carries on the builds, deploys
+        # and health watches the last daemon was stopped in.  A machine
+        # that never used the app has no store and loads none of it.
+        if sdlc is not None:
+            asyncio.get_running_loop().run_in_executor(_SDLC_EXECUTOR, sdlc.resume)
+        # The owner's connectors follow the accounts the owner has at KISS
+        # Connect (singularity.connect.hosted_client) while this daemon runs.
+        if connect_hosted is not None:
+            connect_hosted.start()
         # A machine that adds this one over ssh finds the endpoint file
         # from here on, so its request must be answered from here on
         # too, not after the tunnel wait below (cancelled with the
@@ -14306,6 +14965,7 @@ class RemoteAccessServer:
         self._version_check_task = asyncio.create_task(
             self._version_check_loop(),
         )
+        self._task_eta_sweep_task = asyncio.create_task(self._task_eta_sweep_loop())
         self._machines_watch_task = asyncio.create_task(
             self._machines_registry_watch(),
         )
@@ -15099,6 +15759,8 @@ class RemoteAccessServer:
         self._server_api.remote_views.close_all()
         self._server_api.signin.shutdown()
         self._services.stop()
+        if connect_hosted is not None:
+            connect_hosted.stop()
         talk_player.shutdown()
         self._stop_sea_command_watcher()
         self._agent_server._file_index.stop()
@@ -15237,6 +15899,8 @@ class RemoteAccessServer:
             self._tls_refresh_task = None
             await _cancel_task(self._version_check_task)
             self._version_check_task = None
+            await _cancel_task(self._task_eta_sweep_task)
+            self._task_eta_sweep_task = None
             await _cancel_task(self._machines_watch_task)
             self._machines_watch_task = None
             await _cancel_task(self._user_settings_watch_task)

@@ -129,7 +129,7 @@ BROWSER_TOOL_NAMES: frozenset[str] = frozenset({
     "go_to_url", "click", "type_text", "press_key", "scroll", "screenshot",
     "get_page_content", "evaluate_script", "list_console_messages",
     "list_network_requests", "wait_for", "attach_to_chrome", "use_my_chrome",
-    "show_browser", "close_browser",
+    "open_in_user_browser", "show_browser", "close_browser",
 })
 """Names of the tools :meth:`WebUseTool.get_tools` returns."""
 
@@ -3708,19 +3708,34 @@ class SorcarAgent(RelentlessAgent):
         files go to the ``attachments`` folder of the task's scratch dir
         on this machine, where the channel tools run.
 
+        A file dragged in from the Explorer is a copy of a file on this
+        machine (``Attachment.path``): its saved path is followed by
+        ``(a copy of <path>)``, and the note says that a request about
+        it is about that file, so "fix this file" edits the original.
+        The path is only repeated, never read.
+
         Args:
             attachments: The files the user attached.
 
         Returns:
-            A sentence listing the saved paths, for the model's prompt.
+            The sentences listing the saved paths, for the model's prompt.
         """
         folder = Path(self._host_scratch_dir()) / "attachments"
         paths = save_attachments(attachments, folder)
-        listed = ", ".join(p.as_posix() for p in paths)
-        return (
+        listed = ", ".join(
+            f"{saved.as_posix()} (a copy of {att.path})" if att.path else saved.as_posix()
+            for saved, att in zip(paths, attachments)
+        )
+        note = (
             f"The attached files are saved at: {listed}. Pass these paths to any "
             f"tool that needs a file, such as sending an attachment."
         )
+        if any(att.path for att in attachments):
+            note += (
+                " A request about a file marked as a copy is about the original"
+                " file at the path it names, not about the copy."
+            )
+        return note
 
     def _block_finish_when_user_message_pending(
         self, name: str, args: dict[str, Any],

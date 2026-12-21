@@ -2,17 +2,34 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""The fast path of the composer's mic (``media/voice.js``, "Dictation").
+"""How speech becomes text for the pages: the two ways in, and the head start of the composer's mic.
+
+Every voice input of the product is written down by one transcription,
+:func:`kiss.server.speech.transcribe_pcm`: the words in the language and
+the script they were said in, never translated.  It is asked in one of
+two ways:
+
+- :func:`transcribe_said` is for speech that follows no wake word: the
+  composer's mic (``media/voice.js``, "Dictation") and the user chat's,
+  the call Scribe of the user chat, the red button of Baby TV, the notes
+  of an SDLC meeting, the captions and the typed words of an Office
+  slide show.  gpt-transcribe hears the recording meanwhile and tells
+  speech from noise: a recording it makes out no words in holds none.
+- :func:`transcribe_command` is for a command spoken after the wake
+  word, whose transcript also confirms the wake.  For a user who listed
+  English among their languages, gpt-transcribe hears it as well; when
+  it has answered by the time the audio model has, English of four
+  words or more, or of the very words the audio model wrote, makes a
+  command that is written in Latin letters English.
 
 The mic below the text box types what the user says.  Its audio used to
 reach the daemon only when the utterance was over, two seconds after the
-last word, and one gpt-audio request
-(:func:`kiss.server.speech.transcribe_pcm`) then took another 1.2 s
-(median; 2 s at the 90th percentile, and three of 460 requests took 8,
-63 and 120 s).  This module removes the second wait and shows the words
-during the first:
+last word, and the transcription then took its own time on top (1.2 s at
+the median for gpt-audio, 2 s at the 90th percentile, and three of 460
+requests took 8, 63 and 120 s).  The rest of this module spends the
+first wait on the second and shows the words meanwhile:
 
-- The page now also sends the audio of an utterance WHILE it is recorded
+- The page also sends the audio of an utterance WHILE it is recorded
   (``voiceStream``).  :class:`Utterance` collects it and tells, block by
   block, how much of it
   :func:`~kiss.server.speech.trim_trailing_silence` would keep if the
@@ -22,36 +39,33 @@ during the first:
   bytes; otherwise the utterance is transcribed when it arrives, as
   before.  Where an utterance ends is still the page's decision and has
   not changed.
-- :func:`transcribe` asks gpt-transcribe first and keeps the gpt-audio
-  request for speech that is not English, which gpt-audio translates,
-  and for a sentence that may name the product, which gpt-audio is told
-  how to write.
 - :class:`LivePreview` passes the audio on to a gpt-live-transcribe
   session and reports the words it has made out so far
   (``voicePartial``), which the page shows dimmed until the transcript
   replaces them.  Nothing of the transcript depends on it.
 
-Measured on 2026-11-27 over 266 English clips (read and conversational
-speech, Indian and other accents, developer sentences, one-to-five-word
-commands; each system run two to four times): word error rate 5.7 to
-6.2 % for gpt-audio, 4.1 to 4.3 % for gpt-transcribe (paired bootstrap
-95 % interval of the difference: -3.5 to -0.8 points), 5.3 % for
-gpt-live-transcribe (6.0 % against 1.3 % on Indian accents, hence
-preview only).  A gpt-transcribe request took 0.7 s (median; 1.1 s at
-the 90th percentile, 3.3 s at worst).  Of 55 recordings of keyboards,
-coughs and other room noise gpt-audio "transcribed" 55, gpt-transcribe
-none.  gpt-transcribe named the language of all 266 English clips
-``en`` and of 131 to 133 of 134 foreign ones something else.
+gpt-transcribe wrote the mic's English until 2026-12-20: it was asked
+first and its English taken as it was, any other speech went to the
+audio model for an English translation.  Over 266 English clips
+(2026-11-27; read and conversational speech, Indian and other accents,
+developer sentences, one-to-five-word commands) its word error rate was
+4.1 to 4.3 % against gpt-audio's 5.7 to 6.2 %, and a request took 0.7 s
+at the median (1.1 s at the 90th percentile, 3.3 s at worst).  But it
+hears quiet or noisy Hindi and Bengali as English words ("a folder e
+shob file dekhao" for "এই ফোল্ডারের সব ফাইল দেখাও"), and the product
+now writes every language down as it is said, which is the audio
+model's work.
 
-The product's name is the one thing gpt-audio writes better.  In 18
-recordings of sentences that say it (four synthetic voices and the
-user's own, each transcribed twice) gpt-audio wrote "Sorcar" 34 times
-of 36, gpt-transcribe 22 times with the keyword and never without, and
-no wording of the context or the keywords brought it past 30 without
-turning "soccer" into "Sorcar" elsewhere.  Every one of its other
-spellings is one :data:`_NAME_RE` matches, as are 2 of the 269 English
-transcripts above (the two that say the name) and none of their
-reference texts.
+What gpt-transcribe is still asked is what the audio models cannot
+tell.  Of 55 recordings of keyboards, coughs and other room noise
+gpt-audio "transcribed" 55 and gpt-transcribe none (2026-11-27).  Of
+six more (2026-12-20) gpt-audio wrote words of its own for five ("I
+think we should meet at 3 p.m. tomorrow.") and gemini-4-hydrogen-low
+"en" for all six; gpt-transcribe made out no words in any of them, and
+some in every one of 85 recordings of English, Hindi and Bengali
+speech, down to speech under noise as loud as itself.  It named the
+language of all 266 English clips ``en`` and of 131 to 133 of 134
+foreign ones something else.
 """
 
 from __future__ import annotations
@@ -63,8 +77,8 @@ import contextlib
 import functools
 import json
 import logging
-import os
 import re
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -73,15 +87,17 @@ import numpy as np
 import websockets
 
 from kiss.core import config as config_module
+from kiss.core import model_access
 from kiss.core.models.model import import_provider_module
+from kiss.server import language_id
 from kiss.server.speech import (
     BLOCK_SIZE,
-    DEFAULT_AUDIO_MODEL,
     SAMPLE_RATE,
     SPEECH_RMS_THRESHOLD,
     TRAILING_SILENCE_KEEP_SECONDS,
     block_rms,
     pcm_to_wav_bytes,
+    strip_leading_wake_word,
     transcribe_pcm,
     trim_trailing_silence,
 )
@@ -98,22 +114,35 @@ PREVIEW_MODEL = "gpt-live-transcribe"
 #: misheard two short commands ("Rebaison Maine", "Restart the demon").
 DICTATION_CONTEXT = "The speaker dictates a request to a software coding assistant."
 DICTATION_KEYWORDS = ["Sorcar"]
-#: The product's name as gpt-transcribe writes it: "Sorcar" when it takes
-#: the keyword, else "Sorcer", "Sorcerer", "Sarkar", "Sorker", "Zorka"
-#: or "Sircar", and "KISS or car" for the full name.
-_NAME_RE = re.compile(r"[sz][aeiou]r+[ck]|\bkiss or ?[ck]", re.IGNORECASE)
-#: Bound of one gpt-transcribe request.  A request that fails or runs
-#: into it is not retried: gpt-audio is asked instead.
+#: A word of a transcript, punctuation apart.
+_WORD_RE = re.compile(r"\w+")
+#: The fewest words gpt-transcribe must hear as English for a command
+#: in Latin letters to be English whichever words the audio model wrote
+#: (:func:`transcribe_command`).  Of 430 clips of English, Hindi and
+#: Bengali (2026-12-18) gpt-transcribe heard 159 as English in four
+#: words or more, all of them English; of the 41 it heard as English in
+#: one to three, 7 were Hindi or Bengali ("Obose.", "Hummel.").
+FAST_PATH_WORDS = 4
+#: How long gpt-transcribe's answer is waited for from the moment it is
+#: asked, its turn among the requests included, and how long its
+#: request may stand still.  An answer that has not come by then
+#: decides nothing, like a request that fails; it is not asked again.
 TRANSCRIBE_TIMEOUT_SECONDS = 15.0
-#: How many requests for transcripts are under way at once, of all the
-#: pages together; more wait their turn, and one that is given up
-#: before its turn is not made.  An API that does not answer keeps each
-#: for up to two minutes (gpt-audio's two attempts), utterance after
-#: utterance: on these few threads of their own they hold up nothing
-#: else of the daemon.
+#: How many transcriptions of the composer's mic are under way at once,
+#: of all the pages together; more wait their turn, and one that is
+#: given up before its turn is not made.  An API that does not answer
+#: keeps each for up to two minutes (gpt-audio's two attempts),
+#: utterance after utterance: on these few threads of their own they
+#: hold up nothing else of the daemon.
 MAX_REQUESTS = 4
 _REQUESTS = concurrent.futures.ThreadPoolExecutor(
     MAX_REQUESTS, thread_name_prefix="kiss-dictation",
+)
+#: The threads of gpt-transcribe's requests, which are made beside the
+#: audio model's: of their own, so that none waits for its turn behind
+#: a transcription that waits for it.
+_HEARD = concurrent.futures.ThreadPoolExecutor(
+    MAX_REQUESTS, thread_name_prefix="kiss-dictation-heard",
 )
 #: The sample rate a realtime transcription session takes PCM at (it
 #: refuses the 16 kHz the page records).
@@ -141,10 +170,14 @@ def _openai_endpoint() -> tuple[str, str]:
     """Return the base URL and the key of the OpenAI API.
 
     ``OPENAI_BASE_URL`` redirects the requests of this module, as it
-    does those of :func:`kiss.server.speech.transcribe_pcm`.
+    does those of :func:`kiss.server.speech.transcribe_pcm`.  The key is
+    the one whoever is current may use
+    (:func:`kiss.core.model_access.environment_key`), and the redirect
+    holds for the machine's key alone
+    (:func:`kiss.core.model_access.environment_redirect`).
     """
-    base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
-    api_key = os.environ.get("OPENAI_API_KEY", "")
+    base_url = model_access.environment_redirect("openai", "OPENAI_BASE_URL")
+    api_key = model_access.environment_key("OPENAI_API_KEY")
     return (
         base_url or "https://api.openai.com/v1",
         api_key or config_module.DEFAULT_CONFIG.OPENAI_API_KEY,
@@ -152,17 +185,32 @@ def _openai_endpoint() -> tuple[str, str]:
 
 
 def _is_latin(text: str) -> bool:
-    """Return whether every letter of *text* is a Latin one."""
+    """Return whether every letter of *text* is a Latin one.
+
+    Latin is a code point below U+0250 (ASCII, Latin-1 and Latin
+    Extended).
+    """
     return all(ord(char) < 0x250 for char in text if char.isalpha())
+
+
+def _is_mostly_latin(text: str) -> bool:
+    """Return whether most words of *text*, :data:`FAST_PATH_WORDS` or more, are Latin."""
+    words = text.split()
+    latin = sum(any(map(str.isalpha, word)) and _is_latin(word) for word in words)
+    return latin >= FAST_PATH_WORDS and 2 * latin > len(words)
 
 
 def transcribe_english(pcm: bytes) -> dict[str, Any] | None:
     """Transcribe an utterance with gpt-transcribe, if it is English.
 
     gpt-transcribe writes speech down in the language it is spoken in
-    and names that language.  Its text is the transcript only when it
-    names English alone and the text is in Latin script: a two-word
-    Hindi phrase came back in Devanagari under the label ``en``.
+    and names that language.  The speech is English only when it names
+    English alone and the text is in Latin script, or most of its
+    words are and at least :data:`FAST_PATH_WORDS` of them: the
+    owner's English with a Hindi word here and there comes back with
+    those words in Devanagari (two of 73 English recordings,
+    2026-12-18), and a two-word Hindi phrase came back in Devanagari
+    under the label ``en`` too.
 
     Args:
         pcm: The utterance as 16 kHz mono s16le PCM, trimmed
@@ -170,13 +218,17 @@ def transcribe_english(pcm: bytes) -> dict[str, Any] | None:
 
     Returns:
         ``{"text": <the words>, "language": "en"}`` for English
-        speech; ``{"text": "", "language": None}`` when *pcm* is empty
-        or no words were made out in it; ``None`` when the speech is
-        in another language or the request failed, so that gpt-audio
-        is asked.
+        speech, in which a word said in another language may be in
+        that language's script; ``{"text": "", "language": None}``
+        when *pcm* is empty or no words were made out in it; ``None``
+        when the speech is in another language or the request failed.
     """
     if not pcm:
         return {"text": "", "language": None}
+    if model_access.model_refusal(DICTATION_MODEL, None):
+        # A guest of the machine without a key for it: no request is sent,
+        # and the audio model, asked as well, says why.
+        return None
     base_url, api_key = _openai_endpoint()
     try:
         openai = import_provider_module("openai")
@@ -197,39 +249,165 @@ def transcribe_english(pcm: bytes) -> dict[str, Any] | None:
                 prompt=DICTATION_CONTEXT,
                 keywords=DICTATION_KEYWORDS,
             )
+        # A reply that cannot be read is a request that failed.  No
+        # words is an answer too (``"text": ""``), which a body
+        # without the field, the reply of another endpoint, is not.
+        text = reply.text.strip()
+        languages = [language.code for language in reply.languages or []]
     except Exception:
         logger.warning("%s request failed", DICTATION_MODEL, exc_info=True)
         return None
-    text = (reply.text or "").strip()
     if not text:
         return {"text": "", "language": None}
-    languages = [language.code for language in reply.languages or []]
-    if languages == ["en"] and _is_latin(text):
+    if languages == ["en"] and (_is_latin(text) or _is_mostly_latin(text)):
         return {"text": text, "language": "en"}
     return None
 
 
-async def transcribe(pcm: bytes) -> dict[str, Any]:
-    """Return the English text of an utterance of the composer's mic.
+def _same_words(heard: str, written: str) -> bool:
+    """Return whether two transcripts hold the same words, case and punctuation apart.
+
+    Punctuation alone ("...") holds no word to agree on.
+    """
+    words = _WORD_RE.findall(heard.casefold())
+    return bool(words) and words == _WORD_RE.findall(written.casefold())
+
+
+def transcribe_said(pcm: bytes) -> dict[str, Any]:
+    """Write down the words of speech that follows no wake word, as they were said.
+
+    The one transcription of every voice input without a wake word
+    (the module's notes list them).  The audio model writes the words
+    (:func:`~kiss.server.speech.transcribe_pcm`): in the language and
+    the script they were said in, never translated, and a first word
+    that sounds like the wake word stays, since it is the speaker's.
+    gpt-transcribe hears the recording meanwhile, and a recording it
+    makes out no words in holds none: the audio model writes words
+    for a keyboard or a cough as well.  Its answer is waited for until
+    :data:`TRANSCRIBE_TIMEOUT_SECONDS` after it was asked, or until the
+    audio model's answer when that comes later; one that is not there
+    by then decides nothing, like a request of it that fails.
 
     Args:
-        pcm: The utterance as 16 kHz mono s16le PCM, trimmed.
+        pcm: Raw 16 kHz mono s16le PCM of the utterance.
 
     Returns:
-        ``{"text": <english str>, "language": <tag str or None>}``:
-        the words gpt-transcribe heard when they are English and none
-        of them may be the product's name (or that it heard none),
-        else what :func:`~kiss.server.speech.transcribe_pcm` makes of
-        the utterance: its translation into English, with the name as
-        gpt-audio is told to write it.
+        ``{"text": <the words as said>, "language": <tag str or
+        None>}``; ``{"text": "", "language": None}`` when *pcm* is
+        silent or holds no words.
+
+    Raises:
+        Exception: The audio model's request failed: silence is not
+            what was said then.
     """
-    loop = asyncio.get_running_loop()
-    heard = await loop.run_in_executor(_REQUESTS, transcribe_english, pcm)
-    if heard is None or _NAME_RE.search(heard["text"]):
-        heard = await loop.run_in_executor(
-            _REQUESTS, transcribe_pcm, pcm, DEFAULT_AUDIO_MODEL, False, False, True,
+    speech = trim_trailing_silence(pcm)
+    if not speech:
+        return {"text": "", "language": None}
+    asked = time.monotonic()
+    heard = _HEARD.submit(transcribe_english, speech)
+    try:
+        result = transcribe_pcm(speech, keep_wake_word=True, raise_failure=True)
+        concurrent.futures.wait(
+            [heard], max(0.0, asked + TRANSCRIBE_TIMEOUT_SECONDS - time.monotonic()),
         )
-    return heard
+        words = heard.result() if heard.done() else None
+    finally:
+        heard.cancel()  # not made at all when its turn has not come
+    if words is not None and not words["text"]:
+        return {"text": "", "language": None}
+    return result
+
+
+async def transcribe(pcm: bytes) -> dict[str, Any]:
+    """Return the words of an utterance of the composer's mic, as they were said.
+
+    :func:`transcribe_said` on one of the few threads the mic's
+    transcriptions share (:data:`MAX_REQUESTS`).  A transcription that
+    fails types nothing: it is logged and comes back as no words.
+
+    Args:
+        pcm: The utterance as 16 kHz mono s16le PCM.
+
+    Returns:
+        What :func:`transcribe_said` returns; ``{"text": "",
+        "language": None}`` when it failed.
+    """
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            _REQUESTS, transcribe_said, pcm,
+        )
+    except Exception as error:
+        # Only the error's kind is logged: a provider's message may quote what was said.
+        logger.warning("dictation transcription failed (%s)", type(error).__name__)
+        return {"text": "", "language": None}
+
+
+def transcribe_command(
+    pcm: bytes,
+    expect_wake_prefix: bool = False,
+    wake_agreed: bool = False,
+    wake_samples: int | None = None,
+) -> dict[str, Any]:
+    """Return the words and the language of a command spoken hands-free.
+
+    The audio model writes the words as they were said and confirms
+    the wake word (:func:`~kiss.server.speech.transcribe_pcm`).  When
+    English is one of the languages the user listed, gpt-transcribe
+    hears the speech after the wake word meanwhile, and what it heard
+    as English is English when the audio model wrote it in Latin
+    letters: in at least :data:`FAST_PATH_WORDS` words, or in fewer
+    when the audio model wrote the very same words.  Without it the
+    model that names the language called 11 to 14 of 306 commands of
+    one to three English words Hindi or Bengali ("Pause", "Wait",
+    "Run it" in two Indian-English voices; 3 or 4 with it,
+    2026-12-18), and two of the owner's English recordings Hindi in 3
+    of 10 requests.  Words in another script are not English, whatever
+    gpt-transcribe heard: it heard a quiet Bengali command as "a
+    folder e shob file dekhao" (2026-12-20).  The
+    command is not held up for it: gpt-transcribe had answered by the
+    time the audio model had in 580 of 582 commands (after 0.5 s
+    against 2.1 s at the median), and an answer that has not come by
+    then is not waited for.
+
+    Args:
+        pcm: Raw 16kHz mono s16le PCM of the utterance.
+        expect_wake_prefix: Whether *pcm* begins with the wake-word
+            audio whose transcript must confirm the wake.
+        wake_agreed: Whether both of the page's recognizers heard the
+            wake word.
+        wake_samples: How many samples at the start of *pcm* precede
+            the speech, which gpt-transcribe hears without them.
+
+    Returns:
+        What :func:`~kiss.server.speech.transcribe_pcm` returns for
+        the utterance, its ``language`` ``"en"`` when gpt-transcribe
+        heard it as English by then.
+    """
+    command = functools.partial(
+        transcribe_pcm,
+        pcm,
+        expect_wake_prefix=expect_wake_prefix,
+        wake_agreed=wake_agreed,
+        wake_samples=wake_samples,
+    )
+    if "en" not in language_id.voice_languages():
+        return command()
+    speech = trim_trailing_silence(pcm)
+    heard = _HEARD.submit(transcribe_english, speech[2 * (wake_samples or 0) :] or speech)
+    result = command()
+    english = heard.result() if heard.done() else None
+    heard.cancel()  # not made at all when its turn has not come
+    written = result["text"]
+    if (
+        english is not None
+        and written
+        and result["language"] != "en"
+        and (_is_latin(written) or _is_mostly_latin(written))
+    ):
+        words = strip_leading_wake_word(english["text"])
+        if len(words.split()) >= FAST_PATH_WORDS or _same_words(words, written):
+            result["language"] = "en"
+    return result
 
 
 class Upsampler:
@@ -321,7 +499,13 @@ class LivePreview:
         self.task.cancel()
 
     async def _run(self, on_text: Callable[[str], Awaitable[None]]) -> None:
-        """Hold the session: send the audio fed in, report the words."""
+        """Hold the session: send the audio fed in, report the words.
+
+        None is opened for a guest of the machine without a key for it
+        (:func:`kiss.core.model_access.model_refusal`).
+        """
+        if model_access.model_refusal(PREVIEW_MODEL, None):
+            return
         base_url, api_key = _openai_endpoint()
         try:
             async with websockets.connect(

@@ -35,6 +35,7 @@ const {
   fakeIntervals,
   ofType: msgsOf,
   tabIds,
+  click,
 } = require('./simplify2_harness');
 const {installAudio} = require('./speech_helpers');
 const {freezeClock} = require('./history_helpers');
@@ -208,17 +209,30 @@ function testUaPauseReleasesTalkQueue() {
 // --- F3 ---------------------------------------------------------------------
 
 function testPollersPauseWhileDisconnected() {
-  // remote-desktop: the task-info panel is always docked, so the
-  // task-update poll is wanted whenever the tab's task runs.
+  // remote-desktop: the side panel is always docked, so its panels
+  // are polled.  The task-update poll is wanted while the Task Info
+  // line of the tab's running task stands open in the chat.
   const {win, posted, intervals} = makePage(true);
   send(win, {type: 'configData', config: {}, apiKeys: {}});
   daemon(win, true);
   send(win, {type: 'status', running: true});
-  assert.ok(
-    msgsOf(posted, 'getTaskUpdate').length >= 1,
-    'a running task starts the task-update poll',
+  send(win, {type: 'setTaskText', text: 'a task'});
+  send(win, {type: 'clear', chat_id: 'chat-1'});
+  assert.strictEqual(
+    msgsOf(posted, 'getTaskUpdate').length,
+    0,
+    'the docked side panel starts no task-update poll',
   );
-  const metaTick = intervals.find(i => i.ms === 5000);
+  // The page has other 5 s timers (the Source Control badge): the
+  // task-update poll's is the one that opening the line arms.
+  const armedBefore = new Set(intervals);
+  click(win, win.document.querySelector('#output > #task-info > .tc-h'));
+  assert.strictEqual(
+    msgsOf(posted, 'getTaskUpdate').length,
+    1,
+    'the open Task Info line of a running task starts the poll',
+  );
+  const metaTick = intervals.find(i => i.ms === 5000 && !armedBefore.has(i));
   assert.ok(metaTick, 'the 5 s task-update interval is armed');
   // The daemon's first sidebar reply arms the 30 s sidebar poll.
   send(win, {type: 'cronJobs', jobs: []});

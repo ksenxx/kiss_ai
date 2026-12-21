@@ -382,6 +382,32 @@ class TerminalService:
                 return
             self._hang_up(session)
 
+    def close_user(self, user: str) -> None:
+        """Hang up every shell that *user* opened, and wait until they are gone.
+
+        For a user whose files are taken away while a shell works in
+        them: a guest whose store is sealed or deleted
+        (``singularity.multiuser``).  Nothing calls this where the
+        daemon has one user.  Each shell is hung up as :meth:`close`
+        hangs it up, a detached one too, and its page is told of the
+        exit.  A shell that has not ended ``_HANGUP_TIMEOUT`` after
+        its kill is waited for no longer.
+
+        Args:
+            user: Who opened the shells: a guest's address, ``""`` for
+                the owner.
+        """
+        with self._lock:
+            for session in self._sessions.values():
+                if session.user == user:
+                    self._hang_up(session)
+        deadline = time.monotonic() + _HANGUP_TIMEOUT + 2.0
+        while time.monotonic() < deadline:
+            with self._lock:
+                if all(session.user != user for session in self._sessions.values()):
+                    return
+            time.sleep(0.05)
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------

@@ -258,8 +258,11 @@ def test_burger_hidden_and_panel_permanently_docked(
             "without the burger there would be no way to reopen a panel "
             "dismissed by the drawer close button, so it must be gone too"
         )
-        assert page.locator("#sidebar-overlay").is_hidden(), (
+        assert page.locator("#sidebar-overlay").count() == 0, (
             "a docked panel lies over nothing, so nothing is dimmed behind it"
+        )
+        assert page.locator("#card-cover").is_hidden(), (
+            "the cover of a phone's cards never shows beside the docked panes"
         )
         # The docked panes have their handles (one for each side panel)
         # and their grips (the two panels' and the chat's).

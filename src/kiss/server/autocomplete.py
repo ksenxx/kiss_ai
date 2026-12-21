@@ -121,7 +121,9 @@ def read_active_file_head(path: str, work_dir: str = "") -> str:
 
     A guest's file is read only where a guest may read
     (:func:`kiss.core.guest.open_file`): in the work folder and in the
-    guest's own home.
+    guest's own home.  And nobody's is read that the doors do not show
+    them (:func:`kiss.core.guest.browsable`): a system file for a
+    guest, a file of another user of the machine.
 
     Args:
         path: Path of the active editor file.
@@ -134,6 +136,8 @@ def read_active_file_head(path: str, work_dir: str = "") -> str:
         read.
     """
     try:
+        if not guest.browsable(path, work_dir):
+            return ""
         fd = guest.open_file(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0), work_dir)
     except (OSError, ValueError, guest.Refused):  # ValueError: a NUL byte in the path
         return ""
@@ -664,22 +668,22 @@ class _AutocompleteMixin:
         A work_dir whose covering root was never indexed is left
         alone: the first ``getFiles`` there scans it from scratch.  An
         empty *work_dir* is the daemon-wide one, as for :meth:`_get_files`.
-        The registry's worker, which lists folders for every user, is
-        started for nobody when this call starts it: a guest's task
-        ends in that guest's context.
+        A guest's task ends in that guest's context: the index is the
+        one of the guest's own registry
+        (:meth:`FileIndexRegistry.of_current`).
         """
-        with user_context.use(None):
-            self._file_index.refresh(work_dir or self.work_dir)
+        self._file_index.of_current().refresh(work_dir or self.work_dir)
 
     def _picker(self, work_dir: str) -> Picker | None:
         """Return what the ``@``-mention picker of whoever is current searches in *work_dir*.
 
         The owner's lists the work dir and the rest of the home
-        directory.  A guest's lists the work dir alone: the home
-        directory is the owner's.  ``None`` while the folder is not
-        indexed yet.
+        directory.  A guest's lists the work dir alone, from the
+        guest's own registry (:meth:`FileIndexRegistry.of_current`):
+        the home directory is the owner's.  ``None`` while the folder
+        is not indexed yet.
         """
-        picker = self._file_index.picker_for(work_dir)
+        picker = self._file_index.of_current().picker_for(work_dir)
         if picker is None or user_context.current() is None:
             return picker
         return Picker(picker.local, None, None)
@@ -773,13 +777,26 @@ class _AutocompleteMixin:
         home (:func:`kiss.core.guest.work_dir`).  It lists that folder
         alone (:meth:`_picker`) and ranks without the usage counts,
         which are the owner's (:func:`_file_usage`).  The index is built
-        by the registry's one worker, started for nobody; the reply of
-        a cold index is then sent in the asker's context.
+        by the worker of the asker's own registry
+        (:meth:`FileIndexRegistry.of_current`); the reply of a cold
+        index is then sent in the asker's context.
+
+        A folder the doors do not show the asker
+        (:func:`kiss.core.guest.browsable`: a folder of another user of
+        the machine, also one whose share has ended) is answered with
+        an empty list at once, and what the asker's registry listed of
+        it before, in this run of the daemon or an earlier one, is
+        dropped by the build queued here.
         """
         wd = guest.work_dir(work_dir or self.work_dir)
         token: object = object()
         with self._state_lock:
             self._files_latest_request[conn_id] = token
+        if not guest.browsable(wd):
+            self._file_index.of_current().ensure(wd)
+            self._emit_files([], conn_id, prefix=prefix, tab_id=tab_id, work_dir=wd)
+            self._release_files_token(conn_id, token)
+            return
         picker = self._picker(wd)
         if picker is None:
             # The placeholder must be emitted BEFORE the build is
@@ -795,9 +812,7 @@ class _AutocompleteMixin:
                 user_context.run_in, user_context.current(),
                 self._emit_indexed_files, prefix, wd, conn_id, tab_id, token,
             )
-            with user_context.use(None):
-                queued = self._file_index.ensure(wd, on_ready)
-            if not queued:
+            if not self._file_index.of_current().ensure(wd, on_ready):
                 # Registry stopped or its worker could not start: nobody
                 # will answer, so do not leave the token behind.
                 self._release_files_token(conn_id, token)
@@ -846,7 +861,8 @@ class _AutocompleteMixin:
                     user_context.run_in, user_context.current(),
                     self._emit_indexed_files, prefix, work_dir, conn_id, tab_id, token,
                 )
-                if not superseded and not self._file_index.ensure(work_dir, on_ready):
+                registry = self._file_index.of_current()
+                if not superseded and not registry.ensure(work_dir, on_ready):
                     self._release_files_token(conn_id, token)
                 return
             ranked = picker.search(prefix, _file_usage())

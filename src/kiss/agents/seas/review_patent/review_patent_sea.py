@@ -7,7 +7,8 @@
 The ``/review_patent`` SEA reads the application (``read_patent``: PDF, Markdown
 or text, page by page), searches the prior art on Google Patents, Espacenet, the
 USPTO and the literature with the web tools, runs the deterministic claim gates
-of ``/write_patent`` on a Markdown draft (``check_patent``), and writes a
+of ``/write_patent`` on a Markdown draft (``check_patent``) or extracted PDF/text
+claims (``check_patent_claims``), and writes a
 plain-text review shaped like an Office action: Summary, Claims at issue, Prior
 art, Eligibility, Novelty and obviousness, Definiteness and support, Drafting
 defects, Recommendations, Scores.  ``check_patent_review`` gates the review:
@@ -20,12 +21,16 @@ opinion for a registered practitioner, not legal advice.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.seas.review_paper.review_paper_sea import (
     _BULLET,
+    _NO_POPPLER,
     _REVIEW_GATES,
     _SENTENCE_END,
     _parts,
@@ -39,7 +44,14 @@ from kiss.agents.seas.write_paper.write_paper_sea import (
     _hits,
     _section,
 )
-from kiss.agents.seas.write_patent.write_patent_sea import check_patent
+from kiss.agents.seas.write_patent.write_patent_sea import (
+    CLAIM_GATE_NOTE,
+    PRIOR_ART_SOURCES,
+    Draft,
+    check_patent,
+    claim_gates,
+    parse_claims,
+)
 
 DEFAULT_WORD_LIMIT = 2500
 """Words a review may have unless the task says otherwise."""
@@ -95,7 +107,11 @@ below come from 37 CFR 1.75, MPEP 2106 (eligibility, with the 2024 AI update, th
 Aug 4, 2025 memo and Ex parte Desjardins, precedential Nov 4, 2025), MPEP 2131/2141
 (novelty, obviousness: Graham factors, KSR rationales), MPEP 2163/2164 (written
 description, enablement), MPEP 2173 (definiteness, antecedent basis) and MPEP 2181
-(means-plus-function), opened on uspto.gov on 2026-10-27.
+(means-plus-function), re-checked on uspto.gov on 2026-12-18: the MPEP is still the 9th
+Edition, Rev. 01.2024; the Desjardins memo of 2025-12-05 is an advance notice of a change
+to MPEP 2106; and the memos of 2025-12-04, 2026-04-30 and 2026-09-29 let an applicant
+answer a 101 rejection with a subject matter eligibility declaration under 37 CFR 1.132
+that shows the technical improvement.
 
 ## Tools
 
@@ -103,22 +119,32 @@ description, enablement), MPEP 2173 (definiteness, antecedent basis) and MPEP 21
   pdftotext; ``.md``/``.txt`` as one page).  Read the whole document; claims first, then
   the description against each claim element.
 - ``check_patent(draft_path, jurisdiction)``: the deterministic proofreader gates on a
-  Markdown draft (numbering, one sentence, dependencies, antecedent basis, 112(f)
-  triggers, relative terms, fees, terms absent from the description, figures, invention
-  talk, prior-art admissions).  Run it on every ``.md`` draft and copy its FAIL lines
-  into Drafting defects; on a PDF do the same checks by hand on the claims.
+  Markdown draft (numbering, one sentence, repeated claims, dependencies, fees,
+  antecedent basis, relative and undefined terms, 112(f) triggers, terms absent from the
+  description, figures, invention talk, prior-art admissions).  ``antecedent basis
+  problems`` holds the terms that only a claim outside the dependency chain introduces
+  (the line names that claim); ``antecedent basis to check`` holds the other gaps.  Run
+  it on every ``.md`` draft.
+- ``check_patent_claims(patent_path, jurisdiction)``: the claim gates of ``check_patent``
+  on the numbered claims of a PDF or text file (it reads no description, so it cannot
+  say whether a claim term has support).  Run it on every application that is not a
+  ``.md`` draft.  Its second line gives the number of claims it read: when that is not
+  the application's count, or the line says the numbers are out of order, the layout or
+  OCR lost claims; write the claims to a text file (a line ``Claims``, then one numbered
+  claim per paragraph) and run it on that file.  ``no numbered claims found`` is not a
+  clean result.
 - ``check_patent_review(review_path, word_limit)``: the gates on your review; zero
-  FAIL lines before you finish.
-- The web tools for prior art (no key-gated API is needed): Google Patents
-  (``https://patents.google.com/?q=(terms)&before=priority:YYYYMMDD`` filtered to the
-  application's earliest priority date, then ``https://patents.google.com/patent/<number>/en``
-  for the claims, description and cited-by), Espacenet
-  (``https://worldwide.espacenet.com/patent/search?q=...``), USPTO Patent Public Search
-  (``https://ppubs.uspto.gov/pubwebapp/``), Lens
-  (``https://www.lens.org/lens/search/patent/list?q=...``), and arXiv / Semantic Scholar for
-  papers (``https://export.arxiv.org/api/query?search_query=all:...``,
-  ``https://api.semanticscholar.org/graph/v1/paper/search?query=...``
-  ``&fields=title,year,externalIds,abstract``).
+  FAIL lines before you finish.  Its word count is the one that binds (words separated
+  by white space, headings and scores included; default limit {DEFAULT_WORD_LIMIT}):
+  check the count with this tool, not with ``wc``.
+- The web tools for prior art: the sources under Prior-art sources below, searched up to
+  the application's earliest priority date.
+
+{CLAIM_GATE_NOTE}
+
+## Prior-art sources
+
+{PRIOR_ART_SOURCES}
 
 ## Process
 
@@ -130,8 +156,9 @@ description, enablement), MPEP 2173 (definiteness, antecedent basis) and MPEP 21
    field's standard components; at least 20 distinct references opened, at least 8 of
    them patents or applications, the closest 5 read in full (claims and the relevant
    passages).  For each of the closest references write a bullet under Prior art: number
-   or URL, date (it must precede the priority date to count under 102; say so when it
-   does not), assignee or authors, what it teaches, and which claim elements it meets.
+   or URL, date labelled priority, filing or publication (say so when it does not make
+   the reference prior art), assignee or authors, what it teaches in the reference's own
+   words (quote them, or mark a paraphrase as yours), and which claim elements it meets.
    Element-by-element: a reference "discloses 1[a], 1[b], 1[d]; not 1[c]".
 3. Eligibility (35 U.S.C. 101), per independent claim: Step 1 statutory class; Step 2A
    prong one: does the claim recite a judicial exception (name it: mathematical concept,
@@ -144,18 +171,27 @@ description, enablement), MPEP 2173 (definiteness, antecedent basis) and MPEP 21
    reference with every element arranged as claimed; otherwise the Graham factors (scope
    of the art, differences, level of skill) and the KSR rationale that would combine
    the references, with the motivation stated and the missing element named.  Then the
-   dependent claims that would survive and why.
+   dependent claims that would survive and why.  In a method claim a step that runs only
+   ``if`` or ``when`` a condition holds need not be performed under the broadest
+   reasonable interpretation (Ex parte Schulhauser, MPEP 2111.04 II): compare the claim
+   with the art without that step and say so.
 5. Definiteness and support (112): for each claim, terms of degree without a standard
    in the description, antecedent-basis gaps, ``means for`` limitations and the structure
    the description gives them (or does not), claim terms the description never uses,
    functional claiming at the point of novelty, new matter if the task gives a parent,
    enablement of the full claimed range (Wands factors), written-description support for
-   each independent claim element with the paragraph that supports it.  Every finding:
-   claim, the exact words, why, and the fix.
-6. Drafting defects: the ``check_patent`` FAIL lines, plus title, abstract (150 words,
-   no "said"/"means"), "the present invention", prior-art admissions, absolute words,
-   inconsistent element names or reference numerals, figures not described, claim
-   count against the 3/20 fee thresholds, dependent claims that do not further limit.
+   each independent claim element with the paragraph that supports it.  A feature the
+   description states but never tests has support; keep that apart from a result nobody
+   measured.  Count before you write "N of M".  Every finding: claim, the exact words,
+   why, and the fix.
+6. Drafting defects: the ``check_patent`` or ``check_patent_claims`` lines you verified in
+   the claims, plus title, abstract (150 words, no "said"/"means"), "the present
+   invention", prior-art admissions, absolute words, inconsistent element names or
+   reference numerals, figures not described, claim count against the 3/20 fee thresholds
+   (EPO: 15 claims, then EUR 290 each up to the 50th and EUR 720 after it), dependent
+   claims that do not further limit.  A dependent claim that forbids something in an open
+   ``comprising`` claim does limit it; one that swaps an element of its parent for another
+   does not include every limitation of the parent (35 U.S.C. 112(d), MPEP 608.01(n) III).
 7. Recommendations: numbered, concrete, in priority order: rewritten claim text where a
    claim should change (full claim, not a hint), description paragraphs to add, art to
    cite in the IDS (duty of candor, 37 CFR 1.56), questions for the inventor.
@@ -241,6 +277,189 @@ def read_patent(patent_path: str, first_page: int = 1, last_page: int = 0) -> st
     return read_paper(patent_path, first_page, last_page).replace("paper:", "patent:", 1)
 
 
+_CLAIMS_START = re.compile(
+    r"^(?:[ \t]*(?:#{1,6}[ \t]*)?claims[ \t]*:?[ \t]*$|.*\b(?:(?:what|it) is claimed(?: is)?|"
+    r"(?:we|i) claim|the invention claimed is)[ \t]*:)[ \t]*",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CLAIMS_END = re.compile(
+    r"(?:#{1,6}\s*)?(?:abstract(?: of the disclosure)?|(?:detailed )?description(?: of .*)?|"
+    r"drawings|sequence listing|patentanspr(?:ü|ue)che|revendications|references cited|"
+    r"certificate of correction|united states patent and trademark office)\s*:?|(?:\*\s*){3,}|"
+    r"#{1,6}\s(?!.*\bclaim).*",
+    re.IGNORECASE,
+)
+"""A line that ends the claims: the section a patent prints after them, a row of asterisks or
+any Markdown heading that does not mention a claim (``## What is claimed is`` heads them)."""
+_PAGE_NOISE = re.compile(
+    r"(?:\d+\s*)+|(?:page\s+)?\d+\s+(?:of|/)\s*\d+|=== page \d+ ===|"
+    r"(?:US|EP|WO)\s*[\d,./ -]+(?:[AB]\d?)?|"
+    r"(?:U\.?S\.? Patent|Patent Application Publication)\b.*",
+    re.IGNORECASE,
+)
+
+
+_LINE_END_HYPHEN = re.compile(r"(\w+)[-\u00ad]\n(\w+)")
+_NO_CLAIMS = (
+    "no numbered claims found: {path} ({words} words read).  A scanned PDF has no text to "
+    "read and an unusual layout can hide the claims: write the claims to a text file, a "
+    "line 'Claims' and then one numbered claim per paragraph, and pass that file."
+)
+
+
+def _row_position(row: ET.Element) -> tuple[float, float]:
+    """Return the top and the left edge of a PDF text *row*: the reading order within a column."""
+    return float(row.attrib["yMin"]), float(row.attrib["xMin"])
+
+
+def _dehyphenate(text: str) -> str:
+    """Join the words that a line end splits in *text*.
+
+    The hyphen stays when the text also writes the compound on one line
+    (``computer-implemented``); otherwise the typesetter put it there.
+    """
+    compounds = set(re.findall(r"(?=\b(\w+-\w+))", text.lower()))
+    out, end = [], 0
+    for match in _LINE_END_HYPHEN.finditer(text):
+        first, second = match.groups()
+        hyphen = "-" if f"{first}-{second}".lower() in compounds else ""
+        out.append(text[end : match.start()] + first + hyphen + second)
+        end = match.end()
+    return "".join(out) + text[end:]
+
+
+def _pdf_claim_text(path: Path) -> str:
+    """Read positioned PDF lines, left column before right on two-column pages.
+
+    Poppler's default flow order interleaves columns in older US patents. Bounding
+    boxes let us order them and remove gutter numbers without deleting claim numbers.
+    No OCR is attempted; the reviewer must verify extraction against the source.
+
+    Raises:
+        FileNotFoundError: Poppler is not installed.
+        ValueError: pdftotext could not read *path*.
+    """
+    pdftotext = shutil.which("pdftotext")
+    if not pdftotext:
+        raise FileNotFoundError(_NO_POPPLER)
+    out = subprocess.run(
+        [pdftotext, "-bbox-layout", "-enc", "UTF-8", str(path), "-"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=300,
+    )
+    if out.returncode:
+        raise ValueError(f"pdftotext failed on {path}: {out.stderr.strip()}")
+    pages = []
+    for page in ET.fromstring(out.stdout).iterfind(".//{*}page"):
+        middle = float(page.attrib["width"]) / 2
+        # Drop complete running headers before a column split could break them apart.
+        rows = [
+            row
+            for row in page.iterfind(".//{*}line")
+            if not _PAGE_NOISE.fullmatch(
+                " ".join("".join(word.itertext()) for word in row.iterfind("{*}word"))
+            )
+        ]
+        right = [float(row.attrib["xMin"]) for row in rows if float(row.attrib["xMin"]) > middle]
+        gutter_end = min(right, default=middle)
+        spanning = sum(
+            float(row.attrib["xMin"]) < middle - 20 < middle + 20 < float(row.attrib["xMax"])
+            for row in rows
+        )
+        columns = bool(right) and spanning < len(rows) / 4
+        rows.sort(key=_row_position)
+        lines = []
+        for column in range(2 if columns else 1):
+            for row in rows:
+                words = []
+                for word in row.iterfind("{*}word"):
+                    x = float(word.attrib["xMin"])
+                    if columns and (x > middle) != bool(column):
+                        continue
+                    text = "".join(word.itertext())
+                    # Poppler can join gutter numbers or both columns into one line.
+                    if columns and middle <= x < gutter_end and text.isdecimal():
+                        continue
+                    words.append(text)
+                if words:
+                    lines.append(" ".join(words))
+        pages.append("\n".join(lines))
+    return "\f".join(pages)
+
+
+def check_patent_claims(patent_path: str, jurisdiction: str = "US") -> str:
+    """Run the draft's claim gates on numbered claims in a PDF, Markdown or text file.
+
+    Args:
+        patent_path: Application or patent with a Claims heading or claiming preamble; the
+            claims are read up to the section after them or the next Markdown heading.
+            PDFs need Poppler's pdftotext and a text layer; scanned images need OCR first.
+        jurisdiction: ``US`` (default) or ``EPO`` for the shared dependency/fee gates.
+
+    Returns:
+        Extracted claim count and the shared gates, grouped by gate with claim numbers
+        and offending words. Findings are candidates to verify in the source, not legal
+        conclusions. ``L`` numbers refer to the normalized extracted claims, not PDF lines.
+        A line says so when the numbers read are not 1 to N in order (columns or OCR
+        lost or split claims).  Missing claims (a scan with no text layer, an unusual
+        layout) or an unreadable file return a single diagnostic line, not passing gates; the
+        way out in both cases is a text file of the claims under a ``Claims`` line.
+    """
+    path = Path(patent_path).expanduser()
+    if not path.is_file():
+        return f"error: no such file: {path}"
+    try:
+        text = (
+            _pdf_claim_text(path)
+            if path.suffix.lower() == ".pdf"
+            else path.read_text(encoding="utf-8", errors="replace")
+        )
+    except (OSError, ValueError, ET.ParseError, subprocess.TimeoutExpired) as exc:
+        return f"error: {re.sub(r'\s*\n\s*', ' ', str(exc).strip())}"  # Poppler: several lines
+    start = _CLAIMS_START.search(text)
+    if start is None:
+        return _NO_CLAIMS.format(path=path, words=len(text.split()))
+    lines = []
+    for line in text[start.end() :].splitlines():
+        # Wide spacing distinguishes a margin line number from a numeric limitation.
+        line = re.sub(r"^\s*\d{1,3}[ \t]{2,}|[ \t]{2,}\d{1,3}\s*$", "", line).strip()
+        if not line or _PAGE_NOISE.fullmatch(line) or _CLAIMS_START.fullmatch(line):
+            continue
+        if _CLAIMS_END.fullmatch(line):
+            break
+        lines.append(line)
+    # A European specification puts a one-digit claim number on a line of its own.
+    claims = re.sub(r"(?m)^(\d{1,3}[.)])\n", r"\1 ", _dehyphenate("\n".join(lines)))
+    parsed = parse_claims(0, claims)
+    if not parsed:
+        return _NO_CLAIMS.format(path=path, words=len(text.split()))
+    numbers = [number for number, _, _ in parsed]
+    in_order = numbers == list(range(1, len(numbers) + 1))
+    # Normalize continuations and preambles; the shared gates retain their exact wording.
+    source = "## CLAIMS\nWhat is claimed is:\n" + "\n".join(
+        f"{number}. {' '.join(body.split())}" for number, _, body in parsed
+    )
+    report = claim_gates(Draft(source), jurisdiction.upper())
+    return "\n".join(
+        [
+            f"claim gates for {path}",
+            f"claims extracted: {len(parsed)}"
+            + (
+                ""
+                if in_order
+                else f", numbered {numbers}: not 1 to {len(parsed)} in order, so columns or "
+                "OCR probably lost or split claims; write the claims to a text file under a "
+                "line 'Claims' and pass that file before you rely on any line below"
+            ),
+            "Candidate findings: verify against the source; L numbers are normalized claim lines.",
+            *report,
+            f"summary: {_failed_gates(report)} gate(s) failed",
+        ]
+    )
+
+
 def _bullets(body: list[str], first_line: int) -> list[tuple[int, str]]:
     """Return ``(line, text)`` for each bullet of *body*, a wrapped bullet joined into one text."""
     bullets: list[tuple[int, str]] = []
@@ -309,6 +528,8 @@ def check_patent_review(review_path: str, word_limit: int = DEFAULT_WORD_LIMIT) 
 
     Returns:
         One block per gate marked ``PASS``, ``FAIL`` or ``CHECK``: the word count,
+        using Python's Unicode whitespace splitting (including headings and scores;
+        locale-dependent ``wc`` can differ on non-ASCII whitespace),
         the nine headings and their order, the Summary's sentence count, the
         prior-art bullets and whether each carries a number, URL or year, a claim
         citation in each finding part, numbered recommendations, the seven
@@ -323,7 +544,8 @@ def check_patent_review(review_path: str, word_limit: int = DEFAULT_WORD_LIMIT) 
     words = len(review.split())
     lines = [
         f"gates for {path}",
-        f"words: {words} (under {word_limit}) {_verdict(words < word_limit)}",
+        f"words: {words} (under {word_limit}) {_verdict(words < word_limit)}; "
+        "Python whitespace-separated tokens, including headings and scores",
     ]
     lines += _structure(review)
     unwrapped = _unwrap(review, _HEADINGS)
@@ -359,8 +581,8 @@ class ReviewPatentSea(BaseSea):
         return system_prompt + "\n\n" + SYSTEM_PROMPT
 
     def tools(self, tools: list[Any]) -> list[Any]:
-        """Expose the page reader, the draft gates and the review gates to the model."""
-        return tools + [read_patent, check_patent, check_patent_review]
+        """Expose the reader, draft gates, extracted-claim gates and review gates to the model."""
+        return tools + [read_patent, check_patent, check_patent_claims, check_patent_review]
 
     def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         """Browse for prior art, skip the classifier."""

@@ -24,8 +24,19 @@
 //  - a task shown BEFORE the history lands is applied (and scrolled
 //    to) when the rows arrive;
 //  - the identical-refresh fast path and a changed-data rebuild both
-//    keep the highlight; the rebuild scrolls again (the emptied list
-//    lands at the top);
+//    keep the highlight and scroll nothing (the list stays where the
+//    user left it); rows asked with another search are another view,
+//    which goes to the row of the task on screen;
+//  - another view (another search, though it finds the rows on
+//    screen, or another grouping) starts at the list's top, and goes
+//    to the row of the task on screen unless the user is at the list;
+//    the list built again while a search is on its way shows the view
+//    it showed, and the search's answer is another;
+//  - while the user is at the list (their last key, press, turn of the
+//    wheel or touch was in it) a task that comes on screen is marked
+//    and nothing scrolls, and a scroll that was still to come is
+//    dropped; a key, press, wheel or touch elsewhere gives the list
+//    back;
 //  - a named task without a loaded row highlights no row (another
 //    task must not pass for it) but still highlights its chat;
 //  - a panel the user unfolded stays unfolded across moves away and
@@ -58,6 +69,8 @@ const {
   gatewaySession,
   answerHistory: sendHistory,
   chatHeader: header,
+  pressFilterOption,
+  rowByTitle,
 } = require('./history_helpers');
 
 function makePage() {
@@ -314,8 +327,9 @@ function testRefreshAndRebuildKeepHighlight() {
     'an identical refresh does not scroll',
   );
 
-  // Changed data: the list is rebuilt (scroll offset lost), so the
-  // fresh row is highlighted and scrolled to again.
+  // Changed data: the list is rebuilt for the view it showed.  The
+  // fresh row is highlighted and nothing is scrolled into view: the
+  // list stays where the user left it.
   const changed = threeSessions();
   changed[0].tokens = 4242;
   send(win, {type: 'tasks_updated'});
@@ -327,11 +341,142 @@ function testRefreshAndRebuildKeepHighlight() {
   assert.ok(!collapsed(win, 'chat-1'), 'the user\u2019s unfold survives');
   assert.deepStrictEqual(
     scrolled,
-    [after],
-    'a rebuild scrolls the fresh row into view',
+    [],
+    'a rebuild of the same view scrolls nothing',
   );
+
+  // Rows asked with another search are another view of the list: it
+  // starts at its top and goes to the row of the task on screen.
+  const search = win.document.getElementById('history-search');
+  search.value = 'chat one';
+  search.dispatchEvent(new win.Event('input', {bubbles: true}));
+  sendHistory(win, posted, threeSessions().slice(1));
+  const found = rowFor(win, 'chat-1', 1);
+  assert.notStrictEqual(found, after, 'the search built its own rows');
+  assert.deepStrictEqual(highlighted(win), [found]);
+  assert.deepStrictEqual(scrolled, [found], 'a new view goes to the row');
   win.close();
   console.log('PASS refreshes and rebuilds keep the highlight');
+}
+
+function testTheListIsTheUsersWhileTheyAreAtIt() {
+  const {win, posted, scrolled} = boot();
+  sendHistory(win, posted, threeSessions());
+  // The user unfolds the chat so the row (not the header) is the
+  // scroll target.
+  clickChevron(win, 'chat-1');
+  showTask(win, 'chat-1', 1);
+  scrolled.length = 0;
+  const box = win.document.getElementById('task-input');
+  const events = {
+    keydown: () => new win.KeyboardEvent('keydown', {bubbles: true, key: 'Shift'}),
+    mousedown: () => new win.MouseEvent('mousedown', {bubbles: true}),
+    wheel: () => new win.WheelEvent('wheel', {bubbles: true}),
+    touchstart: () => new win.TouchEvent('touchstart', {bubbles: true}),
+  };
+  const gesture = (target, type) => target.dispatchEvent(events[type]());
+  let task = 1;
+  for (const type of Object.keys(events)) {
+    // At the list: the task that comes on screen is marked, and the
+    // list stays where the user has it.
+    gesture(rowFor(win, 'chat-1', task), type);
+    task = 3 - task;
+    showTask(win, 'chat-1', task);
+    assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', task)]);
+    assert.deepStrictEqual(scrolled, [], type + ' in the list keeps it');
+    // A task that begins to run there asks for no scroll either.
+    tabRuns(win, true);
+    tabRuns(win, false);
+    assert.deepStrictEqual(scrolled, [], type + ': a run scrolls nothing');
+    // Away from the list: the next task is scrolled to again.
+    gesture(box, type);
+    task = 3 - task;
+    showTask(win, 'chat-1', task);
+    assert.deepStrictEqual(
+      scrolled,
+      [rowFor(win, 'chat-1', task)],
+      type + ' elsewhere gives the list back',
+    );
+    scrolled.length = 0;
+  }
+
+  // A scroll that waits (its row is hidden by a filter) is dropped
+  // once the user is at the list: the filter that shows the row again
+  // moves nothing.
+  const completedBox = win.document.getElementById('hf-completed');
+  completedBox.checked = false;
+  completedBox.dispatchEvent(new win.Event('change', {bubbles: true}));
+  task = 3 - task;
+  showTask(win, 'chat-1', task);
+  assert.deepStrictEqual(scrolled, [], 'the hidden row waits');
+  gesture(group(win, 'chat-2'), 'wheel');
+  completedBox.checked = true;
+  completedBox.dispatchEvent(new win.Event('change', {bubbles: true}));
+  assert.strictEqual(rowFor(win, 'chat-1', task).style.display, '');
+  assert.deepStrictEqual(scrolled, [], 'the wait ended with the user\u2019s wheel');
+  win.close();
+  console.log('PASS the list is the user\u2019s to place while they are at it');
+}
+
+function testAnotherViewStartsAtItsTop() {
+  const {win, posted, scrolled} = boot();
+  sendHistory(win, posted, threeSessions());
+  // The user unfolds the chat so the row (not the header) is the
+  // scroll target.
+  clickChevron(win, 'chat-1');
+  showTask(win, 'chat-1', 1);
+  const list = win.document.getElementById('history-list');
+  const search = win.document.getElementById('history-search');
+  const type = text => {
+    search.value = text;
+    search.dispatchEvent(new win.Event('input', {bubbles: true}));
+  };
+  // jsdom lays nothing out: the list is where the test leaves it.
+  const leaveListAt = top => {
+    list.scrollTop = top;
+    scrolled.length = 0;
+  };
+  const found = threeSessions().slice(1);
+
+  // The answer to a search lands when the user has turned to the
+  // list: its rows start at the list's top, and nothing goes to the
+  // row of the task on screen.
+  leaveListAt(300);
+  type('chat one');
+  list.dispatchEvent(new win.WheelEvent('wheel', {bubbles: true}));
+  sendHistory(win, posted, found);
+  assert.strictEqual(list.scrollTop, 0, 'another view starts at its top');
+  assert.deepStrictEqual(scrolled, [], 'the list is the user\u2019s');
+
+  // A search that finds the very rows on screen keeps them, and is
+  // another view all the same: the user elsewhere, it goes to the row.
+  search.dispatchEvent(new win.MouseEvent('mousedown', {bubbles: true}));
+  leaveListAt(300);
+  const kept = rowFor(win, 'chat-1', 1);
+  type('chat o');
+  sendHistory(win, posted, found);
+  assert.strictEqual(rowFor(win, 'chat-1', 1), kept, 'the rows are kept');
+  assert.strictEqual(list.scrollTop, 0);
+  assert.deepStrictEqual(scrolled, [kept]);
+
+  // So is another grouping of the rows the list holds.
+  leaveListAt(300);
+  pressFilterOption(win, 'group', 'None');
+  assert.strictEqual(list.scrollTop, 0);
+  assert.deepStrictEqual(scrolled, [rowByTitle(win, 'chat one, first')]);
+
+  // The list built again while a search is on its way shows the rows
+  // of the search before it: the answer, when it lands, is another
+  // view.
+  type('chat one');
+  pressFilterOption(win, 'group', 'Chat');
+  leaveListAt(300);
+  found[0].tokens = 7;
+  sendHistory(win, posted, found);
+  assert.strictEqual(list.scrollTop, 0);
+  assert.deepStrictEqual(scrolled, [rowFor(win, 'chat-1', 1)]);
+  win.close();
+  console.log('PASS another view starts at the top of the list');
 }
 
 function testFoldIsTheUsersAlone() {
@@ -360,8 +505,7 @@ function testFoldIsTheUsersAlone() {
   assert.strictEqual(scrolled[0], row, 'the row itself is scrolled to');
 
   // The user folds it again while looking at it: a rebuild keeps the
-  // fold, and the rebuild's scroll lands on the header, the
-  // highlighted row being hidden inside.
+  // fold and, the view being the same, scrolls nothing.
   clickChevron(win, 'chat-1');
   assert.ok(collapsed(win, 'chat-1'), 'the user folded the chat');
   scrolled.length = 0;
@@ -372,17 +516,20 @@ function testFoldIsTheUsersAlone() {
   assert.ok(collapsed(win, 'chat-1'), 'the fold survives a rebuild');
   assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 1)]);
   assert.ok(activeChat(win, 'chat-1'));
+  assert.deepStrictEqual(scrolled, [], 'the same view built again scrolls nothing');
+
+  // Moving away and back no longer unfolds it either: the header is
+  // scrolled to, the highlighted row being hidden inside.
+  showTask(win, 'chat-2', 3);
+  scrolled.length = 0;
+  showTask(win, 'chat-1', 2);
+  assert.ok(collapsed(win, 'chat-1'), 'moving back keeps the fold');
+  assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 2)]);
   assert.deepStrictEqual(
     scrolled,
     [header(win, 'chat-1')],
     'the header stands in for the hidden row',
   );
-
-  // Moving away and back no longer unfolds it either.
-  showTask(win, 'chat-2', 3);
-  showTask(win, 'chat-1', 2);
-  assert.ok(collapsed(win, 'chat-1'), 'moving back keeps the fold');
-  assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 2)]);
   win.close();
   console.log('PASS folding and unfolding a chat is the user\u2019s alone');
 }
@@ -574,6 +721,8 @@ function main() {
   testVisibleTaskHighlightsAndScrolls();
   testTaskBeforeHistoryAppliesOnRender();
   testRefreshAndRebuildKeepHighlight();
+  testTheListIsTheUsersWhileTheyAreAtIt();
+  testAnotherViewStartsAtItsTop();
   testFoldIsTheUsersAlone();
   testRunningTaskDoesNotUnfold();
   testRunningTabUnfoldsItsChat();

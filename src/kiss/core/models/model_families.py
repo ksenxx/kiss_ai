@@ -28,10 +28,16 @@ from typing import Any
 
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.context_compaction import CHARS_PER_TOKEN, OTHER_CHARS_PER_TOKEN
+from kiss.core.models.model import framework_flags_over, import_provider_module
 from kiss.core.models.model_info import (
+    _OPENAI_OPENROUTER_PREFIXES,
     BEDROCK_PREFIX,
     MODEL_INFO,
+    ModelInfo,
+    OpenAICompatibleProvider,
+    _builds_responses_adapter,
     _configured_providers,
+    _entry_str,
     _is_registered_endpoint_model,
     _loaded_model_info,
     _lookup_model_info,
@@ -39,6 +45,7 @@ from kiss.core.models.model_info import (
     _native_provider,
     _output_price,
     _read_my_models,
+    _registered_endpoint,
     _strip_provider_prefix,
     _strip_thinking_alias,
     _twin_key,
@@ -50,7 +57,9 @@ from kiss.core.models.model_info import (
     get_fallback_model,
     get_model_provider,
     is_known_model,
+    openai_compatible_provider_for_base_url,
     registered_bedrock_model,
+    run_effort,
 )
 
 _FAMILY_PREFIXES: tuple[tuple[str, str], ...] = (
@@ -146,25 +155,20 @@ def same_family(model_a: str, model_b: str) -> bool:
 _OPENAI_COMPATIBLE = "OpenAI-compatible"
 """The route of a model the factory builds an OpenAI-compatible adapter for."""
 
-_NATIVE_EFFORT: dict[str, tuple[str, tuple[str, ...]]] = {
-    _OPENAI_COMPATIBLE: ("reasoning", ("effort",)),
-    "Anthropic": ("output_config", ("effort",)),
-    "Bedrock": ("output_config", ("effort",)),
-    "Claude Code CLI": ("output_config", ("effort",)),
-    "Gemini": (
-        "thinking_config",
-        ("thinking_level", "thinkingLevel", "thinking_budget", "thinkingBudget"),
-    ),
+_NATIVE_EFFORT: dict[str, str] = {
+    _OPENAI_COMPATIBLE: "reasoning",
+    "Anthropic": "output_config",
+    "Bedrock": "output_config",
+    "Claude Code CLI": "output_config",
 }
 """Where an adapter reads the effort in its provider's own spelling.
 
 Per route (:data:`_OPENAI_COMPATIBLE`, or a
 :func:`~kiss.core.models.model_info._native_provider` label), the
-``model_config`` key and the fields of its value, of which the first
-one set is the effort.  Gemini's SDK takes a field under either
-spelling of its name, and a thinking budget stands for a level.  The
-Codex CLI, absent here, reads none.  Another provider's key means
-nothing to an adapter.
+``model_config`` key whose ``effort`` field it is.  Gemini's adapter,
+absent here, says itself what its requests carry
+(:func:`_gemini_effort`); the Codex CLI reads none.  Another provider's
+key means nothing to an adapter.
 """
 
 
@@ -173,28 +177,187 @@ def _asked_effort(route: str, config: dict[str, Any]) -> str | None:
 
     The portable ``reasoning_effort`` outranks the setting in the
     provider's own spelling (:data:`_NATIVE_EFFORT`), and a null value is
-    no setting (to Gemini's adapter, neither is an empty one).  An
-    OpenAI-compatible adapter, though, takes a key that is there for the
-    caller's choice: with nothing but nulls it asks its provider for no
-    effort, the provider's default (``""`` here), where another adapter
-    falls back on the catalog's level.
+    no setting.  An OpenAI-compatible adapter, though, takes a key that
+    is there for the caller's choice: with nothing but nulls it asks its
+    provider for no effort, the provider's default (``""`` here), where
+    another adapter falls back on the catalog's level.
     """
-    key, fields = _NATIVE_EFFORT.get(route, ("", ()))
-    native: Any = config.get(key)
-    effort = config.get("reasoning_effort")
-    if route == "Gemini":
-        effort = effort or None
-        if hasattr(native, "model_dump"):
-            native = native.model_dump()  # the SDK's ``ThinkingConfig``, taken as well as a dict
+    native: Any = config.get(_NATIVE_EFFORT.get(route, ""))
     if not isinstance(native, dict):
         native = {}
-    for field in fields:
-        if effort is None:
-            effort = native.get(field)
+    effort = config.get("reasoning_effort")
+    if effort is None:
+        effort = native.get("effort")
     if effort is not None:
-        return str(getattr(effort, "value", effort))  # an SDK enum is its value
+        return str(effort)
     null_key = "reasoning_effort" in config or "effort" in native
     return "" if route == _OPENAI_COMPATIBLE and null_key else None
+
+
+def _gemini_effort(
+    name: str, info: ModelInfo | None, config: dict[str, Any], registered: dict[str, Any]
+) -> str:
+    """Return the thinking level a request of the Gemini model *name* carries, or its budget.
+
+    Read off what the adapter itself says its requests carry
+    (:func:`~kiss.core.models.gemini_model.sent_thinking_config`), where
+    a thinking budget stands for a level.  ``""`` when they carry
+    neither, and for a configuration the SDK refuses, whose requests
+    fail.
+    """
+    gemini = import_provider_module("kiss.core.models.gemini_model")
+    try:
+        sent = gemini.sent_thinking_config(name, info, config, registered)
+    except ValueError:
+        return ""
+    # An ``extra_body`` field the adapter did not write keeps the caller's spelling.
+    for field in ("thinking_level", "thinkingLevel", "thinking_budget", "thinkingBudget"):
+        if sent.get(field) is not None:
+            return str(sent[field]).lower()
+    return ""
+
+
+def _endpoint(
+    name: str, config: dict[str, Any]
+) -> tuple[str, OpenAICompatibleProvider | None]:
+    """Return the base URL the requests of an OpenAI-compatible model go to, and whose it is.
+
+    The URL of *config*, else the one of the vendor the name *name* is
+    built for; the vendor is the one the adapter takes the URL for
+    (:func:`~kiss.core.models.model_info.openai_compatible_provider_for_base_url`).
+    """
+    vendor = _match_openai_compatible_provider(name)
+    base_url = str(config.get("base_url") or (vendor.base_url if vendor else ""))
+    return base_url, openai_compatible_provider_for_base_url(base_url)
+
+
+def _endpoint_url(base_url: str) -> str:
+    """Return *base_url* as an HTTP client reads it, so that one endpoint has one spelling.
+
+    The scheme and the host are the same in either case, and the SDKs
+    end a base URL with a ``/`` before they add the path of the API:
+    ``HTTP://Host:8000/v1/`` is ``http://host:8000/v1``.
+    """
+    scheme, sep, rest = base_url.removesuffix("/").partition("://")
+    host, slash, path = rest.partition("/")
+    return f"{scheme.lower()}{sep}{host.lower()}{slash}{path}"
+
+
+def _chat_tool_turn(
+    name: str, registered: dict[str, Any], config: dict[str, Any], asks_effort: bool
+) -> tuple[str, bool]:
+    """Return the API a tool turn of the Chat adapter goes to, and whether it carries the effort.
+
+    The adapter's own order (``generate_and_process_with_tools``): a
+    DeepSeek R1 model is sent its tools as text, in a plain request; a
+    turn that asks for an effort goes to the Responses API where the
+    endpoint is declared to take it there (OpenAI's, unless
+    ``use_responses_api`` says no); any other is a Chat Completions
+    request, which leaves the effort out for an endpoint known to refuse
+    it beside tools (declared so, or found so by an earlier turn).
+
+    Args:
+        name: The name the model factory builds the adapter with.
+        registered: The registry as the caller read it.
+        config: The model configuration of the run.
+        asks_effort: Whether the run names an effort, a null one included.
+
+    Returns:
+        ``("responses" or "chat", whether the request carries the effort)``.
+    """
+    chat = import_provider_module("kiss.core.models.openai_compatible_model")
+    api_model = chat._provider_model_name(name, registered)
+    if api_model in chat.DEEPSEEK_REASONING_MODELS:
+        return "chat", True
+    base_url, endpoint = _endpoint(name, config)
+    if (
+        asks_effort
+        and config.get("use_responses_api") is None
+        and endpoint is not None
+        and endpoint.delegate_tools_to_responses
+    ):
+        return "responses", True
+    accepted = chat.OpenAICompatibleModel._tools_reasoning_effort_capability((base_url, api_model))
+    return "chat", accepted is not False
+
+
+def _effort_of(setting: Any) -> str:
+    """Return the ``effort`` of a request's ``reasoning`` or ``output_config``, ``""`` for none."""
+    return str((setting.get("effort") if isinstance(setting, dict) else None) or "").lower()
+
+
+def _thinking_of(setting: Any) -> str:
+    """Return how much thinking a request asks for beside its effort, ``""`` when it does not say.
+
+    One spelling for the two parameters that say it, so that a budget
+    is the same on every route: ``"off"`` (Anthropic's ``disabled``,
+    OpenRouter's ``enabled: false``), the token budget
+    (``budget_tokens``, ``max_tokens``), else what turns it on
+    (Anthropic's ``type``, ``"on"`` for ``enabled: true``).
+
+    Args:
+        setting: The request's ``thinking`` parameter (Anthropic's API)
+            or its ``reasoning`` one (the Responses API).
+    """
+    if not isinstance(setting, dict):
+        return ""
+    if setting.get("type") == "disabled" or setting.get("enabled") is False:
+        return "off"
+    budget = setting.get("budget_tokens", setting.get("max_tokens"))
+    if budget is not None:
+        return str(budget)
+    return str(setting.get("type") or ("on" if setting.get("enabled") else ""))
+
+
+def _claude_thinking(
+    catalog_name: str, sent_model: str, config: dict[str, Any], body: dict[str, Any]
+) -> str:
+    """Return the thinking a run asks a Claude model for, ``""`` when it is that model's default.
+
+    The request carries the ``thinking`` of *body*, else the adapter's
+    (:func:`~kiss.core.models.anthropic_model.thinking_and_max_tokens`):
+    the configured one, or the default budget, which a small
+    ``max_tokens`` shrinks or leaves no room for.  The default is what
+    the adapter sends the model the request names when nothing is
+    configured, which another route to that model stands in for; a
+    request without the parameter thinks as little as one that turns it
+    off.
+
+    Args:
+        catalog_name: The ``claude-*`` catalog name the adapter is built for.
+        sent_model: The model the request names.
+        config: The model configuration of the run.
+        body: Its ``extra_body``, whose ``thinking`` the request carries.
+    """
+    claude = import_provider_module("kiss.core.models.anthropic_model")
+    off = {"type": "disabled"}
+    written = claude.thinking_and_max_tokens(catalog_name, config)[0]
+    asked = _thinking_of(body.get("thinking", written) or off)
+    default = _thinking_of(claude.thinking_and_max_tokens(sent_model, {})[0] or off)
+    return "" if asked == default else asked
+
+
+def _level_run(base: str, effort: str) -> str:
+    """Return the level *effort* is run at on a route that lowers a level the model lacks.
+
+    The Claude Code CLI and OpenRouter's OpenAI models take every level
+    and run one the model lacks at the highest it has below: ``xhigh``
+    is ``high`` on ``cc/claude-opus-4-6`` and ``max`` is ``xhigh`` on
+    ``openrouter/openai/gpt-5.5``.  The levels a model has are the ones
+    the catalog lists for it (its own and its effort aliases'); a model
+    it lists none for keeps the level asked.
+
+    Args:
+        base: The catalog name of the model, without an effort alias.
+        effort: The level asked for.
+    """
+    listed = {
+        info.thinking for name, info in MODEL_INFO.items() if base in (name, info.alias_of)
+    }
+    if effort in listed or effort not in EFFORT_LEVELS:
+        return effort
+    below = [level for level in EFFORT_LEVELS[: EFFORT_LEVELS.index(effort)] if level in listed]
+    return below[-1] if below else effort
 
 
 _OWN_ENDPOINT = "MY_MODELS.json/"
@@ -204,12 +367,23 @@ An id without its route holds no ``/``, so such a model equals only itself.
 """
 
 
+def _model_id(sent: str, own_endpoint: bool) -> str:
+    """Return the id two routes to one model share, for the model id *sent* to the provider.
+
+    Args:
+        sent: The model id of the request, with or without its route.
+        own_endpoint: Whether it goes to a ``MY_MODELS.json`` endpoint,
+            which serves the id as it is spelled (:data:`_OWN_ENDPOINT`).
+    """
+    return _OWN_ENDPOINT + sent if own_endpoint else _twin_key(sent.rsplit("/", 1)[-1])
+
+
 def _model_and_effort(
     model_name: str,
     model_config: dict[str, Any] | None = None,
     registered: dict[str, Any] | None = None,
-) -> tuple[str, str]:
-    """Return *model_name* as its model id without the route, and its reasoning effort.
+) -> tuple[str, str, str]:
+    """Return *model_name* as its model id without the route, its reasoning effort and its thinking.
 
     The name is read in the order the model factory reads it
     (:func:`~kiss.core.models.model_info.model`): a redundant provider
@@ -231,17 +405,58 @@ def _model_and_effort(
     ``MY_MODELS.json`` model with an endpoint of its own keeps the
     whole name it is registered under, letter for letter and behind
     :data:`_OWN_ENDPOINT`: that name is what its gateway serves,
-    whatever bundled model or other registered name it resembles.
+    whatever bundled model or other registered name it resembles.  It
+    has that endpoint in a run that goes there, by the launcher's rule
+    (``launch_model_config``): one given no configuration, or nothing
+    but framework flags; given a provider setting and no ``base_url``,
+    the factory calls the provider its name stands for.  A generated
+    effort alias of such a model runs on its base's endpoint and is
+    that gateway's model too
+    (:func:`~kiss.core.models.model_info._registered_endpoint`), while
+    a registered name sent to another ``base_url`` (:func:`_endpoint_url`)
+    is that gateway's, as any name sent there is.
 
-    The effort is the one the pair asks its provider for, read as the
-    adapter the model factory builds for the name reads it: the one
+    The effort is the one the tool turns of the run ask the provider
+    for, read as the agent and the adapter the model factory builds for
+    the name read it: the ``run_effort`` of *model_config* on a model
+    that takes an effort
+    (:func:`~kiss.core.models.model_info.run_effort`), else the one
     *model_config* sets (:func:`_asked_effort`), else the catalog
     entry's (``claude-fable-5-2`` runs at ``high``, as
     ``claude-fable-5-2-high`` does).  An ``-xhigh`` alias the catalog
     does not list runs at that level on the Codex CLI alone
     (``codex/gpt-6-astra-xhigh``): no other adapter reads the suffix, so
-    ``cc/opus-xhigh`` is ``cc/opus``.  Gemini has no level above
-    ``high`` and runs ``xhigh`` and ``max`` at it.
+    ``cc/opus-xhigh`` is ``cc/opus``.  Gemini runs a ``reasoning_effort``
+    of ``xhigh`` or ``max`` at the model's top level (``xhigh`` on
+    ``gemini-4-neon``, ``high`` on ``gemini-3-flash-preview``) and a
+    level of its own ``thinking_config`` as given, see
+    :func:`~kiss.core.models.gemini_model.thinking_fields`.  A Chat
+    Completions request with tools carries no effort to an endpoint
+    that refuses the two together (:func:`_chat_tool_turn`).
+
+    The thinking is what the run says of it beside the effort
+    (:func:`_thinking_of`): Anthropic's ``thinking`` parameter where it
+    is not the model's default (:func:`_claude_thinking`), and the
+    ``max_tokens`` and ``enabled`` of a Responses request's
+    ``reasoning``.  ``""`` when it says nothing: the default, which
+    every route to a model stands for.
+
+    All three are those of the request's body, into which the OpenAI
+    and Anthropic SDKs merge ``extra_body`` of *model_config* last, key
+    by key: its ``model``, and the field of the request's API that
+    holds the effort (``reasoning`` of a Responses request,
+    ``reasoning_effort`` of a Chat Completions one, ``output_config``
+    and ``thinking`` of Anthropic's), stand for the adapter's.  A level
+    the route lowers is the one it runs (:func:`_level_run`): Claude
+    Code's, and OpenRouter's for the OpenAI model it is asked for, at
+    whatever name and ``base_url`` the run reaches it (:func:`_endpoint`).
+
+    What a provider does with a request once it is sent is not in the
+    key: an endpoint that refuses the level (the Chat Completions
+    adapter then sends the turn again without an effort, every time
+    alike) or a Gemini model that refuses a thinking configuration, and
+    what OpenRouter runs a Claude or Gemini model at when asked for a
+    level the model lacks, which nobody measured.
 
     Args:
         model_name: A model name as the catalog spells it.
@@ -253,14 +468,26 @@ def _model_and_effort(
             itself.  Read here when omitted.
     """
     name = model_name.strip()
-    config = model_config or {}
     if registered is None:
         registered = _read_my_models()
-    own_endpoint = _is_registered_endpoint_model(name, registered)
-    if not own_endpoint:
+    own_config = custom_model_config(name, registered)
+    config = (
+        own_config if model_config is None else framework_flags_over(model_config, own_config)
+    ) or {}
+    # The factory's rule: a name registered with an endpoint stays as written in a run sent to one.
+    kept = bool(config.get("base_url")) and _is_registered_endpoint_model(name, registered)
+    if not kept:
         name = _strip_provider_prefix(name)
+    built = name  # the name the factory builds the adapter with
+    info = _lookup_model_info(built, registered)
+    found = _registered_endpoint(built, registered)
+    sent_to = _endpoint_url(str(config.get("base_url") or ""))
+    own_endpoint = found is not None and sent_to == _endpoint_url(_entry_str(found[1], "endpoint"))
+    level = run_effort(info, config)
+    if level:
+        config = {**config, "reasoning_effort": level}  # as ``KISSAgent._turn_effort`` writes it
     alias = name  # the name the catalog lists the effort under
-    bedrock = not own_endpoint and name.startswith(BEDROCK_PREFIX)
+    bedrock = not kept and name.startswith(BEDROCK_PREFIX)
     gateway = bedrock and "base_url" in config
     if bedrock and not gateway:
         # Bedrock is sent the id, which carries no effort suffix.
@@ -270,30 +497,62 @@ def _model_and_effort(
     base = _strip_thinking_alias(name, registered)
     if gateway:
         # The gateway's adapter reads the alias and the level off the name as written.
-        # Its module loads the OpenAI SDK: imported on this route only, under the lock.
-        from kiss.core.models.model import import_provider_module
-
         adapter = import_provider_module("kiss.core.models.openai_compatible_model")
         thinking = adapter._model_thinking_level(name, registered)
         base = bedrock_claude_name(base) or bedrock_openai_name(base) or base
     else:
-        info = _lookup_model_info(alias, registered)
-        thinking = info.thinking if info else None
-    # The factory's order: an endpoint of its own, an OpenAI-compatible vendor, a native route.
-    if own_endpoint or "base_url" in config or _match_openai_compatible_provider(name):
+        entry = info if alias == built else _lookup_model_info(alias, registered)
+        thinking = entry.thinking if entry else None
+    # The factory's order: an endpoint of the run's, an OpenAI-compatible vendor, a native route.
+    if "base_url" in config or _match_openai_compatible_provider(name):
         route = _OPENAI_COMPATIBLE
     else:
         route = _native_provider(name) or ""
-    effort = _asked_effort(route, config)
+    model = _model_id(base, own_endpoint)
+    if route == "Gemini":
+        return model, _gemini_effort(built, info, config, registered), ""
+    asked = _asked_effort(route, config)
+    effort = asked
     if effort is None:
         suffix = name[len(base):].lstrip("-") if route == "Codex CLI" else ""
         effort = thinking or suffix
     effort = effort.lower()
-    if route == "Gemini" and effort in ("xhigh", "max"):
-        effort = "high"
-    if own_endpoint:
-        return _OWN_ENDPOINT + base, effort
-    return _twin_key(base.rsplit("/", 1)[-1]), effort
+    # What the SDK merges into the body last stands for what the adapter wrote there.
+    extra_body = config.get("extra_body")
+    body: dict[str, Any] = extra_body if isinstance(extra_body, dict) else {}
+    if route in ("Anthropic", "Bedrock"):
+        effort = _effort_of(body.get("output_config", {"effort": effort}))
+        sent_model = alias
+        if "model" in body and not bedrock:  # Bedrock reads the model off the URL
+            sent_model = str(body["model"])
+            model = _model_id(sent_model, own_endpoint)
+        return model, effort, _claude_thinking(alias, sent_model, config, body)
+    if route != _OPENAI_COMPATIBLE:
+        # A CLI: no request body, and Claude Code's lowers a level the model lacks.
+        return model, _level_run(base, effort) if route == "Claude Code CLI" else effort, ""
+    api, with_effort = "responses", True  # GPT on Bedrock speaks the Responses API
+    if (gateway or not bedrock) and not _builds_responses_adapter(built, info, registered, config):
+        api, with_effort = _chat_tool_turn(
+            built, registered, config, asked is not None or bool(thinking)
+        )
+    chat = import_provider_module("kiss.core.models.openai_compatible_model")
+    sent_model = str(body.get("model", chat._provider_model_name(built, registered)))
+    if "model" in body:
+        model = _model_id(sent_model, own_endpoint)
+    reasoning: Any = None  # a Chat Completions request has no such parameter
+    if api == "responses":
+        native = config.get("reasoning")
+        written = {**(native if isinstance(native, dict) else {}), "effort": effort}
+        reasoning = body.get("reasoning", written)
+        effort = _effort_of(reasoning)
+    else:
+        effort = str(body.get("reasoning_effort", effort if with_effort else "") or "").lower()
+    vendor = _endpoint(built, config)[1]
+    listed = f"openrouter/{sent_model}"  # the catalog name of a model OpenRouter is asked for
+    at_openrouter = vendor is not None and vendor.name == "openrouter"
+    if at_openrouter and listed.startswith(_OPENAI_OPENROUTER_PREFIXES):
+        effort = _level_run(listed, effort)
+    return model, effort, _thinking_of(reasoning)
 
 
 def same_model_and_effort(
@@ -311,8 +570,12 @@ def same_model_and_effort(
     ``claude-fable-5-2-max``); the effort does (``claude-fable-5-2-max``
     and ``claude-fable-5-2-medium`` differ, as do two models of one
     family), and the effort a model configuration sets, as
-    ``reasoning_effort`` or in the provider's own spelling, outranks the
-    one the name stands for.  A CLI alias (``cc/opus``) is a
+    ``run_effort``, ``reasoning_effort`` or in the provider's own
+    spelling, outranks the one the name stands for.  So does how much
+    thinking it asks for beside the effort (Anthropic's ``thinking``
+    budget, ``reasoning.max_tokens`` on OpenRouter), and what its
+    ``extra_body`` puts in the request in their place
+    (:func:`_model_and_effort`).  A CLI alias (``cc/opus``) is a
     name of its own and equals only itself, as does a ``MY_MODELS.json``
     model with an endpoint of its own.
 

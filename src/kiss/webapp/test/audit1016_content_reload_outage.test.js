@@ -29,8 +29,8 @@ const {
   send,
   sleep,
   click,
-  all,
   ofType,
+  questionButton,
   openDirtyContentTab,
 } = require('./ui_antipattern_harness');
 
@@ -41,7 +41,8 @@ async function testReloadSwallowedByOutageKeepsEdits() {
   await openDirtyContentTab(ctx);
   const editor = created[0].editor;
 
-  // Save -> the daemon refuses (changed on disk) -> the conflict toast.
+  // Save -> the daemon refuses (changed on disk) -> the question, asked
+  // in the tab.
   click(win, win.document.querySelector('.content-save-btn'));
   const saves = ofType(posted, 'saveFile');
   assert.strictEqual(saves.length, 1, 'Save sends one saveFile');
@@ -52,10 +53,12 @@ async function testReloadSwallowedByOutageKeepsEdits() {
     conflict: true,
     error: 'notes.txt changed on disk',
   });
-  const reload = all(win, '.kiss-notification-action').find(
-    b => b.textContent.trim() === 'Reload from disk',
+  const conflict = win.document.querySelector(
+    '.content-tab-view .inline-question[data-question-id^="file-save-conflict-"]',
   );
-  assert.ok(reload, "the conflict toast offers 'Reload from disk'");
+  assert.ok(conflict, 'the save conflict is asked in the tab');
+  const reload = questionButton(conflict, 'Reload from disk');
+  assert.ok(reload, "the question offers 'Reload from disk'");
   click(win, reload);
   assert.strictEqual(
     ofType(posted, 'openFile').length,

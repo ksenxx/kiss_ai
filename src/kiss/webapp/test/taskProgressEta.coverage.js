@@ -3,8 +3,8 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// Coverage gate: requires 100% line coverage of the Task Progress
-// subpanel's time-remaining code in media/main.js (the region fenced
+// Coverage gate: requires 100% line coverage of the time-remaining
+// code of the task's progress in media/main.js (the region fenced
 // by `// tasketa-coverage:start` / `// tasketa-coverage:end`) when
 // running the functional jsdom suite in test/taskProgressEta.test.js.
 // A line counts as covered only when every byte of its code ran, so an

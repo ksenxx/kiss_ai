@@ -50,6 +50,8 @@ const {
   key,
   openExplorer,
   forbidNativeDialogs,
+  question,
+  questionButton,
 } = require('./ui_antipattern_harness');
 
 function makePage(beforeMain) {
@@ -76,16 +78,21 @@ function makePage(beforeMain) {
 const WD = '/ws/repo';
 const OTHER = '/data/other';
 
-/** Answer the in-page Delete question (it replaced window.confirm). */
-function confirmDelete(win) {
-  const toast = win.document.querySelector(
-    '[data-notification-id="fs-delete"]',
+/**
+ * Answer the Delete question (it replaced window.confirm), which must
+ * be asked in *row*, the row its menu was opened on, and not in the
+ * notification area.
+ */
+function confirmDelete(win, row) {
+  const asked = question(win, 'fs-delete');
+  assert.ok(asked, 'Delete asks in-page first');
+  assert.strictEqual(asked.parentNode, row, 'in the row of the entry');
+  assert.strictEqual(
+    all(win, '[data-notification-id="fs-delete"]').length,
+    0,
+    'not in the notification area',
   );
-  assert.ok(toast, 'Delete asks in-page first');
-  const btn = Array.from(
-    toast.querySelectorAll('.kiss-notification-action'),
-  ).find(b => b.textContent.trim() === 'Delete');
-  click(win, btn);
+  click(win, questionButton(asked, 'Delete'));
 }
 
 function menuLabels(win) {
@@ -552,13 +559,13 @@ async function main() {
     // nested copy to the working directory.
     rightClick(win, rowFor(win, SUB + '/x.txt', SUB));
     click(win, menuItem(win, 'Delete'));
-    confirmDelete(win);
+    confirmDelete(win, rowFor(win, SUB + '/x.txt', SUB));
     let fsReq = ofType(posted, 'fsAction').pop();
     assert.strictEqual(fsReq.action, 'delete');
     assert.strictEqual(fsReq.workDir, SUB);
     rightClick(win, rowFor(win, SUB + '/x.txt', WD));
     click(win, menuItem(win, 'Delete'));
-    confirmDelete(win);
+    confirmDelete(win, rowFor(win, SUB + '/x.txt', WD));
     fsReq = ofType(posted, 'fsAction').pop();
     assert.strictEqual(fsReq.workDir, WD);
     // 2026-11-04 W3 F1: both rows of the one folder selected are one
@@ -878,7 +885,7 @@ async function main() {
     const tabsBefore = all(win, '.chat-tab').length;
     rightClick(win, rowFor(win, WWD + '\\folder'));
     click(win, menuItem(win, 'Delete'));
-    confirmDelete(win);
+    confirmDelete(win, rowFor(win, WWD + '\\folder'));
     const del = ofType(posted, 'fsAction').pop();
     assert.strictEqual(del.action, 'delete');
     assert.strictEqual(del.workDir, WWD);

@@ -30,8 +30,9 @@ const {installTokenisedCss} = require('./designTokens');
 // adds their rows.
 const ROWS = [
   ['.meta-section', ':scope > .meta-section-hdr'],
-  ['#sidebar', '.sidebar-refresh-row'],
+  ['#sidebar', '.sidebar-expand-row'],
   ['#app', null],
+  ['#content-pane', ':scope > #content-tab-bar'],
   ['#settings-panel', null],
   ['#tricks-panel', null],
   ['#folder-picker', '.folder-picker-hdr'],
@@ -42,13 +43,16 @@ const ROWS = [
 /**
  * Lay out the section bodies of the right sidebar, which jsdom does
  * not: each is `height` px tall, as in a sidebar whose expanded
- * bodies share it equally (test/metaPanelSections.test.js).  Every
- * other element keeps jsdom's empty geometry.
+ * bodies share it equally (test/metaPanelSections.test.js), in a
+ * sidebar tall enough for them all, so that nothing of it is cut off.
+ * Every other element keeps jsdom's empty geometry.
  */
 function layOutSectionBodies(win, height) {
   const proto = win.Element.prototype;
   const jsdomRect = proto.getBoundingClientRect;
   proto.getBoundingClientRect = function () {
+    if (this.id === 'meta-panel')
+      return {top: 0, bottom: 10000, height: 10000, left: 0, right: 300, width: 300};
     if (!this.classList.contains('meta-section-body'))
       return jsdomRect.call(this);
     return {top: 0, bottom: height, height, left: 0, right: 300, width: 300};

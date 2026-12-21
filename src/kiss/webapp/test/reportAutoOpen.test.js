@@ -70,6 +70,8 @@ function makePage(opts) {
   return makeChatPage({
     bodyClass: 'remote-chat',
     url: opts.url,
+    // The page starts from `storage` alone, which the tests compare.
+    compactMode: null,
     initialState: before ? plain(before.getState()) : undefined,
     beforeScripts: win => {
       if (opts.brokenMarked) brokenMarked(win);

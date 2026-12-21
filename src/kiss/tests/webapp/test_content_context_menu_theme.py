@@ -52,7 +52,7 @@ MENU_JS = Path(__file__).resolve().parents[2] / "webapp" / "media" / "contentCon
 # and posts itself a stylesheet for the menu the way the host does: the
 # menu listens to the host alone.
 PAGE = b"""<!DOCTYPE html><html><head><style>
-body { --menu-bg: rgb(250, 250, 250); --fg: rgb(11, 11, 11); --border: rgb(1, 2, 3);
+body { --menu-bg: rgb(248, 250, 252); --fg: rgb(11, 15, 20); --border: rgb(1, 2, 3);
        --hover: rgb(4, 5, 6); --radius-lg: 9px; }
 </style></head><body>
 <p id="text">Host text</p>
@@ -115,14 +115,14 @@ LOOK = """menu => {
 }"""
 
 HOST_LOOK = {
-    "background": "rgb(250, 250, 250)",
-    "color": "rgb(11, 11, 11)",
+    "background": "rgb(248, 250, 252)",
+    "color": "rgb(11, 15, 20)",
     "border": "rgb(1, 2, 3)",
     "radius": "9px",
     "shadow": "rgba(0, 0, 0, 0.45) 0px 12px 40px 0px",
     "font": 'system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
     "row": "rgb(4, 5, 6)",
-    "key": "rgb(137, 135, 129)",
+    "key": "rgb(131, 145, 160)",
 }
 
 

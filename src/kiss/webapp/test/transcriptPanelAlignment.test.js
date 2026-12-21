@@ -246,7 +246,10 @@ function testThinkingIsPlainTextInsideThoughts() {
 }
 
 // Only the user's words sit in a bubble: a neutral wash
-// (--bubble-user-tint) with one 10px corner all round and no outline.
+// (--bubble-user-tint) with one 10px corner all round under a subtle
+// 1px hairline in the panel border colour (--border; JSDOM drops a
+// var() border colour, so test_codex_task_panel_style.py checks it in
+// Chromium).
 // The agent's side is plain on the canvas: a tool call is a line with
 // no fill and no frame, and the result is prose under a hairline.
 // JSDOM hands back the unresolved var() names of the colours, which is
@@ -281,8 +284,13 @@ function testOnlyTheUserPanelsAreBubbles() {
     );
     assert.strictEqual(
       cs.borderTopStyle,
-      'none',
-      'the ' + name + ' draws no outline',
+      'solid',
+      'the ' + name + ' draws a hairline',
+    );
+    assert.strictEqual(
+      cs.borderTopWidth,
+      '1px',
+      'the ' + name + ' hairline is 1px wide',
     );
   }
   const taskText = userPanels['task panel'].querySelector('.task-panel-text');

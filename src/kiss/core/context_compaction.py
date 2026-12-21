@@ -121,6 +121,22 @@ HANDOFF_PROXIMITY_FRACTION = 0.8
 """No compaction once the context reaches this share of the hand-off limit:
 the remaining headroom (20 % of the limit, ~70k tokens for a 350k limit)
 is 15-35 steps, fewer than a compaction needs to pay for itself."""
+PAYBACK_FLOOR_CAP = 0.35
+"""The most :func:`payback_floor` asks for once the context is past
+:data:`PAYBACK_CAP_FROM_FRACTION` of the hand-off limit, with lever
+``payback`` (``Config.cache_capped_payback_floor``).  The floor prices a
+compaction against the cache reads it saves and not against the hand-off
+it avoids: a session that cannot drop 44% of its context (Claude Fable
+5.1 and 5.2) grows until it hands off, which costs a summarizer call
+($1.22 and 230 seconds) and the fifteen steps the new session is behind
+by the time it edits files as often as the old one did (2,328 hand-offs
+recorded from 2026-12-05 to 12-19).  Replayed on the 8,498 tasks of
+those days, a cap of 0.35 costs 1.1% less than none and hands off 20%
+less often; 0.30 costs the same with 29% fewer hand-offs, 0.25 costs
+0.5% more than 0.35.  With a hand-off priced without the fifteen steps,
+0.35 costs 0.7% more than none, 0.30 1.8% and 0.25 3.2%."""
+PAYBACK_CAP_FROM_FRACTION = 0.5
+"""Share of the hand-off limit past which :data:`PAYBACK_FLOOR_CAP` applies."""
 CHARS_PER_TOKEN = 2.55
 """Characters of tool text per token of a Claude model, used to turn dropped
 text into tokens.  Measured on the steps recorded from 2026-11-11 to 11-13
@@ -136,7 +152,11 @@ CLEAR_PRICE_RATIO = 50.0
 settings are stated for (Claude Fable 5.2: $10 against $0.20 per million
 tokens); :func:`clear_thresholds` scales them to another model's ratio."""
 STUB_PREVIEW_CHARS = 200
-PROTECTED_TOOLS = frozenset({"Edit", "Write", "finish"})
+PROTECTED_TOOLS = frozenset({"Write", "finish"})
+"""Tools whose results are never compacted.  ``Edit`` is not one of them:
+its result shows lines of the file as that edit left them, which later
+edits replace, and the stub's preview keeps its first line, the one that
+says the edit was applied and to which file."""
 STUB_PREFIX = "[compacted tool output"
 ARGUMENT_STUB_PREFIX = "[compacted argument"
 """Opens the stub of a compacted tool-call argument."""
@@ -709,6 +729,7 @@ def should_compact(
     handoff_tokens: float | None,
     target_tokens: int | None = None,
     cache_discount: float | None = None,
+    cap_payback: bool = False,
 ) -> bool:
     """Decide whether a planned compaction pays for the prompt-cache miss it causes.
 
@@ -722,19 +743,30 @@ def should_compact(
             ``None`` applies the floor of a context below it.
         cache_discount: The model's cache-read price over its input price
             (see :func:`payback_floor`); ``None`` when unknown.
+        cap_payback: Lever ``payback`` (``Config.cache_capped_payback_floor``):
+            the payback floor is at most :data:`PAYBACK_FLOOR_CAP` once the
+            context is past :data:`PAYBACK_CAP_FROM_FRACTION` of a known
+            hand-off limit.
 
     Returns:
         ``True`` when the drop is at least :data:`MIN_DROP_FRACTION` of
         the context (:data:`MIN_DROP_FRACTION_ABOVE_TARGET` once the
         context is past *target_tokens*), at least the
-        :func:`payback_floor` of the model's cache discount, and the
-        session is still below :data:`HANDOFF_PROXIMITY_FRACTION` of its
-        hand-off limit.
+        :func:`payback_floor` of the model's cache discount (capped as
+        *cap_payback* says), and the session is still below
+        :data:`HANDOFF_PROXIMITY_FRACTION` of its hand-off limit.
     """
     floor = MIN_DROP_FRACTION
     if target_tokens is not None and context_tokens >= target_tokens:
         floor = MIN_DROP_FRACTION_ABOVE_TARGET
-    floor = max(floor, payback_floor(cache_discount))
+    payback = payback_floor(cache_discount)
+    if (
+        cap_payback
+        and handoff_tokens is not None
+        and context_tokens >= PAYBACK_CAP_FROM_FRACTION * handoff_tokens
+    ):
+        payback = min(payback, PAYBACK_FLOOR_CAP)
+    floor = max(floor, payback)
     if dropped_tokens < floor * context_tokens:
         return False
     if handoff_tokens is not None and context_tokens >= HANDOFF_PROXIMITY_FRACTION * handoff_tokens:

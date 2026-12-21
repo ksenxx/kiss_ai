@@ -1379,5 +1379,8 @@ def test_git_failures_and_missing_token(backend, git_env, tmp_path: Path) -> Non
     assert failed["ok"] is False and failed["output"]
     assert json.loads(b.overleaf_git_clone("p1", "~no_such_user_kiss_test/c2"))["ok"] is False
     b._git_token = ""
-    assert "git_token not configured" in b.overleaf_git_clone("p1", str(tmp_path / "c3"))
+    missing = json.loads(b.overleaf_git_clone("p1", str(tmp_path / "c3")))
+    assert "git_token not configured" in missing["error"]
+    # The page where the token is made goes through the browser hand-off.
+    assert "https://www.overleaf.com/user/settings" in missing["instructions"]
     assert "git_token not configured" in b.overleaf_git_sync(str(tmp_path))

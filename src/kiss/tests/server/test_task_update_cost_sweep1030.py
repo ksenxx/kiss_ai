@@ -5,7 +5,7 @@
 """End-to-end: a stopped task update reports what it spent.
 
 ``TaskUpdate.cost`` is the spend of the last run, shown on the
-task-info panel's status line.  ``TaskUpdateRunner._run`` set it only
+Task Info line's status line.  ``TaskUpdateRunner._run`` set it only
 from a run that returned: an update child that was stopped (or failed)
 reported $0 although its spend had been charged to the task.
 

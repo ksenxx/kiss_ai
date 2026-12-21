@@ -42,7 +42,7 @@ from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any, Union, get_args, get_origin
 
-from kiss.core import stop_signal
+from kiss.core import model_access, stop_signal
 from kiss.core.context_compaction import ARGUMENT_STUB_PREFIX
 from kiss.core.kiss_error import KISSError
 from kiss.core.locked import locked_call
@@ -285,10 +285,14 @@ class Attachment:
         data: Raw file bytes.
         mime_type: MIME type string (e.g. "image/jpeg", "application/pdf",
             "audio/mpeg", "video/mp4").
+        path: The absolute path of the file the bytes were read from, on
+            the machine the task runs on; ``""`` when unknown (a pasted
+            image, a file from another machine).
     """
 
     data: bytes
     mime_type: str
+    path: str = ""
 
     @staticmethod
     def from_bytes(data: bytes, mime_type: str) -> "Attachment":
@@ -741,6 +745,10 @@ def _record_transcription_fee(transcript: Any) -> None:
     )
 
 
+OPENAI_HOST_URL = "https://api.openai.com/v1"
+"""The address of the OpenAI API itself, which ``OPENAI_BASE_URL`` replaces for the SDK."""
+
+
 def transcribe_audio(
     data: bytes,
     mime_type: str,
@@ -788,12 +796,17 @@ def transcribe_audio(
     # ``client.audio`` imports this lazily; done here, under the lock.
     import_provider_module("openai.resources.audio")
 
-    key = api_key or os.environ.get("OPENAI_API_KEY", "")
+    key = api_key or model_access.environment_key("OPENAI_API_KEY")
     if not key:
         raise ValueError("OpenAI API key is required for audio transcription")
 
     ext = _AUDIO_MIME_TO_EXT.get(mime_type, ".mp3")
-    client = openai.OpenAI(api_key=key, timeout=httpx.Timeout(120.0, connect=10.0), max_retries=2)
+    # Given no address the SDK takes OPENAI_BASE_URL, which is the machine's and holds
+    # for the machine's key: a guest's own key is sent to OpenAI's own host alone.
+    base_url = None if model_access.machine_credentials_usable("openai") else OPENAI_HOST_URL
+    client = openai.OpenAI(
+        api_key=key, base_url=base_url, timeout=httpx.Timeout(120.0, connect=10.0), max_retries=2,
+    )
     # Abortable pool: a Stop also reaches a request still setting up its
     # connection.  The private client is closed with the call.
     make_pool_abortable(client._client)
@@ -899,6 +912,43 @@ def openrouter_reported_cost(response: Any) -> float | None:
         return cost
     upstream = _get_attr_or_key(_get_attr_or_key(usage, "cost_details"), "upstream_inference_cost")
     return _usd_amount(cost + (_usd_amount(upstream) or 0.0))
+
+
+# The request header that asks OpenRouter for the routing metadata of a
+# reply, where a Responses reply names the provider that served it
+# (:func:`openrouter_provider`).
+OPENROUTER_METADATA_HEADER = "X-OpenRouter-Metadata"
+
+
+def openrouter_provider(response: Any) -> str | None:
+    """Return the name of the upstream provider OpenRouter served *response* from.
+
+    OpenRouter serves one model id from several providers (``Anthropic``,
+    ``Google``, ``Azure``), each with a prompt cache of its own, so a
+    cache hit rate has to be read by provider.  A Chat Completions reply
+    names it in ``provider``, as does every chunk of its stream.  A
+    Responses reply names it only in the routing metadata a request asks
+    for with :data:`OPENROUTER_METADATA_HEADER`: the entry of
+    ``openrouter_metadata.endpoints.available`` that is ``selected``
+    (seen live on 2026-12-19 in a blocking reply and in the response of
+    the event that ends a stream).
+
+    Args:
+        response: An OpenRouter reply (chat completion, Responses object,
+            final stream chunk) or the dict form of one.
+
+    Returns:
+        The provider's name, or ``None`` when the response names none.
+    """
+    provider = _get_attr_or_key(response, "provider")
+    if not provider:
+        metadata = _get_attr_or_key(response, "openrouter_metadata")
+        available = _get_attr_or_key(_get_attr_or_key(metadata, "endpoints"), "available")
+        for endpoint in available if isinstance(available, list) else ():
+            if _get_attr_or_key(endpoint, "selected") is True:
+                provider = _get_attr_or_key(endpoint, "provider")
+                break
+    return provider if isinstance(provider, str) and provider else None
 
 
 def _iter_jsonl(lines: Iterable[str]) -> Iterator[Any]:
@@ -1637,6 +1687,18 @@ FRAMEWORK_ONLY_CONFIG_KEYS = frozenset(
         # ``True``: the model reads exactly what the agent and its tools
         # say, without the framework's own additions (see ``plain_io``).
         "plain_io",
+        # The reasoning effort a run's turns are made at ("low", ...) unless
+        # a retry or the routine-turn effort names another: the agent sends
+        # it as ``reasoning_effort`` to a model that accepts one
+        # (``KISSAgent._turn_effort``).
+        "run_effort",
+        # ``"fast"``: ask the provider for its faster serving of the same
+        # model, at the provider's higher price for it: the Anthropic API's
+        # fast mode (``AnthropicModel._create_message_at_run_speed``) and
+        # OpenRouter's fast service tier
+        # (``OpenAICompatibleModel._config_request_params``).  A model or
+        # an endpoint without one is served as without the key.
+        "run_speed",
     }
 )
 
@@ -1824,6 +1886,12 @@ class Model(ABC):
     #: at most.
     send_once = False
 
+    #: The name and the configuration the factory was asked for
+    #: (:func:`~kiss.core.models.model_info.model`), by which
+    #: :meth:`_reuse_client` asks again whether the caller may make this
+    #: model's calls.  ``None`` for an adapter built without the factory.
+    access: tuple[str, dict[str, Any] | None] | None = None
+
     @contextlib.contextmanager
     def native_tools_exposed(
         self,
@@ -1914,10 +1982,22 @@ class Model(ABC):
         or header between turns) the client is rebuilt with *build* and
         the replaced one closed so its pool is released at once.
 
+        Whether the caller may still make this model's calls is asked
+        here again, as the factory asked it
+        (:func:`kiss.core.model_access.model_refusal`): on a machine
+        with guests, the key an adapter was built with may have been
+        the owner's to lend, and is the guest's only while it is shared.
+
         Args:
             inputs: Everything *build* reads (API key, endpoint, headers…).
             build: The zero-argument SDK client constructor.
+
+        Raises:
+            KISSError: The caller may no longer make this model's calls.
         """
+        refusal = model_access.model_refusal(*self.access) if self.access else ""
+        if refusal:
+            raise KISSError(refusal)
         if self.client is not None and inputs == self._client_inputs:
             return
         replaced = self.client
@@ -2201,6 +2281,13 @@ class Model(ABC):
         Returns:
             The raw provider response of the ping (a billed request the
             caller accounts for), or ``None`` when no request was sent.
+
+        Raises:
+            ~kiss.core.prompt_cache_keepalive.PingFailedError: The reply
+                reports a failure of its own.  It is billed all the same,
+                so the error carries it, and it kept nothing warm.
+            Exception: Any other failure of the ping, which left no reply
+                to account for.
         """
         return None
 

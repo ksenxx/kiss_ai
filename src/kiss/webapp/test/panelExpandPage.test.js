@@ -14,7 +14,9 @@
 // window back, the Chats drawer gives back its own only, a sidebar
 // whose drawer is closed is in reach while a sub panel of it fills
 // the window, and the docked sidebar stays in reach beside a file
-// shown next to the chat.  The page and what is true of a
+// shown next to the chat.  The content pane fills the window with
+// the row of its tabs on either layout, and the chat view keeps the
+// tabs of its sub-agents.  The page and what is true of a
 // panel on it are in test/panelExpandPage_helpers.js, for the suites
 // that show more panels on this page.
 //
@@ -54,7 +56,6 @@ const {
 
 // The sub panels of the right sidebar, by id.
 const SECTIONS = [
-  'meta-section-info',
   'meta-users',
   'meta-explorer',
   'meta-skills',
@@ -62,12 +63,24 @@ const SECTIONS = [
   'meta-recommendations',
 ];
 
-/** Show the Recommendations sub panel, which is hidden while it has no task. */
+/** Show the Recommendations sub panel, which is hidden until its machine has answered. */
 function recommend(page) {
   send(page.win, {
     type: 'recommendations',
     generatedAt: Date.now(),
     tasks: ['Write the release notes'],
+  });
+}
+
+/** The daemon opens the file `name` of the chat in tab `tabId` in a tab. */
+function showFile(page, name, tabId = 'a1') {
+  send(page.win, {
+    type: 'fileContent',
+    tabId,
+    path: '/ws/' + name,
+    name,
+    content: '# ' + name,
+    version: 'v1',
   });
 }
 
@@ -83,36 +96,42 @@ function openFile(page) {
     task: 'the task',
     events: [],
   });
-  send(page.win, {
-    type: 'fileContent',
-    tabId: 'a1',
-    path: '/ws/notes.md',
-    name: 'notes.md',
-    content: '# Notes',
-    version: 'v1',
-  });
+  showFile(page, 'notes.md');
+}
+
+/** The names on the tabs of the tab row `list`, in order. */
+function tabNames(list) {
+  return Array.from(
+    list.querySelectorAll('.chat-tab-label'),
+    label => label.textContent,
+  );
 }
 
 // At load every sub panel of the right sidebar has its button last in
 // its header, named in the words of that header; the Chats panel has
-// it last in the row of its refresh button, and the chat view, which
-// has no header row, over its corner.  No other button is on the page.
+// it in the row over its New row, and the chat view, which has no
+// header row, over its corner.  No other button is on the page.
 function testEveryPanelOfThePageHasItsButton() {
   const page = makePage();
   const all = sections(page);
   const ids = all.map(section => section.id);
-  for (const id of SECTIONS) assert.ok(ids.includes(id), id);
+  assert.deepStrictEqual(ids, SECTIONS);
   for (const section of all) {
     assertButton(section, sectionName(section));
     assert.strictEqual(section.querySelectorAll('.kiss-expand-btn').length, 1);
   }
-  assert.strictEqual(sectionName(el(page, 'meta-section-info')), 'Task Info');
+  assert.strictEqual(
+    sectionName(el(page, 'meta-recommendations')),
+    'Recommendations',
+  );
   assert.strictEqual(
     sectionName(el(page, 'meta-apps')),
     'Connectors \u00b7 Schedule \u00b7 Spend',
   );
   assertButton(el(page, 'sidebar'), 'chats');
   assertButton(el(page, 'app'), 'chat');
+  // The content pane has it last in the row of its tabs.
+  assertButton(el(page, 'content-pane'), 'contents');
   // What opens in the flow of the page and is in the page from the
   // start: the settings, the promptlets and the sign-in panel.
   assertButton(el(page, 'settings-panel'), 'settings');
@@ -120,7 +139,7 @@ function testEveryPanelOfThePageHasItsButton() {
   assertButton(el(page, 'signin-modal'), 'sign-in');
   assert.strictEqual(
     page.doc.querySelectorAll('.kiss-expand-btn').length,
-    all.length + 5,
+    all.length + 6,
   );
   assertBack(page, 'nothing fills the window at load');
   closePage(page);
@@ -623,6 +642,175 @@ function testEscapeClosesOneThingAtATime() {
   closePage(narrow);
 }
 
+// The content pane is on the page while a file, browser or terminal
+// tab is: before that it has nothing to fill the window with.  Beside
+// the chat it fills the window and comes back like every panel, a
+// column of its own with its tabs in its row.  A file that opens
+// meanwhile shows there, one picked in the Explorer under the pane
+// too (the pane keeps the window: it shows the file), and the pane
+// gives the window back when its last tab closes.
+async function testContentPaneFillsTheWindowBesideTheChat() {
+  const page = makePage();
+  const {win, posted, PE} = page;
+  const pane = el(page, 'content-pane');
+  const list = el(page, 'content-tab-list');
+  assert.strictEqual(computedDisplay(page, pane), 'none');
+  PE.expand(pane);
+  assertBack(page, 'no tab is open');
+  openFile(page);
+  assert.strictEqual(computedDisplay(page, pane), 'contents');
+  assertFillsAndComesBack(page, pane, 'contents');
+  click(win, buttonOf(pane));
+  assert.strictEqual(computedDisplay(page, pane), 'flex');
+  showFile(page, 'more.md');
+  assertFills(page, pane, 'contents');
+  assert.deepStrictEqual(tabNames(list), ['notes.md', 'more.md']);
+  click(win, el(page, 'meta-explorer-tab'));
+  const {token} = posted.filter(m => m.type === 'listDir').pop();
+  send(win, {
+    type: 'dirListing',
+    token,
+    path: '/ws',
+    root: '/ws',
+    entries: [{name: 'last.md', path: '/ws/last.md', isDir: false}],
+  });
+  click(win, page.doc.querySelector('.explorer-row.is-file'));
+  assert.strictEqual(posted.filter(m => m.type === 'openFile').length, 1);
+  assertFills(page, pane, 'contents');
+  for (const close of list.querySelectorAll('.chat-tab-close'))
+    click(win, close);
+  await settle();
+  assertBack(page, 'the last tab closed');
+  assert.strictEqual(computedDisplay(page, pane), 'none');
+  closePage(page);
+}
+
+// On a narrow page a file stands in the chat's place and the strip
+// lists the tabs: the pane's own row holds the button alone, without
+// a height, first in the page's column (the button hangs over the end
+// of the strip).  While the pane fills the window, over the strip,
+// its row lists the tabs, which switch there; the row is empty again
+// when the pane is back.  The row lists the files of every chat, and
+// one that closes while it is on show hands over to the nearest of
+// them, the file of another chat too (beside the pane the chat it
+// was reached from would come back): the pane gives the window back
+// when its last tab closes and the chat returns.
+async function testContentPaneFillsTheWindowInTheChatsPlace() {
+  const page = makePage({desktop: false});
+  const {win, doc} = page;
+  const pane = el(page, 'content-pane');
+  const own = el(page, 'content-tab-list');
+  const strip = el(page, 'tab-list');
+  const BOTH = ['notes.md', 'more.md'];
+  const picked = () =>
+    own.querySelector('.chat-tab.active .chat-tab-label')?.textContent;
+  openFile(page);
+  win._testApi.createNewTab();
+  showFile(page, 'more.md', win._testApi.getActiveTabId());
+  assert.ok(doc.body.classList.contains('content-tab-open'));
+  assert.deepStrictEqual([tabNames(strip), tabNames(own)], [BOTH, []]);
+  assert.strictEqual(computedDisplay(page, own), 'none', 'no empty tab list');
+  const row = win.getComputedStyle(el(page, 'content-tab-bar'));
+  assert.deepStrictEqual(
+    [row.display, row.order, row.height],
+    ['flex', '-2', '0px'],
+  );
+  assertButton(pane, 'contents');
+  click(win, buttonOf(pane));
+  assertFills(page, pane, 'contents');
+  assert.deepStrictEqual(tabNames(own), BOTH);
+  assert.strictEqual(picked(), 'more.md');
+  click(win, own.querySelectorAll('.chat-tab')[0]);
+  assert.strictEqual(picked(), 'notes.md');
+  assertFills(page, pane, 'contents');
+  click(win, buttonOf(pane));
+  assertBack(page, 'the button of the content pane');
+  assert.deepStrictEqual([tabNames(strip), tabNames(own)], [BOTH, []]);
+  click(win, buttonOf(pane));
+  click(win, own.querySelectorAll('.chat-tab')[1]);
+  click(win, own.querySelector('.chat-tab.active .chat-tab-close'));
+  await settle();
+  assert.strictEqual(picked(), 'notes.md', 'the file of the other chat');
+  assertFills(page, pane, 'contents');
+  click(win, own.querySelector('.chat-tab-close'));
+  await settle();
+  assertBack(page, 'the last tab closed');
+  assert.ok(!doc.body.classList.contains('content-tab-open'), 'the chat');
+  closePage(page);
+}
+
+// The chat view that fills the window keeps the row of its tabs: the
+// chat and its sub-agents, which switch there.  Beside the chat of
+// the desktop page the content pane goes meanwhile.
+function testChatThatFillsTheWindowKeepsTheTabsOfItsSubAgents() {
+  for (const desktop of [true, false]) {
+    const page = makePage({desktop});
+    const {win} = page;
+    const app = el(page, 'app');
+    const strip = el(page, 'tab-bar');
+    const root = win._testApi.getActiveTabId();
+    if (desktop) openFile(page);
+    const chat = desktop ? 'a1' : root;
+    for (const n of [1, 2])
+      send(win, {
+        type: 'openSubagentTab',
+        tab_id: chat + '-sub' + n,
+        parent_tab_id: chat,
+        description: 'child ' + n,
+        task_id: 'task-' + n,
+        isSubagentTab: true,
+      });
+    assert.ok(displayed(page, strip), 'precondition: the strip is on show');
+    click(win, buttonOf(app));
+    assertFills(page, app, 'chat');
+    assert.ok(displayed(page, strip), 'the tabs of the sub-agents stay');
+    assert.deepStrictEqual(tabNames(strip).slice(1), ['child 1', 'child 2']);
+    click(win, strip.querySelectorAll('.chat-tab')[1]);
+    assert.strictEqual(win._testApi.getActiveTabId(), chat + '-sub1');
+    assertFills(page, app, 'chat');
+    if (desktop)
+      assert.ok(!displayed(page, el(page, 'content-tab-area')), 'no file');
+    closePage(page);
+  }
+}
+
+// Escape closes one thing at a time in the content pane that fills
+// the window too: the menu of a tab goes before the pane, and the key
+// that gives up an address typed into the browser's box is the box's.
+function testEscapeInTheContentPaneClosesOneThingAtATime() {
+  const page = makePage({
+    extraScripts: ['contentContextMenu.js', 'browserTab.js'],
+  });
+  const {win, doc} = page;
+  const pane = el(page, 'content-pane');
+  const menu = () => el(page, 'tab-context-menu').classList.contains('open');
+  openFile(page);
+  click(win, buttonOf(pane));
+  const tab = el(page, 'content-tab-list').querySelector('.chat-tab');
+  tab.dispatchEvent(
+    new win.MouseEvent('contextmenu', {bubbles: true, cancelable: true}),
+  );
+  assert.ok(menu(), 'precondition: the menu of the tab is open');
+  key(win, doc.activeElement, 'Escape');
+  assert.ok(!menu(), 'the menu went');
+  assertFills(page, pane, 'contents');
+  send(win, {
+    type: 'openBrowserTab',
+    tab_id: 'browser__1',
+    url: 'https://local.test/',
+    title: 'Local',
+    focus: true,
+  });
+  const box = doc.querySelector('.browser-url');
+  box.value = 'https://typed.test/';
+  key(win, box, 'Escape');
+  assert.strictEqual(box.value, 'https://local.test/', 'the address is back');
+  assertFills(page, pane, 'contents');
+  key(win, buttonOf(pane), 'Escape');
+  assertBack(page, 'nothing was open in the content pane');
+  closePage(page);
+}
+
 async function runTests() {
   const tests = [
     testEveryPanelOfThePageHasItsButton,
@@ -639,6 +827,10 @@ async function runTests() {
     testDrawerAndThePanelsInIt,
     testSidebarBesideTheFileAndThePanelsInIt,
     testEscapeClosesOneThingAtATime,
+    testContentPaneFillsTheWindowBesideTheChat,
+    testContentPaneFillsTheWindowInTheChatsPlace,
+    testChatThatFillsTheWindowKeepsTheTabsOfItsSubAgents,
+    testEscapeInTheContentPaneClosesOneThingAtATime,
   ];
   for (const t of tests) {
     await t();

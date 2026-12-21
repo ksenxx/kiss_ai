@@ -48,9 +48,10 @@ const {
   showPane,
   ofType,
   menuItem,
-  toast,
-  toastButton,
-  toastInput,
+  all,
+  question,
+  questionButton,
+  questionInput,
   rightClick,
   openExplorer,
   explorerRow,
@@ -627,25 +628,30 @@ async function main() {
     );
   });
 
-  await test("F3: a commit menu's prompt opened after the move keeps the repository too", () => {
+  await test("F3: a commit menu's prompt picked after the move is not asked, so no branch goes to the new working directory", () => {
+    // The question would have to be asked under a commit of a graph that
+    // is about to show another repository: a notice says why it is not.
+    // (Asked before the move it is under its commit, and its branch goes
+    // to the commit's repository: ui_antipattern_review_fixes R1-1.)
     const {win, posted} = makePage();
     const row = openScm(win, posted);
     rightClick(win, row);
     pinWorkspace(win, '/ws/other');
     click(win, menuItem(win, 'Create Branch...'));
-    const prompt = toast(win, 'git-create-branch');
-    assert.ok(prompt, 'the branch name prompt is open');
-    const input = toastInput(prompt);
-    input.value = 'feature';
-    click(win, toastButton(prompt, 'Create branch'));
-    const branch = ofType(posted, 'gitAction').pop();
-    assert.strictEqual(branch.action, 'createBranch');
-    assert.strictEqual(branch.name, 'feature');
-    assert.strictEqual(branch.sha, SHA_A);
+    assert.strictEqual(question(win, 'git-create-branch'), null, 'not asked');
+    assert.strictEqual(all(win, '.inline-question').length, 0);
+    const notices = all(win, '.kiss-notification');
+    assert.strictEqual(notices.length, 1, 'a notice says why');
     assert.strictEqual(
-      branch.workDir,
-      WD,
-      'BUG: the branch went to the new working directory',
+      notices[0].querySelector('.kiss-notification-message').textContent,
+      'Source Control no longer shows the repository of commit ' +
+        SHA_A.slice(0, 7) +
+        '.',
+    );
+    assert.strictEqual(
+      ofType(posted, 'gitAction').length,
+      0,
+      'BUG: a branch was created without a name being asked for',
     );
   });
 
@@ -756,11 +762,26 @@ async function main() {
     ]);
     const owner = win._testApi.getActiveTabId();
     runMenuItem(win, explorerRow(win, WD + '/src'), 'Find in Folder...');
-    const find = toastInput(toast(win, 'find-in-folder'));
+    const findQuestion = question(win, 'find-in-folder');
+    assert.strictEqual(
+      findQuestion.parentNode,
+      explorerRow(win, WD + '/src'),
+      "Find in Folder asks in the folder's row",
+    );
+    const find = questionInput(findQuestion);
     runMenuItem(win, explorerRow(win, WD), 'New File...');
-    const newFile = win.document.querySelector('input.explorer-input');
+    const newFile = win.document.querySelector(
+      'input.explorer-input:not(.inline-question-input)',
+    );
     runMenuItem(win, explorerRow(win, WD + '/foo.py'), 'Delete');
-    const del = toastButton(toast(win, 'fs-delete'), 'Delete');
+    const deleteQuestion = question(win, 'fs-delete');
+    assert.strictEqual(
+      deleteQuestion.parentNode,
+      explorerRow(win, WD + '/foo.py'),
+      "Delete asks in the file's row",
+    );
+    assert.strictEqual(all(win, '.kiss-notification').length, 0);
+    const del = questionButton(deleteQuestion, 'Delete');
     win._testApi.createNewTab();
     const current = win._testApi.getActiveTabId();
     assert.notStrictEqual(current, owner);
@@ -806,13 +827,20 @@ async function main() {
     const page = makeHarnessPage({narrow: true});
     pages.push(page.win);
     const {win, posted} = page;
-    // The stacked remote lists the Explorer only while its drawer is open.
-    click(win, byId(win, 'meta-drawer-btn'));
+    // The stacked remote lists the Explorer only while its drawer is
+    // open, and a row of a closed drawer is out of reach (inert): it
+    // asks nothing.
+    const openDrawer = () => {
+      if (!byId(win, 'meta-panel').classList.contains('open'))
+        click(win, byId(win, 'meta-drawer-btn'));
+    };
+    openDrawer();
     openExplorer(win, posted, [{name: 'src', path: WD + '/src', isDir: true}]);
     const owner = win._testApi.getActiveTabId();
     const search = (query = 'TODO') => {
+      openDrawer();
       runMenuItem(win, explorerRow(win, WD + '/src'), 'Find in Folder...');
-      const input = toastInput(toast(win, 'find-in-folder'));
+      const input = questionInput(question(win, 'find-in-folder'));
       input.value = query;
       key(win, input, 'Enter');
       return ofType(posted, 'fsAction').pop();
@@ -839,7 +867,6 @@ async function main() {
       "BUG: chat A's late result took the screen from chat B",
     );
     win._testApi.switchToTab(owner);
-    click(win, byId(win, 'meta-drawer-btn'));
     reply(search());
     assert.strictEqual(
       win._testApi.getActiveTabId(),
@@ -848,7 +875,6 @@ async function main() {
     );
     win._testApi.switchToTab(current);
     win._testApi.switchToTab(result.id);
-    click(win, byId(win, 'meta-drawer-btn'));
     reply(search('FIXME'));
     const shown = win._testApi
       .openTabs()

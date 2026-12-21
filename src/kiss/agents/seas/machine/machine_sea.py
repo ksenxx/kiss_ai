@@ -20,6 +20,8 @@ each other by their keys; no password is stored.  The added machine
 and every machine added before learn each other.  Once a machine is
 registered the CHATS panel lists its tasks next to the local ones
 (de-duplicated by task id) and can be filtered by machine name.
+``/machine list`` asks each machine what it is made of and shows its
+cores, RAM and disk size (:mod:`kiss.server.machine_specs`).
 """
 
 from __future__ import annotations
@@ -35,13 +37,13 @@ from kiss.agents.sorcar.machines import (
     added_summary,
     load_machines,
     local_machine_name,
-    machine_status,
     own_fingerprint,
+    ping_machine,
     remove_and_tell,
     removed_summary,
     rename_machine,
 )
-from kiss.server import users
+from kiss.server import machine_specs, users
 
 SYSTEM_PROMPT = """You maintain the registry of remote Sorcar machines.
 
@@ -136,6 +138,22 @@ def _where(machine: Machine) -> str:
     return f"{machine.address()} ({machine.url})" if machine.ssh else machine.address()
 
 
+def _with_specs(line: str, specs: object) -> str:
+    """Return *line* followed by *specs* as text; alone when no part of them is known."""
+    return f"{line}  {machine_specs.specs_text(specs)}".rstrip()
+
+
+def _status(machine: Machine) -> str:
+    """Return ``reachable`` and the specs of *machine*, or the reason its daemon cannot be used."""
+    try:
+        pong = ping_machine(machine, specs=True)
+    except MachineError as exc:
+        return str(exc)
+    if "specs" not in pong:
+        return "reachable  specs unknown (its daemon is older)"
+    return _with_specs("reachable", pong["specs"])
+
+
 def machine_remove(name: str) -> str:
     """Forget a registered machine, and have it forget this one.
 
@@ -186,21 +204,27 @@ def machine_rename(name: str, new_name: str) -> str:
 
 
 def machine_list() -> str:
-    """List the registered machines with their address, key and reachability.
+    """List the registered machines with their address, key, reachability and specs.
 
     Returns:
-        This machine's own line (its name and its key's fingerprint,
-        which the other machines show for it), then one line per
-        machine (``name  address  key <fingerprint>
-        reachable|<error>``, the address being ``ssh user@host
-        (https://url)`` or the URL) or a line saying none is
-        registered.
+        This machine's own line (its name, its key's fingerprint,
+        which the other machines show for it, and its specs), then
+        one line per machine (``name  address  key <fingerprint>
+        reachable  <specs>|<error>``, the address being ``ssh
+        user@host (https://url)`` or the URL) or a line saying none
+        is registered.  The specs read ``80 cores, 314 GiB RAM, 2 TiB
+        disk`` (:func:`kiss.server.machine_specs.specs_text`); a
+        machine whose daemon is older than the question is listed
+        with ``specs unknown (its daemon is older)``.
     """
-    own = f"This machine: {local_machine_name()}  key {own_fingerprint() or 'none'}"
+    own = _with_specs(
+        f"This machine: {local_machine_name()}  key {own_fingerprint() or 'none'}",
+        machine_specs.specs(),
+    )
     machines = load_machines()
     if not machines:
         return f"{own}\nNo remote machine is registered."
     return "\n".join([own, *(
-        f"{m.name}  {_where(m)}  key {m.fingerprint() or 'none yet'}  {machine_status(m)}"
+        f"{m.name}  {_where(m)}  key {m.fingerprint() or 'none yet'}  {_status(m)}"
         for m in machines
     )])

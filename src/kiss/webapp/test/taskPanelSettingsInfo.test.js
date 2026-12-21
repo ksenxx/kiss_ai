@@ -3,14 +3,18 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// End-to-end tests for the task-settings rows of the Task Info panel
+// End-to-end tests for the task-settings rows of the Task Info line
 // (#meta-list in media/chat.html, painted by updateMetaTaskDetails in
-// media/main.js) — Machine, Date, Base model, Chat id, Task id and
+// media/main.js) — Machine, Date, Model, Chat id, Task id and
 // (when the task has one) User and Parent task; there is no Parallel
 // mode row — and for the task panels of a saved page ("Save chat"),
-// which carry an info block each with every row of the Task Info panel
+// which carry an info block each with every row of the Task Info line
 // but Tags and User:
 //
+// * the Model row names the model router the task ran under, else
+//   the model it ran on,
+// * an id row shows the first 8 characters of its id; its button
+//   names and inserts the whole id,
 // * the User row names the login e-mail address of who sent the task
 //   (`settings.user`) and hides for a task that names none; a saved
 //   page names nobody,
@@ -22,13 +26,13 @@
 // * session replays (`task_events`) repopulate the rows from the
 //   replayed stream's own task_settings event,
 // * a spliced-in adjacent task's replay must NOT repaint the rows of
-//   the task on screen, but scrolling onto the neighbour shows ITS
-//   settings,
+//   the tab's own task, whichever task the reader is on: the
+//   neighbour's settings stand in the Task Info line of its own region,
 // * a background tab's task_settings land on that tab and show after a
 //   switch,
 // * the Tags row shows the task's tags (`taskTags`) as chips and edits
 //   them (`setTaskTags`), on the daemon that holds the task's row, and
-// * the share export (whose static page has no Task Info panel) gives
+// * the share export (whose static page has no Task Info line) gives
 //   every synthesized task panel its OWN task's settings info block.
 
 'use strict';
@@ -61,7 +65,7 @@ function makePage() {
 
 const DASH = '\u2014';
 
-/** The Task Info panel's task-settings rows as {id: text}. */
+/** The task-settings rows of the tab's own Task Info line as {id: text}. */
 function infoRows(win) {
   const doc = win.document;
   const val = id => doc.getElementById(id).textContent;
@@ -82,6 +86,49 @@ function infoText(win) {
   return [r.date, r.model, r.chatId, r.taskId, r.parent]
     .filter(t => t !== DASH)
     .join(' | ');
+}
+
+// The labels of the rows a task's info lists other than in the line of
+// the tab's own task, in order: in the Task Info line of another task
+// of the thread and on a saved page.  The User, Parent task and Agent
+// rows join them for a task that has them.
+const PANEL_ROWS = [
+  'Tokens',
+  'Cost',
+  'Steps',
+  'Time',
+  'Machine',
+  'Workdir',
+  'Max budget',
+  'Date',
+  'Model',
+  'Chat id',
+  'Task id',
+];
+
+/**
+ * The Task Info line of task *taskId*, another task of the thread: it
+ * stands folded in that task's own region, and a click on its header
+ * opens it.
+ */
+function neighbourLine(win, taskId) {
+  const line = win.document.querySelector(
+    `#output > .adjacent-task[data-task-id="${taskId}"] > .chat-line.task-info`,
+  );
+  assert.ok(line, `task ${taskId} has a Task Info line of its own`);
+  if (line.classList.contains('collapsed')) click(win, line.firstElementChild);
+  return line;
+}
+
+/** The rows of the Task Info line of neighbouring task *taskId* as {label: text}. */
+function neighbourRows(win, taskId) {
+  const rows = {};
+  for (const item of neighbourLine(win, taskId).querySelectorAll('.meta-item')) {
+    const label = item.querySelector('.meta-label').textContent;
+    rows[label.replace(/:$/, '')] =
+      item.querySelector('.meta-value').textContent;
+  }
+  return rows;
 }
 
 const SETTINGS = {
@@ -378,13 +425,13 @@ test('a known id is a button that inserts the id into the message box at the car
   assert.deepStrictEqual(idButton(win, 'meta-chat-id'), {
     role: 'button',
     tabindex: '0',
-    tooltip: 'Insert into the message box',
+    tooltip: 'Insert chat-abc into the message box',
     label: 'chat-abc: insert into the message box',
   });
   assert.deepStrictEqual(idButton(win, 'meta-task-id'), {
     role: 'button',
     tabindex: '0',
-    tooltip: 'Insert into the message box',
+    tooltip: 'Insert task-1 into the message box',
     label: 'task-1: insert into the message box',
   });
   assert.deepStrictEqual(
@@ -420,8 +467,12 @@ test('a known id is a button that inserts the id into the message box at the car
   // all the same, and a selection elsewhere on the page does not hold
   // the pointer back.
   const selection = win.getSelection();
+  taskId.dispatchEvent(
+    new win.MouseEvent('mousedown', {bubbles: true, detail: 1}),
+  );
   selection.selectAllChildren(taskId);
-  pointerClick(win, taskId);
+  for (const type of ['mouseup', 'click'])
+    taskId.dispatchEvent(new win.MouseEvent(type, {bubbles: true, detail: 1}));
   assert.strictEqual(fired.inputs, 4, 'the selection is what was asked for');
   inp.setSelectionRange(0, inp.value.length);
   assert.ok(!key(win, taskId, 'Enter'));
@@ -432,6 +483,14 @@ test('a known id is a button that inserts the id into the message box at the car
   pointerClick(win, taskId);
   assert.strictEqual(inp.value, 'task-1task-1');
   assert.strictEqual(fired.inputs, 6);
+  // A click on the id that an earlier drag or double-click left
+  // selected inserts it: a press on a selection keeps it until after
+  // the click, and that click selected nothing.
+  selection.selectAllChildren(taskId);
+  inp.setSelectionRange(0, 0);
+  pointerClick(win, taskId);
+  assert.strictEqual(inp.value, 'task-1task-1task-1');
+  assert.strictEqual(fired.inputs, 7);
   selection.removeAllRanges();
 
   // A new run forgets the ids: plain text again.
@@ -439,8 +498,8 @@ test('a known id is a button that inserts the id into the message box at the car
   for (const id of ['meta-chat-id', 'meta-task-id', 'meta-parent-id'])
     assert.deepStrictEqual(idButton(win, id), NO_BUTTON);
   click(win, doc.getElementById('meta-chat-id'));
-  assert.strictEqual(inp.value, 'task-1task-1');
-  assert.strictEqual(fired.inputs, 6, 'nothing to insert');
+  assert.strictEqual(inp.value, 'task-1task-1task-1');
+  assert.strictEqual(fired.inputs, 7, 'nothing to insert');
 });
 
 test('a double-click on an id selects it and leaves the message box as it was: the first click inserts at once, the second takes that back', () => {
@@ -565,7 +624,12 @@ test('a double-click on an id selects it and leaves the message box as it was: t
   assert.strictEqual(inp.value, 'task-1');
 });
 
-test('a sub-agent\u2019s Task id inserts the bare id, and its Parent task id is a button too', () => {
+// Ids as the daemon makes them: 32 hexadecimal characters.
+const CHAT_ID = 'c0ffee00' + '1'.repeat(24);
+const TASK_ID = 'feedbeef' + '2'.repeat(24);
+const PARENT_ID = 'deadbeef' + '3'.repeat(24);
+
+test('an id row shows the first 8 characters of its id; its button names and inserts the whole id, a sub-agent\u2019s without its mark', () => {
   const wv = makePage();
   const win = wv.win;
   const doc = win.document;
@@ -573,32 +637,105 @@ test('a sub-agent\u2019s Task id inserts the bare id, and its Parent task id is 
   send(win, {
     type: 'task_settings',
     settings: {
-      chat_id: 'chat-abc',
-      task_id: 'task-2',
+      chat_id: CHAT_ID,
+      task_id: TASK_ID,
       is_subagent: true,
-      parent_task_id: 'task-1',
+      parent_task_id: PARENT_ID,
     },
     tabId: TAB,
-    taskId: 'task-2',
+    taskId: TASK_ID,
   });
-  assert.strictEqual(infoRows(win).taskId, 'task-2 (subagent)');
-  assert.strictEqual(
-    idButton(win, 'meta-task-id').label,
-    'task-2 (subagent): insert into the message box',
-  );
-  assert.strictEqual(
-    idButton(win, 'meta-parent-id').label,
-    'task-1: insert into the message box',
-  );
+  const rows = infoRows(win);
+  assert.strictEqual(rows.chatId, 'c0ffee00');
+  assert.strictEqual(rows.taskId, 'feedbeef (subagent)');
+  assert.strictEqual(rows.parent, 'deadbeef');
+  assert.deepStrictEqual(idButton(win, 'meta-chat-id'), {
+    role: 'button',
+    tabindex: '0',
+    tooltip: 'Insert ' + CHAT_ID + ' into the message box',
+    label: 'c0ffee00: insert into the message box',
+  });
+  assert.deepStrictEqual(idButton(win, 'meta-task-id'), {
+    role: 'button',
+    tabindex: '0',
+    tooltip: 'Insert ' + TASK_ID + ' into the message box',
+    label: 'feedbeef (subagent): insert into the message box',
+  });
+  assert.deepStrictEqual(idButton(win, 'meta-parent-id'), {
+    role: 'button',
+    tabindex: '0',
+    tooltip: 'Insert ' + PARENT_ID + ' into the message box',
+    label: 'deadbeef: insert into the message box',
+  });
   const {inp} = composerWith(win, '', 0, 0);
   click(win, doc.getElementById('meta-task-id'));
-  assert.strictEqual(inp.value, 'task-2', 'without the " (subagent)" mark');
+  assert.strictEqual(inp.value, TASK_ID, 'without the " (subagent)" mark');
   click(win, doc.getElementById('meta-parent-id'));
-  assert.strictEqual(inp.value, 'task-2task-1');
-  assert.deepStrictEqual([inp.selectionStart, inp.selectionEnd], [12, 12]);
+  assert.strictEqual(inp.value, TASK_ID + PARENT_ID);
+  click(win, doc.getElementById('meta-chat-id'));
+  assert.strictEqual(inp.value, TASK_ID + PARENT_ID + CHAT_ID);
+  assert.deepStrictEqual([inp.selectionStart, inp.selectionEnd], [96, 96]);
 });
 
-test('in the phone drawer an id closes the drawer, unfolds the message box and lands in it', () => {
+/** A `models` reply listing *names*, the routers among them under the vendor Router. */
+function sendModels(win, names, routers, machine) {
+  send(win, {
+    type: 'models',
+    models: names.map(name => ({
+      name: name,
+      inp: 1,
+      out: 2,
+      vendor: routers.includes(name) ? 'Router' : 'OpenAI',
+    })),
+    selected: names[0],
+    forwarded: !!machine,
+    machine: machine,
+  });
+}
+
+test('the Model row names the model router the task ran under, else the model it ran on', () => {
+  const wv = makePage();
+  const win = wv.win;
+  const TAB = readyTabId(wv.posted);
+  const value = win.document.getElementById('meta-model');
+  assert.strictEqual(value.previousElementSibling.textContent, 'Model:');
+  const shown = settings => {
+    send(win, {type: 'task_settings', settings: settings, tabId: TAB});
+    return value.textContent;
+  };
+  // The daemon names the router the task was submitted to; `model` is
+  // the model the router started it on, `sea` the task's own SEA.
+  const routed = {model: 'base-model', router: 'ksrouter', sea: 'write_paper'};
+  assert.strictEqual(shown(routed), 'ksrouter');
+  assert.strictEqual(shown({model: 'model-x'}), 'model-x', 'no router');
+  assert.strictEqual(shown({}), DASH, 'neither is known');
+  // A task recorded before the daemon named the router: a task that
+  // ran no SEA of its own names it as its SEA, which the model list of
+  // the task's machine tells from any other SEA.
+  const old = {model: 'base-model', sea: 'ksrouter'};
+  assert.strictEqual(shown(old), 'base-model', 'no model list yet');
+  sendModels(win, ['ksrouter', 'model-x'], ['ksrouter']);
+  assert.strictEqual(value.textContent, 'ksrouter', 'the list repaints it');
+  assert.strictEqual(
+    shown({model: 'base-model', sea: 'write_paper'}),
+    'base-model',
+    'a SEA the list does not name is no router',
+  );
+  assert.strictEqual(
+    shown({model: 'base-model', sea: 'model-x'}),
+    'base-model',
+    'a SEA named like a model is no router',
+  );
+  // A task of a registered machine: that machine's routers count.
+  send(win, {type: 'tabMachine', tabId: TAB, machine: 'remote-1'});
+  assert.strictEqual(shown(old), 'base-model', "not this daemon's list");
+  sendModels(win, ['ksrouter'], ['ksrouter'], 'remote-1');
+  assert.strictEqual(value.textContent, 'ksrouter');
+  send(win, {type: 'clear', chat_id: 'chat-abc', tabId: TAB});
+  assert.strictEqual(value.textContent, DASH, 'a new run clears the row');
+});
+
+test('on a phone an id closes the side panel\u2019s drawer, unfolds the message box and lands in it', () => {
   const wv = makeHarnessPage({
     bodyClass: 'remote-chat',
     sourceUrl: 'taskinfo-main.js',
@@ -611,21 +748,35 @@ test('in the phone drawer an id closes the drawer, unfolds the message box and l
   const win = wv.win;
   const doc = win.document;
   const panel = doc.getElementById('meta-panel');
+  const TAB = readyTabId(wv.posted);
+  // The ids are in the chat, in the Task Info line of the tab's task,
+  // which the reader has opened.
+  send(win, {type: 'setTaskText', text: 'a task', tabId: TAB});
+  send(win, {type: 'clear', chat_id: 'chat-abc', tabId: TAB});
   send(win, {
     type: 'task_settings',
     settings: SETTINGS,
-    tabId: readyTabId(wv.posted),
+    tabId: TAB,
     taskId: 'task-1',
   });
+  const line = doc.getElementById('task-info');
+  click(win, line.firstElementChild);
+  assert.ok(
+    line.parentNode.id === 'output' && !line.classList.contains('collapsed'),
+    'the Task Info line stands open in the chat',
+  );
   const {inp} = composerWith(win, 'about ', 6, 6);
   // The message box is folded away by its handle.
   const handle = doc.getElementById('input-drawer-btn');
   const inputArea = doc.getElementById('input-area');
   click(win, handle);
   assert.ok(inputArea.classList.contains('drawer-collapsed'));
+  // The drawer of the side panel is open over the chat: the keyboard
+  // still reaches the id.
   click(win, doc.getElementById('meta-drawer-btn'));
   assert.ok(panel.classList.contains('open'), 'the drawer is open');
   const chatId = doc.getElementById('meta-chat-id');
+  assert.ok(line.contains(chatId) && !panel.contains(chatId));
   chatId.focus();
   click(win, chatId);
   assert.ok(!panel.classList.contains('open'), 'the drawer closed');
@@ -675,7 +826,7 @@ test('task_events replay repopulates the info from its own stream', () => {
   );
 });
 
-test('adjacent replay never repaints the live panel; scrolling does', () => {
+test('adjacent replay never repaints the rows of the tab\u2019s own task; a neighbour\u2019s settings stand in its own line', () => {
   const wv = makePage();
   const win = wv.win;
   const TAB = readyTabId(wv.posted);
@@ -697,11 +848,12 @@ test('adjacent replay never repaints the live panel; scrolling does', () => {
       {type: 'system_output', text: 'live\n'},
     ],
   });
-  assert.ok(infoText(win).includes('live-model'));
+  const own = infoText(win);
+  assert.ok(own.includes('live-model') && own.includes('task-2'), own);
 
   // A NEXT neighbour first: with everything at zero geometry the
   // visible-region scan keeps electing the first region (the tab's own
-  // task), covering the "own settings" arm of updateVisibleTask.
+  // task).
   send(win, {
     type: 'adjacent_task_events',
     tabId: TAB,
@@ -710,13 +862,14 @@ test('adjacent replay never repaints the live panel; scrolling does', () => {
     task_id: 'task-3',
     events: [{type: 'system_output', text: 'newer\n'}],
   });
-  assert.ok(
-    infoText(win).includes('live-model'),
+  assert.strictEqual(
+    infoText(win),
+    own,
     'a spliced-in neighbour must not steal the live task rows',
   );
 
-  // A PREV neighbour becomes the first region, so the panel is lent to
-  // it — with settings when its stream carries them.
+  // A PREV neighbour becomes the first region, the one the reader is
+  // on: the rows stay those of the tab's own task.
   send(win, {
     type: 'adjacent_task_events',
     tabId: TAB,
@@ -726,20 +879,25 @@ test('adjacent replay never repaints the live panel; scrolling does', () => {
     events: [
       {
         type: 'task_settings',
-        settings: Object.assign({}, SETTINGS, {model: 'old-model'}),
+        settings: Object.assign({}, SETTINGS, {
+          model: 'old-model',
+          user: 'ann@example.org',
+        }),
       },
       {type: 'system_output', text: 'older\n'},
     ],
   });
-  assert.ok(
-    infoText(win).includes('old-model'),
-    'parking on the neighbour shows ITS settings: ' + infoText(win),
+  assert.strictEqual(
+    infoText(win),
+    own,
+    'the rows are not lent to the neighbour the reader is on',
   );
 
   // Audit 2026-11-11 (W1): a neighbour's settings are its own.  Task
   // ids number each daemon's own history, so a task of another tab (on
   // another machine) may carry the neighbour's id: its settings must
-  // not replace the rows of the neighbour the reader is parked on.
+  // not replace those the neighbour's line shows when it is opened, nor
+  // the rows of the tab's own task.
   send(win, {type: 'tabs_state', tabs: [{tabId: TAB}, {tabId: 'other-tab'}]});
   send(win, {
     type: 'task_settings',
@@ -750,11 +908,46 @@ test('adjacent replay never repaints the live panel; scrolling does', () => {
   win.document
     .getElementById('output')
     .dispatchEvent(new win.Event('scroll'));
-  assert.ok(
-    infoText(win).includes('old-model'),
-    "BUG - another tab's same-id task replaced the neighbour's rows: " +
-      infoText(win),
+  assert.strictEqual(infoText(win), own);
+  // The neighbour's settings stand in its own Task Info line, with the
+  // user who sent it between Max budget and Date.
+  const older = neighbourRows(win, 'task-1');
+  const labels = PANEL_ROWS.slice();
+  labels.splice(labels.indexOf('Date'), 0, 'User');
+  assert.deepStrictEqual(Object.keys(older), labels);
+  assert.deepStrictEqual(
+    older,
+    {
+      Tokens: DASH,
+      Cost: DASH,
+      Steps: DASH,
+      Time: DASH,
+      Machine: DASH,
+      Workdir: '/repo',
+      'Max budget': '$5.00',
+      User: 'ann@example.org',
+      Date: infoRows(win).date,
+      Model: 'old-model',
+      'Chat id': 'chat-abc',
+      'Task id': 'task-1',
+    },
+    "BUG - another tab's same-id task replaced the neighbour's rows",
   );
+  // Its ids are buttons that insert the id into the message box, as
+  // those of the tab's own task are.
+  const {inp} = composerWith(win, '', 0, 0);
+  const ids = neighbourLine(win, 'task-1').querySelectorAll(
+    '.meta-value[role="button"]',
+  );
+  assert.deepStrictEqual(
+    Array.from(ids, el => el.getAttribute('aria-label')),
+    [
+      'chat-abc: insert into the message box',
+      'task-1: insert into the message box',
+    ],
+  );
+  pointerClick(win, ids[1]);
+  assert.strictEqual(inp.value, 'task-1');
 });
 
 test('a neighbour without settings shows dashes', () => {
@@ -769,10 +962,15 @@ test('a neighbour without settings shows dashes', () => {
     task_id: 'task-2',
     task: 'live task',
     events: [
-      {type: 'task_settings', settings: SETTINGS},
+      {
+        type: 'task_settings',
+        settings: Object.assign({}, SETTINGS, {task_id: 'task-2'}),
+      },
       {type: 'system_output', text: 'live\n'},
     ],
   });
+  const own = infoText(win);
+  assert.ok(own.includes('model-x') && own.includes('task-2'), own);
   send(win, {
     type: 'adjacent_task_events',
     tabId: TAB,
@@ -781,11 +979,19 @@ test('a neighbour without settings shows dashes', () => {
     task_id: 'task-0',
     events: [{type: 'system_output', text: 'legacy\n'}],
   });
-  assert.strictEqual(
-    infoText(win),
-    '',
+  const legacy = neighbourRows(win, 'task-0');
+  assert.deepStrictEqual(Object.keys(legacy), PANEL_ROWS);
+  assert.deepStrictEqual(
+    Object.values(legacy).filter(text => text !== DASH),
+    [],
     'a legacy neighbour with no known settings shows dashes only',
   );
+  assert.strictEqual(
+    neighbourLine(win, 'task-0').querySelector('.meta-value[role="button"]'),
+    null,
+    'and no id to insert',
+  );
+  assert.strictEqual(infoText(win), own, 'the own task keeps its rows');
 });
 
 test('a neighbour fetched by a same-task tab belongs to the tab on screen', () => {
@@ -974,12 +1180,12 @@ test('share export gives every task panel its own settings info', () => {
   ).map(el => el.textContent);
   assert.strictEqual(infos.length, 2, 'one info block per task panel');
   assert.ok(
-    infos[0].includes('Base model:old-model') &&
+    infos[0].includes('Model:old-model') &&
       infos[0].includes('Task id:task-a'),
     'first section shows the OLD task settings: ' + infos[0],
   );
   assert.ok(
-    infos[1].includes('Base model:live-model') &&
+    infos[1].includes('Model:live-model') &&
       infos[1].includes('Task id:task-b'),
     'second section shows the LIVE task settings: ' + infos[1],
   );
@@ -995,19 +1201,15 @@ function savedRows(infoEl) {
   return out;
 }
 
-const PANEL_ROWS = [
-  'Tokens',
-  'Cost',
-  'Steps',
-  'Time',
-  'Machine',
-  'Workdir',
-  'Max budget',
-  'Date',
-  'Base model',
-  'Chat id',
-  'Task id',
-];
+/** The whole ids the id rows of one saved-page info block name in their tooltips, as {label: id}. */
+function savedIds(infoEl) {
+  const out = {};
+  for (const line of infoEl.querySelectorAll('.task-panel-info-line[title]')) {
+    const label = line.querySelector('.task-panel-info-label').textContent;
+    out[label.replace(/:$/, '')] = line.title;
+  }
+  return out;
+}
 
 test('a saved page lists every Task Info row but Tags and User for every task', () => {
   const wv = makePage();
@@ -1037,7 +1239,7 @@ test('a saved page lists every Task Info row but Tags and User for every task', 
     tabId: TAB,
     taskId: 'task-live',
   });
-  // The status bar figures the Task Info panel mirrors (through a
+  // The status bar figures the Task Info line mirrors (through a
   // MutationObserver, which fires after this synchronous test's
   // checks) and the saved page must repeat.
   const statusText = id => doc.getElementById(id).textContent;
@@ -1047,11 +1249,20 @@ test('a saved page lists every Task Info row but Tags and User for every task', 
   assert.strictEqual(statusText('meta-machine'), 'box-a');
   click(win, doc.getElementById('share-btn'));
   const req = wv.posted.filter(m => m.type === 'shareChatTasks').pop();
-  // The status bar's spans are lent to a neighbouring task the reader
-  // scrolls onto: the saved page must report the tab's OWN figures.
-  doc.getElementById('status-tokens').textContent = 'Tokens: 999';
-  doc.getElementById('status-budget').textContent = 'Cost: $9.99';
-  doc.getElementById('status-steps').textContent = 'Steps: 99';
+  // An earlier task of the thread, with figures of its own, is spliced
+  // in above and is the one the reader is on when the daemon answers:
+  // the saved page must report the tab's OWN figures.
+  send(win, {
+    type: 'adjacent_task_events',
+    tabId: TAB,
+    direction: 'prev',
+    task: 'finished task',
+    task_id: 'task-done',
+    events: [
+      {type: 'usage_info', total_tokens: 999, cost: '9.99', total_steps: 99},
+    ],
+  });
+  assert.strictEqual(neighbourRows(win, 'task-done').Tokens, '999');
   const started = Date.UTC(2026, 1, 3, 4, 5);
   send(win, {
     type: 'share_tasks',
@@ -1068,6 +1279,7 @@ test('a saved page lists every Task Info row but Tags and User for every task', 
             // The task names who sent it: the saved page does not.
             settings: Object.assign({}, SETTINGS, {
               task_id: 'task-done',
+              router: 'ksrouter',
               sea: 'write_paper',
               kind: 'command',
               user: 'bob@example.org',
@@ -1143,9 +1355,14 @@ test('a saved page lists every Task Info row but Tags and User for every task', 
   assert.strictEqual(done.Workdir, '/repo');
   assert.strictEqual(done['Max budget'], '$5.00');
   assert.strictEqual(done.Date, infoRows(win).date, 'same date text');
-  assert.strictEqual(done['Base model'], 'model-x');
+  assert.strictEqual(done.Model, 'ksrouter', 'the router it ran under');
   assert.strictEqual(done['Chat id'], 'chat-abc');
-  assert.strictEqual(done['Task id'], 'task-done');
+  assert.strictEqual(done['Task id'], 'task-don', 'the first 8 characters');
+  assert.deepStrictEqual(
+    savedIds(infos[0]),
+    {'Chat id': 'chat-abc', 'Task id': 'task-done'},
+    'the tooltips of the id rows name the whole ids',
+  );
   assert.ok(done.Agent.includes('write_paper'), done.Agent);
   assert.ok(!msg.html.includes('bob@example.org'), 'nobody is named');
 
@@ -1159,7 +1376,8 @@ test('a saved page lists every Task Info row but Tags and User for every task', 
     statusText('status-text'),
     'the live task: the Time row as the panel shows it',
   );
-  assert.strictEqual(live['Task id'], 'task-live');
+  assert.strictEqual(live.Model, 'model-x', 'no router: the model');
+  assert.strictEqual(live['Task id'], 'task-liv');
 
   const usageOnly = savedRows(infos[2]);
   assert.deepStrictEqual(Object.keys(usageOnly), PANEL_ROWS);
@@ -1167,6 +1385,7 @@ test('a saved page lists every Task Info row but Tags and User for every task', 
   assert.strictEqual(usageOnly.Cost, '$0.09');
   assert.strictEqual(usageOnly.Steps, '0', 'no step count in the event');
   assert.strictEqual(usageOnly.Time, DASH, 'no row: no start or end');
+  assert.deepStrictEqual(savedIds(infos[2]), {}, 'no id, no tooltip');
 
   const child = savedRows(infos[3]);
   assert.deepStrictEqual(
@@ -1178,8 +1397,13 @@ test('a saved page lists every Task Info row but Tags and User for every task', 
   assert.strictEqual(child.Cost, '$0.0010');
   assert.strictEqual(child.Steps, '1');
   assert.strictEqual(child.Time, 'Running', 'no end time: still running');
-  assert.strictEqual(child['Task id'], 'task-child (subagent)');
-  assert.strictEqual(child['Parent task'], 'task-done');
+  assert.strictEqual(child['Task id'], 'task-chi (subagent)');
+  assert.strictEqual(child['Parent task'], 'task-don');
+  assert.deepStrictEqual(savedIds(infos[3]), {
+    'Chat id': 'chat-abc',
+    'Task id': 'task-child',
+    'Parent task': 'task-done',
+  });
 });
 
 test('the Machine row names the bound machine, else this daemon', () => {

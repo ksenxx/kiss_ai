@@ -2305,6 +2305,30 @@ def removed_summary(name: str, untold: str) -> str:
     )
 
 
+def ping_machine(
+    machine: Machine, cert_file: Path | None = None, specs: bool = False,
+) -> dict[str, Any]:
+    """Return the ``pong`` of the machine's daemon, dialled on a link of its own.
+
+    Args:
+        machine: The machine to dial.
+        cert_file: The pin to verify its TLS with, instead of the one
+            registered for it (:class:`MachineLink`).
+        specs: Whether to ask what the machine is made of: the
+            ``specs`` of the ``pong``
+            (:func:`kiss.server.machine_specs.specs`), which a daemon
+            older than the question leaves out.
+
+    Raises:
+        MachineError: The daemon cannot be used.
+    """
+    link = MachineLink(machine, cert_file)
+    try:
+        return link.request({"type": "ping", "specs": specs}, "pong")
+    finally:
+        link.close()
+
+
 def machine_status(machine: Machine, cert_file: Path | None = None) -> str:
     """Return ``"reachable"`` or the reason the daemon cannot be used.
 
@@ -2313,14 +2337,11 @@ def machine_status(machine: Machine, cert_file: Path | None = None) -> str:
         cert_file: The pin to verify its TLS with, instead of the one
             registered for it (:class:`MachineLink`).
     """
-    link = MachineLink(machine, cert_file)
     try:
-        link.request({"type": "ping"}, "pong")
+        ping_machine(machine, cert_file)
         return "reachable"
     except MachineError as exc:
         return str(exc)
-    finally:
-        link.close()
 
 
 def _enrol_entry(entry: Machine, peers: list[Machine]) -> tuple[Machine, str | None]:
@@ -3030,9 +3051,11 @@ class MachineLink:
                 acquire_timeout=timeout,
             )
         except LockTimeoutError:
+            # A command that has no reply waited for its turn alone.
+            missed = f"no {reply_type}" if reply_type else f"{cmd.get('type')} not sent"
             raise MachineError(
                 f"{self.machine.name} ({self.machine.address()}) is busy: "
-                f"no {reply_type} within {timeout:g}s"
+                f"{missed} within {timeout:g}s"
             ) from None
         if first:
             _tell_queued(self)
@@ -3240,10 +3263,12 @@ class MachineLink:
             if abandoned:
                 # abandon() shut the socket down under the request: the
                 # host slept, which is no failure of the machine and
-                # starts no back-off.
+                # starts no back-off.  A command that has no reply was
+                # still being written.
+                doing = f"waiting for {reply_type}" if reply_type else f"sending {cmd.get('type')}"
                 raise MachineError(
                     f"{self.machine.name} ({self.machine.address()}): the host slept "
-                    f"while waiting for {reply_type}; try again"
+                    f"while {doing}; try again"
                 ) from exc
             raise self._fail(
                 f"{self.machine.name} ({self.machine.address()}) did not answer: {exc}"

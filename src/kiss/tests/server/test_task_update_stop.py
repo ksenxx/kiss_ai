@@ -4,7 +4,7 @@
 # add your name here
 """End-to-end: Stop on a task's tab also stops its running update child.
 
-The task-info panel's update is a ``/ask`` child
+The Task Info line's update is a ``/ask`` child
 (:func:`kiss.server.task_update.run_task_update_sea`) run on its own
 thread.  ``AgentServer._stop_task`` sets the stop event of the task
 that owns the tab; the child used to run on a thread with no stop

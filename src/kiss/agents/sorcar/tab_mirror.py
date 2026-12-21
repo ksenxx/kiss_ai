@@ -41,6 +41,17 @@ class TabGoneError(MirrorError):
     """The mirrored tab no longer exists in its browser: nothing is left to show."""
 
 
+class Taken(str):
+    """Why a session ended, when its tab may still be there: its browser took the debugger away.
+
+    A browser ends the debugger of a tab that closed and of one it lets
+    nobody debug any more (the tab went to a page of the browser's own)
+    in the same words.  The service keeps the Browser tab of a session
+    that ended for this and attaches it again: an attach that finds the
+    tab gone raises :class:`TabGoneError`.
+    """
+
+
 class MirrorSession(Protocol):
     """The DevTools protocol of one tab of a browser the daemon did not launch.
 
@@ -63,6 +74,8 @@ class MirrorSession(Protocol):
                 when the session ends other than through
                 :meth:`detach`: the tab was closed, the user cancelled
                 the debugger, the connection to the browser was lost.
+                A :class:`Taken` reason leaves the tab's Browser tab
+                open; any other closes it.
 
         Raises:
             TabGoneError: The browser has no such tab any more; the service

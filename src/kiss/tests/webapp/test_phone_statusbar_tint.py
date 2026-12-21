@@ -89,7 +89,7 @@ _SAMPLE_JS = """() => {
   };
 }"""
 _PLAIN = ["none", "none", "none", "none", "1", "visible"]
-_LIGHT = "rgb(250, 250, 250)"
+_LIGHT = "rgb(248, 250, 252)"
 _SET_STRIP_VISIBILITY_JS = (
     "value => { document.getElementById('statusbar-tint').style.visibility = value; }"
 )
@@ -167,16 +167,17 @@ def test_strip_and_theme_color_follow_the_palette(browser, harness):
     context, page, _frames = _open_phone_page(browser, harness, PHONE_UA)
     try:
         _dismiss_toasts(page)
-        # The swipe rests before it lifts: taps follow it.
-        _swipe_right(_touch_session(page), rest=True)
-        _wait_screen(page, "chats")
+        # The appearance buttons are at the bottom of the task-info
+        # screen.  The swipe rests before it lifts: taps follow it.
+        _swipe_left(_touch_session(page), rest=True)
+        _wait_screen(page, "info")
         seen = [_sampled(page)]
         for button in ("#theme-btn", "#contrast-btn", "#theme-btn", "#contrast-btn"):
             page.tap(button)
             seen.append(_sampled(page))
         assert [palette["colour"] for palette in seen] == [
             _LIGHT,
-            "rgb(11, 11, 11)",  # dark
+            "rgb(11, 15, 20)",  # dark
             "rgb(0, 0, 0)",  # dark, high contrast
             "rgb(255, 255, 255)",  # light, high contrast
             _LIGHT,
@@ -202,6 +203,6 @@ def test_strip_is_there_before_any_script_runs(browser, harness):
         expect(page.locator("#kiss-server-loading")).to_be_visible()
         got = _sampled(page)
         assert got["colour"] == _LIGHT
-        assert got["themeColor"] == "#fafafa"
+        assert got["themeColor"] == "#f8fafc"
     finally:
         context.close()

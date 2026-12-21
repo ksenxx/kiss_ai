@@ -25,9 +25,11 @@ from kiss.agents.sorcar.cron_agent import _deliver_to_channel
 from kiss.agents.third_party_agents import _kiss_web_launcher
 from kiss.agents.third_party_agents._channel_agent_utils import ChannelRunner
 from kiss.agents.third_party_agents.googlechat.googlechat_sea import (
+    _CHAT_APP_PAGE,
     GoogleChatAgent,
     _make_backend,
 )
+from kiss.core.browser_handoff import MY_CHROME, set_user_browser_opener
 from kiss.tests.agents.third_party_agents.google_test_utils import GoogleServer, sign_in
 from kiss.tests.agents.third_party_agents.recording_daemon import (
     RecordingDaemon,
@@ -42,6 +44,7 @@ from kiss.tests.agents.third_party_agents.test_googlechat_recent_messages import
 )
 
 _TEAM = "spaces/TEAM"
+_NO_APP = "spaces/NOAPP"  # a project without a configured Chat app
 
 
 class _GatewayServer(_ChatServer):
@@ -70,6 +73,10 @@ class _GatewayHandler(_ChatHandler):
         """
         entry = self.record_request(self._read_body())
         space = entry["path"].removeprefix("/v1/").removesuffix("/messages")
+        if space == _NO_APP:
+            message = "Google Chat app not found. To create a Chat app, turn on the Chat API."
+            self._json(404, {"error": {"code": 404, "message": message}})
+            return
         history = cast(_GatewayServer, self.server).messages[space]
         number = len(history) + 1
         named = entry["body"].get("thread", {})
@@ -169,10 +176,32 @@ def test_a_reply_goes_to_its_thread_or_fails(chat: _GatewayServer) -> None:
     assert lost["ok"] is False and "Thread not found" in lost["error"]
     with pytest.raises(HttpError, match="Thread not found"):
         backend.send_message(_TEAM, "Lost", f"{_TEAM}/threads/NONE")
+    assert "instructions" not in lost
     # What is not a resource name is a thread key of the app.
     assert json.loads(backend.post_message(_TEAM, "Keyed", "weekly"))["ok"] is True
     assert chat.requests[-1]["body"]["thread"] == {"threadKey": "weekly"}
     assert len(team) == 4
+
+
+def test_a_write_without_a_chat_app_opens_its_configuration_page(chat: _GatewayServer) -> None:
+    """Chat refuses a write for a missing Chat app: its console page opens for the user."""
+    opened: list[str] = []
+
+    def users_chrome(url: str) -> tuple[str, int]:
+        opened.append(url)
+        return MY_CHROME, 7
+
+    set_user_browser_opener(users_chrome)
+    try:
+        refused = json.loads(GoogleChatAgent()._backend.post_message(_NO_APP, "Hi"))
+    finally:
+        set_user_browser_opener(None)
+    assert refused["ok"] is False and "Chat app not found" in refused["error"]
+    assert opened == [_CHAT_APP_PAGE]
+    assert refused["instructions"].startswith("Configure the Chat app on its page")
+    assert f"{_CHAT_APP_PAGE} is now open in the user's own Chrome (tab id 7)" in (
+        refused["instructions"]
+    )
 
 
 def _polled(cursor: str, limit: int) -> tuple[list[str], str]:

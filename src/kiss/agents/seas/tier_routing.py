@@ -61,6 +61,7 @@ from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.models.model_info import MODEL_INFO, get_available_models, get_default_model
 from kiss.core.utils import seed_file_atomically
 from kiss.scripts.sync_kiss_notes import SyncError, read_note
+from kiss.server import access
 from kiss.server.agent_state import current_agent
 
 DEFAULT_TOKENS_IN = 200_000
@@ -413,6 +414,9 @@ def observed_call_costs(days: int = 7, model: str = "") -> str:
     launched in the last *days* days and reports, per model, what a call
     actually cost on this installation — the observed price to check
     ``estimate_cost``'s catalog estimate against before dispatching.
+    The tasks are those of the user the calling code runs for
+    (``access.caller_rows_sql``): what another user of the machine ran is
+    not that user's to count.
 
     Args:
         days: Look-back window in days over task launch times (default 7).
@@ -429,15 +433,16 @@ def observed_call_costs(days: int = 7, model: str = "") -> str:
     if not db_path.exists():
         return "[]"
     cutoff = time.time() - max(1, int(days)) * 86400
+    own, own_params = access.caller_rows_sql()
     # as_uri() escapes the path: a `#`, `?` or `%` in it is not URI syntax
     conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
     try:
         task_ids = [
             r[0]
             for r in conn.execute(
-                "SELECT id FROM task_history WHERE timestamp >= ? "
+                f"SELECT id FROM task_history WHERE timestamp >= ? {own}"
                 "ORDER BY timestamp DESC LIMIT 5000",
-                (cutoff,),
+                (cutoff, *own_params),
             )
         ]
         per_model: dict[str, dict[str, Any]] = {}

@@ -9,13 +9,13 @@
 A chat runs on a model of its own: the one the user picked for it in
 the model picker under the text box, else the default of the chat's
 project, else the default of the Settings sheet.  Its folder is the
-one picked for it in the working directory drop-down of the chat
-header, else the default of the Settings sheet, while it is in no
-project; in a project it is the project's default, else the default of
-the Settings sheet, whatever was picked in the header.
+one picked for it in the working directory drop-down of the strip at
+the bottom of the window, else the default of the Settings sheet, while
+it is in no project; in a project it is the project's default, else the
+default of the Settings sheet, whatever was picked in the strip.
 
 * The folder of a chat in no project and of a chat in a project, as the
-  header shows it and as the daemon gets it with a prompt.
+  strip shows it and as the daemon gets it with a prompt.
 * Two chats keep their folders across tab switches and a reload.  A new
   "Default working directory" saved in the Settings sheet moves the chat
   that picked no folder and leaves the other one alone.
@@ -30,7 +30,7 @@ the Settings sheet, whatever was picked in the header.
   "Default model" of a project panel and of the Settings sheet, whose
   list is the picker under the text box.
 * A daemon started for the first time works in the home directory, which
-  the header shows selected.
+  the strip shows selected.
 
 Real ``RemoteAccessServer`` + headless Chromium.  No task is run: the
 daemon answers a prompt that is nothing but a file's name with that
@@ -50,7 +50,7 @@ from types import SimpleNamespace
 import pytest
 
 from kiss.core.config import DEFAULT_CONFIG
-from kiss.tests.conftest import reload_retrying_network_change, wait_for
+from kiss.tests.conftest import pick_in_strip, reload_retrying_network_change, wait_for
 from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import (
     _request,
@@ -77,9 +77,11 @@ _ROOT_REFUSED = "A file-system root cannot be the working directory; pick a fold
 _ACTIVE_TAB_JS = "() => window._testApi.getActiveTabId()"
 # Whether the page has the chat of tab *id*.
 _HAS_TAB_JS = "id => window._testApi.openTabs().some(tab => tab.id === id)"
-# Whether the header's drop-down shows folder *dir* selected.
+# Whether the strip's drop-down shows folder *dir* selected.
 _HEADER_FOLDER_IS_JS = "dir => document.getElementById('chat-workdir').value === dir"
-# The entries of the header's folder drop-down, the marks that keep a path
+# The name the strip's project drop-down shows: the project of the chat on screen.
+_PROJECT_LABEL = "#chat-project-wrap .strip-select-label"
+# The entries of the strip's folder drop-down, the marks that keep a path
 # left to right on a phone left out.
 _FOLDER_ENTRIES_JS = """select => Array.from(
   select.options, o => o.textContent.replace(/\\u200e/g, ''),
@@ -131,7 +133,7 @@ def _models(harness) -> tuple[str, str, str]:
 
 
 def _header_folder(page) -> str:
-    """The folder the chat header's drop-down shows selected."""
+    """The folder the bottom strip's drop-down shows selected."""
     return str(page.eval_on_selector("#chat-workdir", "el => el.value"))
 
 
@@ -270,7 +272,7 @@ def _close_settings(page) -> None:
 def test_a_chats_folder_is_its_own_pick_in_no_project_and_its_projects_default_in_a_project(
     browser, harness,
 ):
-    """The folder in the header's drop-down and in what a prompt is sent with."""
+    """The folder in the strip's drop-down and in what a prompt is sent with."""
     context, page, frames = _open_in_a_new_chat(browser, harness)
     repo, plain = str(harness.work_dir), str(harness.plain_dir)
     nested = str(harness.work_dir / "dir")
@@ -284,7 +286,7 @@ def test_a_chats_folder_is_its_own_pick_in_no_project_and_its_projects_default_i
         assert _header_folder(page) == repo
         assert _prompt_file(page, frames, "main-only.txt")["workDir"] == repo
 
-        # A folder picked in the header is the chat's own and comes first.
+        # A folder picked in the strip is the chat's own and comes first.
         _set_work_dir(page, nested)
         assert _header_folder(page) == nested
         assert _prompt_file(page, frames, "nested.py")["workDir"] == nested
@@ -292,19 +294,21 @@ def test_a_chats_folder_is_its_own_pick_in_no_project_and_its_projects_default_i
         # Put in the project, the chat is in the project's folder at once,
         # whatever was picked for it: the drop-down is locked on that folder
         # and says why.
-        page.select_option("#chat-project", label="Runs in plain")
+        pick_in_strip(page, "chat-project", project["id"], typed="Runs in plain")
         page.wait_for_function(_HEADER_FOLDER_IS_JS, arg=plain)
-        assert page.is_disabled("#chat-workdir")
-        assert page.get_attribute("#chat-workdir", "title") == (
+        assert page.text_content(_PROJECT_LABEL) == "Runs in plain"
+        assert page.is_disabled("#chat-workdir-wrap .strip-select-btn")
+        assert page.get_attribute("#chat-workdir-wrap .strip-select-btn", "title") == (
             f"This chat runs in the default working directory of its project: {plain}"
         )
         sent = _prompt_file(page, frames, "only.txt")
         assert (sent["workDir"], sent["projectId"]) == (plain, project["id"])
 
         # Out of the project, the chat is back in the folder picked for it.
-        page.select_option("#chat-project", label="Default")
+        pick_in_strip(page, "chat-project", "", typed="Default")
         page.wait_for_function(_HEADER_FOLDER_IS_JS, arg=nested)
-        assert page.is_enabled("#chat-workdir")
+        assert page.text_content(_PROJECT_LABEL) == "Default"
+        assert page.is_enabled("#chat-workdir-wrap .strip-select-btn")
         back = _prompt_file(page, frames, "nested.py")
         assert back["workDir"] == nested and "projectId" not in back
 
@@ -468,8 +472,9 @@ def test_a_chats_model_is_its_own_pick_else_its_projects_else_the_default_of_set
         assert _prompt_file(page, frames, "main-only.txt")["model"] == default
 
         # Put in the project, the chat is on the project's model at once.
-        page.select_option("#chat-project", label="Runs on its model")
+        pick_in_strip(page, "chat-project", project["id"], typed="Runs on its model")
         page.wait_for_function(_PILL_IS_JS, arg=of_project)
+        assert page.text_content(_PROJECT_LABEL) == "Runs on its model"
         sent = _prompt_file(page, frames, "feature.txt")
         assert (sent["model"], sent["projectId"]) == (of_project, project["id"])
 
@@ -605,10 +610,10 @@ def test_a_model_picked_in_one_browser_is_the_chats_in_every_browser(browser, ha
         other_context.close()
 
 
-def test_a_first_start_works_in_the_home_folder_which_the_header_shows_selected(
+def test_a_first_start_works_in_the_home_folder_which_the_strip_shows_selected(
     browser, tmp_path,
 ):
-    """A daemon given no folder that has none stored: the home directory, in header and sheet."""
+    """A daemon given no folder that has none stored: the home directory, in strip and sheet."""
     home = (tmp_path / "home").resolve()
     home.mkdir()
     kiss_home = tmp_path / "kiss-home"

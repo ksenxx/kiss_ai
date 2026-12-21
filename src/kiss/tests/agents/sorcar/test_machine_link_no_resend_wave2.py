@@ -317,7 +317,17 @@ def test_a_request_woken_by_abandon_does_not_back_the_machine_off(tmp_path: Path
         link.abandon()
         requester.join(30)
         assert not requester.is_alive()
-        assert isinstance(outcome[0], MachineError) and "slept" in str(outcome[0])
+        assert isinstance(outcome[0], MachineError)
+        assert "the host slept while waiting for probeReply; try again" in str(outcome[0])
+        # A command that has no reply is named itself there ("while sending
+        # recordFileUsage"), and no test stages it.  Such a command is only
+        # being written when its socket is abandoned, and a write the shutdown
+        # ends fails as ConnectionClosed with the command not sent, which is
+        # another error (the link sends the command again or reports the
+        # close).  The wording takes a write that had overrun its budget
+        # when abandon() ran and had not ended yet: the instant its thread
+        # needs to end once the socket is closed, which only a socket double
+        # could hold open.
         assert (link._health.failures, link._health.retry_at) == (0, 0.0), (
             "the request woken by abandon() backed the machine off"
         )

@@ -64,11 +64,11 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from kiss.agents.sorcar.git_worktree import _reclaim_process_lock, repo_lock
+from kiss.agents.sorcar.git_worktree import _guarded, _reclaim_process_lock, repo_lock
 from kiss.core import stop_signal, tool_interrupt
 from kiss.core.kiss_error import KISSError
 from kiss.core.locked import ACQUIRE_SLICE_SECONDS, LockTimeoutError, locked_call
-from kiss.core.processes import run_process_group
+from kiss.core.processes import child_environ, run_process_group
 
 PUSH_ATTEMPTS = 3
 """How many fetch → merge → push rounds a push race (the remote moved again) gets."""
@@ -117,10 +117,15 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     holds (``index.lock``), which a killed ``git add`` left behind for
     every later command to fail on.  The output is decoded as UTF-8,
     which is how git writes paths and messages on every platform.
+    Like every git the daemon starts, it asks who else can write the
+    checkout (:func:`kiss.agents.sorcar.git_worktree._guarded`): on a
+    machine with guests, a checkout that another user can write gets
+    none of its hooks or filters run, and no fetch or push.
 
     Raises:
-        GitSyncError: When git cannot be run at all (not installed, or a
-            command exceeded :data:`GIT_TIMEOUT_SECONDS`), or the task
+        GitSyncError: When git cannot be run at all (not installed, a
+            command exceeded :data:`GIT_TIMEOUT_SECONDS`, or one that is
+            not run where another user can write), or the task
             was stopped before the command started or while it ran.
         ToolCallInterrupted: When the Stop of the tool call itself was
             pressed before the command started or while it ran.
@@ -128,9 +133,13 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     command = f"git {' '.join(args)}"
     _raise_if_stopped(f"{command} was not run")
     try:
+        argv = ["git", "-C", str(repo), *args]
+        # As before, with this process's environment, unless the guard has an answer.
+        argv, env = _guarded(argv, repo, child_environ(), None) or (argv, None)
         return run_process_group(
-            ["git", "-C", str(repo), *args],
+            argv,
             GIT_TIMEOUT_SECONDS,
+            env=env,
             between_slices=functools.partial(_raise_if_stopped, f"{command} was killed"),
             graceful=True,
         )

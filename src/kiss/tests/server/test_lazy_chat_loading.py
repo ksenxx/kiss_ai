@@ -7,7 +7,8 @@
 ``resumeSession`` with ``lazy: true`` answers a finished task with its
 settings, a ``trajectory`` stub, its result and its last usage; a
 running task with its outline (the ``summary`` calls and the panels no
-summary folded).  ``getTaskEvents`` then serves the outline of a
+summary folded; with ``compact: true``, a letter for each panel
+compact mode folds instead of the panel).  ``getTaskEvents`` then serves the outline of a
 finished task (its Trajectory panel was opened) and the panels one
 ``summary`` call folded (that summary was opened).  See
 ``kiss/server/lazy_replay.py``.
@@ -22,12 +23,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import shutil
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -36,7 +39,8 @@ from unittest import TestCase
 import kiss.agents.sorcar.machines as mach
 import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
-from kiss.server import lazy_replay, sidebar_panels
+from kiss.server import agent_state, lazy_replay, sidebar_panels
+from kiss.server.agent_state import AgentState
 from kiss.server.server import (
     AgentServer,
     _first_piece_events,
@@ -145,9 +149,11 @@ def rich_transcript() -> list[dict[str, Any]]:
 
 def typed_transcript() -> list[dict[str, Any]]:
     """A task two messages were typed into and reworded while they waited: the user deleted
-    one, then the agent read the other."""
+    one, then the agent read the other.  The deletion is told twice, and one settlement
+    names no message of the task."""
     typed = {"type": "prompt", "steer": True, "queued": True}
     edited = {"type": "steer_edited", "steer": True}
+    settled = {"type": "steer_settled", "steer": True}
     return [
         {"type": "prompt", "text": "Go."},
         *_thoughts("Working."),
@@ -157,8 +163,10 @@ def typed_transcript() -> list[dict[str, Any]]:
         {**edited, "text": "drop me now", "promptIds": ["p-2"]},
         _call("Bash", command="ls", description="look"),
         _done("Bash", "a.txt"),
-        {"type": "steer_settled", "steer": True, "promptIds": ["p-2", "p-0"], "deleted": True},
-        {"type": "steer_settled", "steer": True, "promptIds": ["p-1"]},
+        {**settled, "promptIds": ["p-2", "p-0"], "deleted": True},
+        {**settled, "promptIds": ["p-2"], "deleted": True},
+        {**settled, "promptIds": ["p-0"]},
+        {**settled, "promptIds": ["p-1"]},
         *_thoughts("Done."),
         _call("finish", extras={"success": "True"}),
         _done("finish", "finished"),
@@ -168,7 +176,7 @@ def typed_transcript() -> list[dict[str, Any]]:
 
 
 def kinds(events: list[dict[str, Any]]) -> list[str]:
-    """What each of *events* is: its type, a tool call's tool, a stand-in's event."""
+    """What each of *events* is: its type, a tool call's tool, a stand-in's event or letters."""
     out = []
     for ev in events:
         kind = str(ev.get("type"))
@@ -178,6 +186,8 @@ def kinds(events: list[dict[str, Any]]) -> list[str]:
             kind = f"{ev.get('tool_name')}="
         elif kind == "lazy_gap":
             kind = f"~{ev['of']}"
+        elif kind == "lazy_gone":
+            kind = f"+{ev['kinds']}"
         out.append(kind)
     return out
 
@@ -321,6 +331,9 @@ class TestLazyReplay(_DatabaseCase):
             [{
                 # The handle names the task and the last event laid out.
                 "type": "trajectory", "count": 10, "lazy": {"taskId": task_id, "upto": LAST},
+                # One panel shows a picture (the Read): the page's Artifacts line
+                # stands for it while the Trajectory panel is not opened.
+                "pictured": 1,
                 # The messages typed into the task, for the page's lost-prompt check.
                 "steers": [{
                     "type": "prompt", "steer": True, "text": "also check b.txt",
@@ -444,6 +457,7 @@ class TestLazyReplay(_DatabaseCase):
             kinds(first),
             ["task_settings", "Bash=", "usage_info", "~tool_call", "trajectory", "lazy_steps"],
         )
+        # No panel of it shows a picture: the stub says nothing of pictures.
         self.assertEqual(own(first, "trajectory"), [
             {"type": "trajectory", "count": 6, "lazy": {"taskId": task_id, "upto": 19}},
         ])
@@ -570,6 +584,230 @@ class TestLazyReplay(_DatabaseCase):
         self.assertEqual(kinds(self.server.task_events_piece(task_id, -1)), [*OUTLINE, "warning"])
         again = own(self._resume(chat_id, task_id), "trajectory")[0]
         self.assertEqual((again["count"], again["lazy"]["upto"]), (11, upto + 1))
+
+
+class TestCompactOutline(_DatabaseCase):
+    """What a page in compact mode is sent of a running task: a letter for each panel left out."""
+
+    @contextlib.contextmanager
+    def _running(self) -> Iterator[tuple[str, str]]:
+        """A task that runs in tab-1 for the length of the block: its id and its chat's."""
+        task_id, chat_id = th._add_task("live")
+        printer = self.server.printer
+        printer.ensure_recording_for_task(task_id)
+        state = AgentState(task_id, chat_id=chat_id, tab_id="tab-1", is_task_active=True)
+        agent_state.register(state)
+        try:
+            yield task_id, chat_id
+        finally:
+            agent_state.unregister(task_id, state)
+            printer.cleanup_task(task_id)
+
+    def _compact(
+        self, task_id: str, chat_id: str, events: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Record *events* of the running task; what ``resumeSession`` then sends a compact page.
+
+        Checked for every such replay against the one a page out of the
+        mode gets, which has no ``lazy_gone``: the letters and the
+        panels sent are the panels that page is sent, with an ``s``
+        for each ``summary`` call only that page gets.
+        """
+        printer = self.server.printer
+        for ev in events:
+            printer.broadcast({**ev, "taskId": task_id})
+        replays = []
+        for compact in (False, True):
+            self.server._handle_command({
+                "type": "resumeSession", "chatId": chat_id, "tabId": "tab-1",
+                "taskId": task_id, "lazy": True, "compact": compact,
+            })
+            replays.append(self._replayed())
+        whole, sent = replays
+        letters = "".join(ev["kinds"] for ev in own(sent, "lazy_gone"))
+        recording = printer.peek_recording_for_task(task_id)
+        self.assertEqual(
+            len(letters) + lazy_replay.Recorded(recording, compact=True).plan.panels,
+            lazy_replay.Recorded(recording).plan.panels,
+        )
+        self.assertEqual(
+            letters.count("s") + kinds(sent).count("summary"), kinds(whole).count("summary"),
+        )
+        self.assertEqual(own(whole, "lazy_gone"), [])
+        self.assertEqual(own(whole, "lazy_steps"), own(sent, "lazy_steps"))
+        return sent
+
+    def test_running_task_is_sent_a_letter_where_each_panel_left_out_was_made(self) -> None:
+        picture = {"b64": _PNG_B64, "mime": "image/png", "path": "b.png"}
+        typed = {"type": "prompt", "steer": True, "queued": True}
+        edited = {"type": "steer_edited", "steer": True}
+        settled = {"type": "steer_settled", "steer": True}
+        rich = rich_transcript()
+        with self._running() as (task_id, chat_id):
+            # No summary yet: a typed message waits and a tool runs after an
+            # answered question, which comes with its answer, the event
+            # before the tool.  Left out: the Thinking panel the first result
+            # opened, the failure, the prompts, the command and its thought
+            # (``p``).  The call that made a picture is sent, though the page
+            # folds it: its Artifacts line shows the pictures it holds.
+            sent = self._compact(task_id, chat_id, rich[:30])
+            self.assertEqual(kinds(sent), [
+                "task_settings", "Bash=", "+pppp", "usage_info", "~tool_call", "+pp", "Read",
+                "Read=", "prompt", "ask_user_question", "ask_user_question=", "run_parallel",
+                "lazy_steps",
+            ])
+            images = [im for ev in own(sent, "tool_result") for im in ev.get("images", [])]
+            self.assertEqual([im["lazy"]["index"] for im in images], [0])
+            # Three summaries on, the task writes the last one's thought.  The
+            # user reworded the first message; the agent read it with one of
+            # two typed now.  Sent: the thought, the summary it follows, the
+            # two messages (the settlement of both with the one sent) and the
+            # newest answer.  The first two summaries are ``s`` where they
+            # were called; what the first moved behind it ends a reach as it
+            # does (``m``; the message ``U``, read as reworded; the answered
+            # question ``Q``).  The call that made the picture is sent where
+            # it was made, as before.
+            sent = self._compact(task_id, chat_id, [
+                *rich[30:-8],
+                {**typed, "text": "read me", "promptIds": ["p-1"]},
+                {**typed, "text": "keep me", "promptIds": ["p-2"]},
+                {**edited, "text": "also check c.txt", "promptIds": ["prompt-1"]},
+                {**settled, "promptIds": ["prompt-1", "p-1"]},
+            ])
+            before = [
+                "task_settings", "Bash=", "usage_info", "~tool_call", "Read", "Read=", "+U",
+                "~tool_call", "+Qms", "ask_answer", "~tool_call",
+            ]
+            self.assertEqual(kinds(sent), [
+                *before, "+s", "summary", "summary=", "thinking_start", "thinking_delta",
+                "thinking_end", "prompt", "prompt", "steer_settled", "lazy_steps",
+            ])
+            self.assertEqual(own(sent, "lazy_gone"), [
+                {"type": "lazy_gone", "kinds": "U", "steers": [{
+                    "type": "steer_edited", "steer": True, "text": "also check c.txt",
+                    "promptIds": ["prompt-1"],
+                }]},
+                {"type": "lazy_gone", "kinds": "Qms", "steers": []},
+                {"type": "lazy_gone", "kinds": "s", "steers": []},
+            ])
+            self.assertEqual([ev["text"] for ev in own(sent, "prompt")], ["read me", "keep me"])
+            self.assertEqual(
+                [ev["promptIds"] for ev in own(sent, "steer_settled")], [["prompt-1", "p-1"]],
+            )
+            # A command runs and another message is typed: the last summary
+            # and its thought left the view.
+            sent = self._compact(task_id, chat_id, [
+                _call("Bash", command="make", description="build"),
+                {"type": "system_output", "text": "building\n"},
+                {**typed, "text": "also d.txt", "promptIds": ["p-3"]},
+            ])
+            self.assertEqual(kinds(sent), [
+                *before, "+ssp", "prompt", "prompt", "steer_settled", "Bash", "system_output",
+                "prompt", "lazy_steps",
+            ])
+            # The next summary is sent, the thought after it being written.
+            # The page moves what that summary kept when it lays it out: the
+            # messages (``u``, the second one reworded) and the call that made
+            # a picture, which is sent.
+            sent = self._compact(task_id, chat_id, [
+                _done("Bash", ""),
+                {**edited, "text": "keep me too", "promptIds": ["p-2"]},
+                _call("Read", path="/w/b.png"),
+                _done("Read", "another picture", images=[picture]),
+                {**settled, "promptIds": ["p-2", "p-3"]},
+                *_thoughts("Then."),
+                _call("summary", description="- built"),
+                _done("summary"),
+                *_thoughts("Almost."),
+            ])
+            self.assertEqual(kinds(sent), [
+                *before, "+ssuuu", "Read", "Read=", "summary", "summary=", "thinking_start",
+                "thinking_delta", "thinking_end", "lazy_steps",
+            ])
+            self.assertEqual(
+                [(ev["type"], ev["text"]) for ev in own(sent, "lazy_gone")[2]["steers"]],
+                [("prompt", "read me"), ("steer_edited", "keep me too"), ("prompt", "also d.txt")],
+            )
+            self.assertEqual(
+                [ev.get("lazy") for ev in sent if ev.get("name") == "summary"],
+                [{"taskId": task_id, "seg": 3}],
+            )
+
+    def test_question_is_sent_with_the_panel_of_its_answer(self) -> None:
+        # The answer has no event of its own: the page makes its panel of
+        # the question's result.  Two notices on, the question is sent as
+        # the last tool called, so its answer is no letter.
+        with self._running() as (task_id, chat_id):
+            sent = self._compact(task_id, chat_id, [
+                {"type": "prompt", "text": "Go."},
+                _call("ask_user_question", extras={"question": "Proceed?"}),
+                _done("ask_user_question", "yes"),
+                {"type": "warning", "text": "One."},
+                {"type": "warning", "text": "Two."},
+            ])
+            self.assertEqual(kinds(sent), [
+                "task_settings", "+p", "ask_user_question", "ask_user_question=", "warning",
+                "warning", "lazy_steps",
+            ])
+        # A question nobody has answered yet is sent whatever was called
+        # after it: the daemon may put it to the page again.  Of two answers
+        # to the reader the newest is sent; the one before is a letter of
+        # its own (``a``), which the page takes for no step of the task.
+        answer = {"type": "ask_answer", "success": True}
+        with self._running() as (task_id, chat_id):
+            sent = self._compact(task_id, chat_id, [
+                {"type": "prompt", "text": "Go."},
+                {**answer, "question": "why?", "text": "because"},
+                {**answer, "question": "how far?", "text": "halfway"},
+                _call("ask_user_question", extras={"question": "Proceed?"}),
+                _call("Read", path="/w/a.txt"),
+                _call("Read", path="/w/b.txt"),
+            ])
+            self.assertEqual(kinds(sent), [
+                "task_settings", "+pa", "ask_answer", "ask_user_question", "Read", "Read",
+                "lazy_steps",
+            ])
+            self.assertEqual(own(sent, "ask_answer")[0]["question"], "how far?")
+
+    def test_thinking_panel_a_tool_result_ended_is_sent(self) -> None:
+        # A second result of the command found words in the Thinking panel
+        # the first one opened, and opened the one being written.  The page
+        # ends a panel at a result only when it holds the panel's words:
+        # the first panel is sent though the view left it behind, so the
+        # one being written stands below it and no stand-in closes it.
+        with self._running() as (task_id, chat_id):
+            sent = self._compact(task_id, chat_id, [
+                {"type": "prompt", "text": "Go."},
+                _call("Bash", command="ls", description="list"),
+                _done("Bash", "a.txt"),
+                {"type": "text_delta", "text": "One file."},
+                _done("Bash", "b.txt"),
+                {"type": "text_delta", "text": "Two files."},
+                {"type": "warning", "text": "Careful."},
+            ])
+            self.assertEqual(kinds(sent), [
+                "task_settings", "+p", "Bash", "Bash=", "text_delta", "Bash=", "text_delta",
+                "warning", "lazy_steps",
+            ])
+
+    def test_page_that_names_a_chat_its_tab_left_is_sent_the_running_task_compact(self) -> None:
+        # The page refreshes tab-1 from an old list of the tabs: the tab
+        # shows the running task by now, and that is what the page alone
+        # is sent, compact as it asked.  (A recovering run replayed once
+        # more passes ``compact`` on the same way, in ``_replay_session``:
+        # that needs a block of the run to get its row during the replay,
+        # a race no test stages without a test double.)
+        _old_task, old_chat = self._persist("old", rich_transcript())
+        with self._running() as (task_id, chat_id):
+            sent = self._compact(task_id, chat_id, rich_transcript()[:30])
+            self.server._handle_command({
+                "type": "resumeSession", "chatId": old_chat, "tabId": "tab-1", "scoped": True,
+                "connId": "conn-1", "lazy": True, "compact": True,
+            })
+            with self._lock:
+                frame = own(self.events, "task_events")[-1]
+            self.assertEqual((frame["task_id"], frame["connId"]), (task_id, "conn-1"))
+            self.assertEqual(frame["events"], sent)
 
 
 class TestTranscriptSources(_DatabaseCase):
@@ -825,7 +1063,10 @@ class TestFirstPieceKept(_DatabaseCase):
             _first_piece_events(task_id, kept),
             [
                 {"type": "lazy_gap", "of": "tool_call", "ts": 1794000001000},
-                {"type": "trajectory", "count": 10, "lazy": {"taskId": task_id, "upto": LAST}},
+                {
+                    "type": "trajectory", "count": 10,
+                    "lazy": {"taskId": task_id, "upto": LAST}, "pictured": 1,
+                },
                 {"type": "lazy_steps", "steps": 4},
             ],
         )

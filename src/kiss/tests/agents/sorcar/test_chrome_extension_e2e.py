@@ -75,7 +75,7 @@ from kiss.agents.sorcar.chrome_bridge import (
     install_extension,
 )
 from kiss.agents.sorcar.chrome_mirror import MAX_BACKLOG, ChromeTabSession
-from kiss.agents.sorcar.tab_mirror import MirrorError, TabGoneError
+from kiss.agents.sorcar.tab_mirror import MirrorError, TabGoneError, Taken
 from kiss.core.brand import DEFAULT_BRAND, render_brand
 from kiss.tests.agents.sorcar.chrome_extension_harness import (
     BACKGROUND_JS,
@@ -1872,7 +1872,9 @@ def test_a_session_that_chrome_ends_tells_its_viewer_once(chrome: _Chrome) -> No
     moving, _ = chrome.open("/blank?moving")
     mover, moved = _watch(chrome, moving)
     bridge.call("navigate", {"tabId": moving, "url": "chrome://version"}, 20)
-    assert moved.ended.get(timeout=10) == "the tab's debugger was detached: target_closed"
+    ended = moved.ended.get(timeout=10)
+    assert ended == "the tab's debugger was detached: target_closed"
+    assert isinstance(ended, Taken)  # in Chrome's word for a closed tab: this one may be there
     mover.detach()  # ended already: nothing to detach
     with pytest.raises(MirrorError, match="Cannot access a chrome:// URL") as refused:
         mover.attach(moved.on_event, moved.on_detached)
@@ -1898,7 +1900,8 @@ def test_a_second_viewer_takes_the_tab_from_the_first(chrome: _Chrome) -> None:
     first, viewer = _watch(chrome, tab)
     second, other = _watch(chrome, tab)
     taken = "the tab's debugger was detached: another viewer attached to the tab"
-    assert viewer.ended.get(timeout=10) == taken
+    ended = viewer.ended.get(timeout=10)
+    assert ended == taken and type(ended) is str  # for good: no word of Chrome's about the tab
     first.detach()  # not its debugger to detach any more
     # A detach names its attachment: one that was on its way for another leaves the tab's alone.
     assert bridge.call("debugger_detach", {"tabId": tab, "watch": 0}, 10) is True

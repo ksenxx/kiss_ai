@@ -8,18 +8,22 @@
 entry last in each:
 
 * ``lists``: the lists the agent stored lately, ``{"at": epoch seconds,
-  "tasks": [sentence, ...]}``;
+  "tasks": [sentence, ...]}``, each with the suggestions that were
+  added to it while it was on show, ahead of its own, and with the
+  rows that those pushed off its end, as many as it shows at most;
 * ``clicks``: the suggestions the user clicked in the sidebar,
   ``{"at": epoch seconds, "task": sentence, "position": 3, "shown": 18}``
   (the row's place in the list on show and that list's length), one
   entry per sentence.
 
-``save_recommendations`` records a list (:func:`record_list`) and the
-daemon's ``recommendationClicked`` command a click
-(:func:`record_click`); the next run reads both through the agent's
-``clicked_recommendations`` tool and suggests more of what the user
-picks.  The writers may be different processes (a scheduled run, the
-daemon), so every change is made under an inter-process lock.
+``save_recommendations`` records a list (:func:`record_list`),
+``add_recommendations`` what joins the list on show between two runs
+(:func:`extend_list`) and the daemon's ``recommendationClicked``
+command a click (:func:`record_click`); the next run reads them
+through the agent's ``clicked_recommendations`` tool and suggests more
+of what the user picks.  The writers may be different processes (a
+scheduled run, the daemon), so every change is made under an
+inter-process lock.
 """
 
 from __future__ import annotations
@@ -139,11 +143,44 @@ def forget_list(at: float) -> None:
             _save(feedback)
 
 
+def extend_list(tasks: list[str], most: int) -> None:
+    """Record that the suggestions *tasks* lead the list on show now, ahead of its others.
+
+    They were put there between two runs (``add_recommendations``) and
+    are no list of their own: the list recorded last takes them at its
+    start, where one it holds already goes too, and keeps its date.  A
+    click on one of them finds its list as a click on any other row
+    does, also once the next run replaced the stored list, and
+    suggestions added every few minutes push no run's list out of the
+    record (:data:`MAX_LISTS`).  A record without a list gets one,
+    dated now.
+
+    The rows that the added ones push off the end of the list on show
+    stay in the recorded one, behind it: a panel that has not read the
+    list since still shows them, and a click on one of them finds its
+    list too.
+
+    Args:
+        tasks: The suggestions, in the order they are shown in.
+        most: How many suggestions the list on show holds at most: the
+            recorded one keeps twice as many, from its start, so the
+            rows that gave way longest ago are the ones it loses.
+    """
+    with _lock():
+        feedback = _read()
+        if not feedback["lists"]:
+            feedback["lists"].append({"at": time.time(), "tasks": []})
+        shown = feedback["lists"][-1]
+        rest = [task for task in shown["tasks"] if task not in tasks]
+        shown["tasks"] = (tasks + rest)[: 2 * most]
+        _save(feedback)
+
+
 def record_click(task: str, position: int, shown: int, stored: list[str], at: float) -> bool:
     """Record that the user clicked the suggestion *task*.
 
     The record is read back to the model, so it only takes a sentence
-    the agent wrote: one of the list stored now or of a recorded list
+    that was stored: one of the list stored now or of a recorded list
     (the panel may still show the list before the latest run).  A
     sentence clicked again keeps one entry, the latest by the time of
     the click, and the clicks stay in the order they were made in: a

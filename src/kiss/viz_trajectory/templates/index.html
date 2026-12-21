@@ -22,13 +22,13 @@ add your name here
                media/main.css gives them: a canvas, a panel surface,
                hairlines at low alpha, text in four steps, one accent
                and the status colours. */
-            --bg: #0b0b0b;             /* canvas */
-            --bg2: #151515;            /* side panels */
-            --code-bg: #151515;        /* code blocks */
+            --bg: #0b0f14;             /* canvas */
+            --bg2: #121820;            /* side panels */
+            --code-bg: #121820;        /* code blocks */
             --fg-strong: #fff;         /* the selected row */
-            --fg: #f0efec;             /* body text */
-            --dim: #9c9a92;            /* secondary text */
-            --faint: #898781;          /* section labels, empty states */
+            --fg: #e7edf3;             /* body text */
+            --dim: #93a1b0;            /* secondary text */
+            --faint: #8391a0;          /* section labels, empty states */
             --accent: #4d9fff;         /* links */
             --border: #ffffff1a;       /* hairline */
             --border-soft: #ffffff14;  /* a panel's edge to the page */
@@ -37,19 +37,19 @@ add your name here
             --hover-strong: #ffffff1a; /* badges */
             --selected: #ffffff26;     /* selected row */
             --selection: #1d3d63;      /* selected text */
-            --scrollbar-thumb: #f0efec33;
-            --scrollbar-thumb-hover: #f0efec73;
+            --scrollbar-thumb: #e7edf333;
+            --scrollbar-thumb-hover: #e7edf373;
             --green: #4cc38a;
             --red: #ff5a5a;
             --yellow: #e3c07b;
-            --code-inline-fg: #fa8080;
+            --code-inline-fg: #5fd4e6;
 
             /* Syntax hues, as media/highlight-dark.css assigns them. */
-            --syntax-keyword: #ff8d77;
-            --syntax-string: #e5b07e;
-            --syntax-number: #e3c07b;
-            --syntax-name: #c8a6ff;
-            --syntax-comment: #8b8b81;
+            --syntax-keyword: #6cb6ff;
+            --syntax-string: #5fd4e6;
+            --syntax-number: #7ee2c8;
+            --syntax-name: #a9b8ff;
+            --syntax-comment: #7d8a99;
 
             /* Design tokens: the same names and steps as the KISS Sorcar
                chat UI (media/main.css), so both tools share one scale. */
@@ -272,8 +272,8 @@ add your name here
         /* Syntax colours.  The page loads highlight.js's github-dark
            sheet; these rules come later in the cascade and give every
            scope that sheet colours the hue media/highlight-dark.css
-           gives it: keywords coral, strings sand, numbers and constants
-           amber, function and type names lilac, comments grey; names,
+           gives it: keywords blue, strings cyan, numbers and constants
+           aqua, function and type names periwinkle, comments grey; names,
            properties, operators and punctuation stay the body colour. */
         .hljs { color: var(--fg); background: none; }
         .hljs-doctag, .hljs-keyword, .hljs-meta .hljs-keyword, .hljs-variable.language_,

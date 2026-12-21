@@ -2,10 +2,11 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Periodic task updates for the task-info panel.
+"""Periodic task updates for the Chats sidebar and Task Progress.
 
-While a chat page shows a running task, its task-info panel asks the
-daemon (``getTaskUpdate``) for a short progress update.  The update is
+While a chat page shows a running task, its Task Info line (while it
+is open; in compact mode the Live card) asks the daemon
+(``getTaskUpdate``) for a short progress update.  The update is
 the answer of the ``/eta`` agent
 (:mod:`~kiss.agents.seas.eta.eta_sea`), the same two-or-three-sentence
 answer a user gets with ``/eta <task id>``: what the task has done, and
@@ -14,18 +15,15 @@ outcomes of the tasks that have finished so far.  The SEA's script is
 loaded for every update, so a changed script answers the next update
 once it is the daemon's bundled copy: at once where the daemon runs
 from the checkout that was edited, after the next install elsewhere.
-:class:`TaskUpdateRunner` keeps one update per task
-and runs the agent with the task's first poll, so right from the start
-of a task a panel shows, then whenever the update is older than
-:data:`UPDATE_INTERVAL_S` or is explicitly refreshed — never more than
-one run per task at a time, and never for a task nobody is looking at
-(a poll is what triggers a run).
+:class:`TaskUpdateRunner` keeps one update per task. The daemon polls
+for running top-level tasks even when no panel is open. The first poll
+starts a run; subsequent polls share the answer for half an hour unless
+the user explicitly refreshes it. Only one run can be in flight per task.
 
 The time left is the last sentence of the answer.  It is cut out of the
 text the panel shows (:func:`_split_estimate`) and published as three
 finish times (``etaAt``,
-``etaLowAt``, ``etaHighAt``) the panel counts down to; an update with an
-estimate is refreshed after half of the estimated time left.
+``etaLowAt``, ``etaHighAt``). The sidebar counts down to ``etaAt``.
 
 :func:`run_task_update_sea` runs the agent in-process the way
 :func:`~kiss.agents.sorcar.merge_conflict_resolver.run_merge_sea` runs the merge
@@ -57,10 +55,7 @@ log = logging.getLogger(__name__)
 
 # How long an update stays fresh before a poll triggers the next run.  A
 # task's first update waits for nothing: its first poll runs it.
-UPDATE_INTERVAL_S = 300.0
-# The shortest wait an estimate of the time left brings the next run
-# forward to.
-MIN_UPDATE_INTERVAL_S = 60.0
+UPDATE_INTERVAL_S = 30 * 60.0
 # USD cap of one run.
 UPDATE_BUDGET_USD = 1.0
 # Updates of tasks that stopped being polled are dropped after this long.
@@ -74,7 +69,7 @@ TaskUpdateSeaRunner = Callable[[Any, str, float, threading.Event], tuple[str, fl
 
 @dataclasses.dataclass
 class TaskUpdate:
-    """The task-info panel's update for one task.
+    """The Task Info line's update for one task.
 
     Attributes:
         text: The agent's answer (HTML) without its time-left sentence,
@@ -104,24 +99,8 @@ class TaskUpdate:
 
     @property
     def due_at(self) -> float:
-        """Return the ``time.time()`` before which no unforced run starts.
-
-        ``0.0`` until the first run has ended: a task's first update is
-        run by its first poll.  Then the last run's end plus
-        :data:`UPDATE_INTERVAL_S`, or, when that run estimated the time
-        left, plus half of it (at least :data:`MIN_UPDATE_INTERVAL_S`,
-        at most the interval): the relative error of an estimate that is
-        counted down grows as the end nears, so it is refreshed sooner
-        there.  A failed run waits the whole interval, whatever the
-        estimate it kept.
-        """
-        if not self.finished_at:
-            return 0.0
-        wait = UPDATE_INTERVAL_S
-        if self.eta_at and not self.error:
-            half_left = (self.eta_at - self.finished_at) / 2
-            wait = min(max(half_left, MIN_UPDATE_INTERVAL_S), UPDATE_INTERVAL_S)
-        return self.finished_at + wait
+        """Return the next automatic update time, or zero before the first answer."""
+        return self.finished_at + UPDATE_INTERVAL_S if self.finished_at else 0.0
 
     @property
     def sig(self) -> str:
@@ -135,8 +114,9 @@ class TaskUpdate:
     def payload(self) -> dict[str, Any]:
         """Return the wire fields of a ``taskUpdate`` reply.
 
-        ``exists`` is true from the first poll on, which starts the first
-        run: the panel shows that the update is being prepared
+        ``exists`` is true from the runner's first poll on (the daemon's
+        sweep's or a page's), which starts the first run: a panel that
+        polls meanwhile shows that the update is being prepared
         (``running``), so a task that is seconds old does not look like a
         task without an update.  ``dueAt`` (epoch milliseconds) is the
         time before which no unforced run starts, ``0`` until the first
@@ -701,6 +681,22 @@ def _bank_remote_charge(agent: Any, charge: int, budget: float, tokens: int, ste
     )
 
 
+def _update_model_config(
+    sea_config: dict[str, Any] | None, inherited: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return the model configuration of an update child: the SEA's laid over the *inherited* one.
+
+    *inherited* is the parent's configuration when the child runs the
+    parent's model, else ``None``.  The SEA's configuration
+    (``/eta``'s ``run_effort``) is laid over it as a ``/eta`` typed in
+    the task's chat has it laid over the model's own
+    (:func:`~kiss.core.models.model.framework_flags_over`).
+    """
+    from kiss.core.models.model import framework_flags_over
+
+    return framework_flags_over(sea_config, inherited) or inherited
+
+
 def run_task_update_sea(
     parent_agent: Any, task_id: str, asked_at: float = 0.0,
     stop_event: threading.Event | None = None,
@@ -712,13 +708,15 @@ def run_task_update_sea(
     ``_subagent_info``) and resumed on *parent_agent*'s chat, so the
     frontend opens it as a nested tab of the task's tab and its history
     row nests under the task's row in the same chat.  The stamp marks it
-    a side channel: its answer lives in the task-info panel, not in its
+    a side channel: its answer lives in the Task Info line, not in its
     tab.  It is configured exactly like a ``/eta``
     typed into the task's chat (:mod:`~kiss.agents.seas.eta.eta_sea`'s
     methods: its system prompt, the ``task_context`` tool and ``finish``
     only, the hook that corrects the estimate, no memory, browser or
     sub-agents), capped at :data:`UPDATE_BUDGET_USD`, with the parent's
-    model unless the script sets one, in the parent's work dir.  Its
+    model unless the script sets one and the script's model
+    configuration (its ``run_effort``) laid over the parent's
+    (:func:`_update_model_config`), in the parent's work dir.  Its
     prompt names the task and the instant it is asked at, and its row
     carries the SEA's name: that is how
     :mod:`~kiss.agents.sorcar.eta_observations` finds the estimate again
@@ -816,7 +814,7 @@ def run_task_update_sea(
     agent._tab_id = sub_tab_id
     agent.sea_name = PREDICTOR_SEA
     # A side channel like the ``/ask`` answerer: its answer lands in the
-    # task-info panel.
+    # Task Info line.
     agent._subagent_info = {
         "parent_task_id": task_id,
         "parent_tab_id": parent_tab_id,
@@ -840,7 +838,10 @@ def run_task_update_sea(
             append_basic_tools=False,
             tool_profile=ask_settings["tool_profile"],
             max_budget=UPDATE_BUDGET_USD,
-            model_config=parent_config if model_name == parent_model else None,
+            model_config=_update_model_config(
+                ask_settings.get("model_config"),
+                parent_config if model_name == parent_model else None,
+            ),
             system_prompt_hook=ask.system_prompt_hook,
             web_tools=ask_settings["use_web_tools"],
             use_memory=ask_settings["use_memory"],
@@ -989,10 +990,16 @@ class TaskUpdateRunner:
             :func:`run_task_update_sea` by default.  A run that raises
             reports its cost as the exception's ``task_update_cost`` (0
             when it has none).
+        on_update: Notify the history views after an update is recorded.
     """
 
-    def __init__(self, run_sea: TaskUpdateSeaRunner = run_task_update_sea) -> None:
+    def __init__(
+        self,
+        run_sea: TaskUpdateSeaRunner = run_task_update_sea,
+        on_update: Callable[[], None] | None = None,
+    ) -> None:
         self._run_sea = run_sea
+        self._on_update = on_update
         self._updates: dict[str, TaskUpdate] = {}
         self._lock = threading.Lock()
 
@@ -1001,9 +1008,8 @@ class TaskUpdateRunner:
 
         A run is due while none has ended yet (a task's first poll runs
         its first update), once the last one ended
-        :data:`UPDATE_INTERVAL_S` or more ago (sooner after an estimate
-        of the time left, :attr:`TaskUpdate.due_at`), or when *force* is
-        set (the panel's refresh button); a run already in flight is
+        :data:`UPDATE_INTERVAL_S` or more ago, or when *force* is set
+        (the panel's refresh button); a run already in flight is
         never doubled.  None starts for a task that is not running by
         now: one that ended, or was stopped and released, since the
         caller looked (:func:`_run_stop_event`).
@@ -1110,3 +1116,8 @@ class TaskUpdateRunner:
                 upd.cost = cost
                 upd.running = False
                 upd.finished_at = time.time()
+            if self._on_update is not None:
+                try:
+                    self._on_update()
+                except Exception:
+                    log.warning("Could not notify history of update for %s", task_id, exc_info=True)

@@ -3,8 +3,8 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// End-to-end (JSDOM) tests: the chat header's working directory
-// drop-down follows the MACHINE the active tab runs its tasks on.
+// End-to-end (JSDOM) tests: the working directory drop-down of the
+// bottom strip follows the MACHINE the active tab runs its tasks on.
 //
 // * a tab bound to a registered machine lists THAT machine's working
 //   directory and the directories selected there so far (the daemon's
@@ -20,9 +20,12 @@
 //   machine's folders; the pick goes to the machine;
 // * the daemon's tabMachine binding (a chat of the machine opened from
 //   CHATS) asks for the machine's directories and repaints;
-// * reaching for the drop-down asks the machine's list again;
+// * opening the drop-down's list asks for the folders again: this
+//   daemon's (getConfig) or, for a chat of a registered machine, that
+//   machine's (getMachineWorkDirs); a page without its daemon opens
+//   the list it has and asks nothing;
 // * a task's end asks for the machines again, and a `machines` reply
-//   naming a new one adds it to the chat header's machine drop-down.
+//   naming a new one adds it to the strip's machine drop-down.
 
 /* global require */
 
@@ -44,6 +47,7 @@ const {
 } = require('./workdir_helpers');
 const {
   pickMachine,
+  stripButton,
   typeInto,
   click,
   recordTimers,
@@ -80,9 +84,12 @@ const BOX_DIRS = {
   error: '',
 };
 
-/** A page whose daemon knows its own directories and the machines. */
-function boot() {
-  const made = makePage();
+/**
+ * A page whose daemon knows its own directories and the machines;
+ * *opts* are makePage's (`lists` for a page whose drop-downs open).
+ */
+function boot(opts) {
+  const made = makePage(opts);
   send(made.win, {
     type: 'configData',
     config: {work_dir: '/work/ws', recent_work_dirs: LOCAL_RECENTS},
@@ -141,9 +148,10 @@ function testAMachinePickListsTheMachinesDirectories() {
     "the machine's current directory first, then its recents",
   );
   assert.strictEqual(currentDir(win), '/srv/proj');
-  assert.ok(
-    byId(win, 'chat-workdir').title.includes('/srv/proj on gpu.lab'),
-    'the title names the machine by its label',
+  assert.strictEqual(
+    stripButton(win, 'chat-workdir').title,
+    'The next task runs in /srv/proj on gpu.lab',
+    'the tooltip of the button names the machine by its label',
   );
   // Home again: this daemon's own list, nothing asked of the daemon.
   posted.length = 0;
@@ -407,21 +415,51 @@ function testTheDaemonsBindingAsksTheMachine() {
   assert.strictEqual(currentDir(win), '/work/ws');
 }
 
-function testReachingForTheDropDownAsksTheMachine() {
-  const {win, posted} = boot();
-  byId(win, 'chat-workdir').dispatchEvent(new win.Event('focus'));
+// The list is as fresh as the daemon's last word: opening it (a press
+// on the drop-down's button, on a page with media/searchSelect.js)
+// asks for the folders again, this daemon's or the machine's.
+function testOpeningTheListAsksForTheFolders() {
+  const {win, posted} = boot({lists: true});
+  const button = stripButton(win, 'chat-workdir');
+  const open = () => button.getAttribute('aria-expanded') === 'true';
+  const entries = () =>
+    Array.from(
+      win.document.querySelectorAll('#chat-workdir-list > .search-select-item'),
+      item => item.textContent,
+    );
+  const LRM = '\u200e';
+  assert.ok(!open(), 'closed until it is pressed');
+  click(win, button);
+  assert.ok(open(), 'a press on the button opens the list');
   assert.deepStrictEqual(
     posted.map(m => m.type),
     ['getConfig'],
   );
+  assert.deepStrictEqual(
+    entries(),
+    ['/work/ws', '/home/u/older', 'Choose ...'].map(dir => LRM + dir + LRM),
+    'the list has the entries of the select, as the select words them',
+  );
+  click(win, button);
+  assert.ok(!open(), 'a second press closes it');
   pickMachine(win, 'gpu-box');
   send(win, BOX_DIRS);
   posted.length = 0;
-  byId(win, 'chat-workdir').dispatchEvent(new win.Event('focus'));
+  click(win, button);
+  assertJsonEqual(posted, [{machine: 'gpu-box', type: 'getMachineWorkDirs'}]);
   assert.deepStrictEqual(
-    posted.map(m => m.type),
-    ['getMachineWorkDirs'],
+    entries(),
+    ['/srv/proj', '/srv/other', 'Choose ...'].map(dir => LRM + dir + LRM),
   );
+  click(win, button);
+  // Without its daemon the page opens the list it has and asks nothing.
+  send(win, {type: 'daemonStatus', connected: false});
+  posted.length = 0;
+  click(win, button);
+  assert.ok(open());
+  assert.deepStrictEqual(posted, [], 'no daemon to ask');
+  click(win, button);
+  assert.ok(!open(), 'left closed: nothing to repaint once the test is over');
 }
 
 function testATasksEndAsksForTheMachinesAgain() {
@@ -471,7 +509,10 @@ function testAMachineDirectoryNobodySelectedIsNotListed() {
     'Choose ...',
   ]);
   assert.strictEqual(currentDir(win), '');
-  assert.ok(byId(win, 'chat-workdir').title.includes('/opt/boot on gpu.lab'));
+  assert.strictEqual(
+    stripButton(win, 'chat-workdir').title,
+    'The next task runs in /opt/boot on gpu.lab',
+  );
   // A machine with no selected folder at all: just "Choose ...".
   send(win, {...BOX_DIRS, workDir: '/opt/boot', recentWorkDirs: []});
   assert.deepStrictEqual(optionLabels(win), [
@@ -723,8 +764,8 @@ const tests = [
     testTheDaemonsBindingAsksTheMachine,
   ],
   [
-    'reaching for the drop-down asks the machine',
-    testReachingForTheDropDownAsksTheMachine,
+    'opening the list of the drop-down asks for the folders, the machine\u2019s for a chat of a machine; without its daemon the page asks nothing',
+    testOpeningTheListAsksForTheFolders,
   ],
   [
     "a task's end asks for the machines again; the drop-down offers a new one",

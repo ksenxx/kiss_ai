@@ -7,8 +7,8 @@
 // task-history panel.
 //
 // A task panel (``.sidebar-item.running-item`` inside ``#history-list``)
-// is ONE line: its status mark, its text and, at the right end, a "…"
-// button.  It has no fold button and nothing hangs under it.  The
+// has a title line (status mark, text and a "…" button) and a smaller
+// line for the time and machine.  It has no fold button.  The
 // favourite / pin / copy / delete buttons, the "... ago" label and the
 // machine the task ran on are the lines of the menu that button opens
 // (the panel's ``.sidebar-item-actions`` strip, a popover).
@@ -58,24 +58,25 @@ function childKinds(el, kinds) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. The panel is one line: mark, text, then the "…" button; the other
+// 1. The title ends in the "…" button above the subtitle; the other
 //    buttons are the menu's.  (Tests 1-2 read and then click the same
 //    rendered row, so they share one page.)
 // ---------------------------------------------------------------------------
 
-function testPanelIsOneLineWithMenu(win) {
+function testPanelHasSubtitleAndMenu(win) {
   const row = historyRow(win);
   assert.ok(row, 'history row rendered');
   const kinds = [
     'sidebar-item-completed',
     'sidebar-item-text',
+    'sidebar-item-sub',
     'sidebar-item-more',
     'sidebar-item-actions',
   ];
   assert.deepStrictEqual(
     childKinds(row, kinds),
     kinds,
-    'the panel holds its mark, its text, the "…" button and the menu',
+    'the panel holds its mark, title, subtitle, "…" button and menu',
   );
   const text = row.querySelector('.sidebar-item-text');
   const more = row.querySelector('.sidebar-item-more');
@@ -160,7 +161,12 @@ function testPanelIsOneLineWithMenu(win) {
       `the delete button's ${prop} matches the other row buttons'`,
     );
   }
-  console.log('  ok - a task panel is one line with a "…" menu');
+  assert.strictEqual(
+    row.querySelector('.sidebar-item-sub').textContent,
+    'done · this machine',
+    'an imported row without a finish time does not invent one',
+  );
+  console.log('  ok - a task panel shows its subtitle and a "…" menu');
 }
 
 // ---------------------------------------------------------------------------
@@ -217,12 +223,11 @@ function testMenuButtonsAct(win, posted) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. A panel has no fold button and nothing hangs under its line, even
-//    for a running task that carries all a panel once listed there (its
-//    totals, work dir, model, budget, agent and ids).
+// 3. A running panel shows the expected time left and machine, not
+//    the full contents of Task Info.
 // ---------------------------------------------------------------------------
 
-function testNoFoldButtonAndNothingUnderTheLine() {
+function testRunningTimeAndMachine() {
   const {win} = makePage();
   loadHistory(win, [
     makeSession({
@@ -230,6 +235,8 @@ function testNoFoldButtonAndNothingUnderTheLine() {
       parent_task_id: 'task-0',
       max_budget: 12.5,
       sea: 'write_paper',
+      etaAt: Date.now() + 90 * 1000,
+      machine: 'worker',
     }),
   ]);
   const row = historyRow(win);
@@ -241,26 +248,25 @@ function testNoFoldButtonAndNothingUnderTheLine() {
   const kinds = [
     'sidebar-item-running',
     'sidebar-item-text',
+    'sidebar-item-sub',
     'sidebar-item-more',
     'sidebar-item-actions',
   ];
   assert.deepStrictEqual(
     childKinds(row, kinds),
     kinds,
-    'after the text come the "…" button and its menu, and nothing else',
+    'the only detail outside the menu is the subtitle',
   );
   assert.strictEqual(
     win.getComputedStyle(row.lastElementChild).display,
     'none',
-    'the closed menu takes no room: nothing hangs under the line',
+    'the closed menu takes no room',
   );
-  assert.strictEqual(
-    win.getComputedStyle(row).flexWrap,
-    'nowrap',
-    'and nothing of the panel wraps onto a second line',
-  );
+  const subtitle = row.querySelector('.sidebar-item-sub');
+  assert.strictEqual(subtitle.textContent, '2m left · worker');
+  assert.strictEqual(win.getComputedStyle(subtitle).whiteSpace, 'nowrap');
   win.close();
-  console.log('  ok - a task panel has no fold button, nothing under its line');
+  console.log('  ok - a running task has a one-line time and machine');
 }
 
 // ---------------------------------------------------------------------------
@@ -376,9 +382,9 @@ function testTricksListUnaffected() {
 async function main() {
   const {win, posted} = makePage();
   loadHistory(win, [makeSession()]);
-  testPanelIsOneLineWithMenu(win);
+  testPanelHasSubtitleAndMenu(win);
   await testMenuButtonsAct(win, posted);
-  testNoFoldButtonAndNothingUnderTheLine();
+  testRunningTimeAndMachine();
   testRowWithoutTaskIdKeepsMenu();
   testTricksListUnaffected();
   console.log('All historyTaskActionsRow tests passed');

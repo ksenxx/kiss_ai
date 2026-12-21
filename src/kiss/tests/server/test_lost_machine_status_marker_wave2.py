@@ -45,7 +45,7 @@ from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
 _WEBAPP_TEST_DIR = Path(__file__).resolve().parents[2] / "webapp" / "test"
 
 # Plays the frames on stdin into a page showing the tab argv[1] and prints
-# what the page shows for it: spinner, Stop button, the header's machine.
+# what the page shows for it: spinner, Stop button, the strip's machine.
 _PAGE_SCRIPT = r"""
 const {makePreloadedPage, send} = require(process.argv[2] + '/simplify2_harness');
 const {tabEl} = require(process.argv[2] + '/subagent_tab_helpers');

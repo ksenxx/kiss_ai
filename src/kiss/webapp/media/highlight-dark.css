@@ -1,10 +1,9 @@
 /*
- * highlight.js theme: the syntax colours of Claude Code Desktop's
- * dark look.
+ * highlight.js theme: the syntax colours of the dark look.
  *
- * The app paints code with five hues on the body colour: keywords in
- * its coral, strings in sand, numbers and constants in amber,
- * function and type names in lilac and comments in grey; names,
+ * Code is painted with five cool hues on the body colour: keywords in
+ * blue, strings in cyan, numbers and constants in aqua, function and
+ * type names in periwinkle and comments in slate grey; names,
  * properties, operators and punctuation stay the body colour.  They
  * are mapped onto highlight.js's scope classes exactly like
  * highlight-light.css.  The block's background and padding come from
@@ -12,7 +11,7 @@
  */
 pre code.hljs { display: block; overflow-x: auto; }
 
-.hljs { color: #f0efec; }
+.hljs { color: #e7edf3; }
 
 /* keyword, storage, constant.language, variable.language */
 .hljs-doctag,
@@ -20,72 +19,72 @@ pre code.hljs { display: block; overflow-x: auto; }
 .hljs-meta .hljs-keyword,
 .hljs-variable.language_,
 .hljs-literal,
-.hljs-meta { color: #ff8d77; }
+.hljs-meta { color: #6cb6ff; }
 
 /* entity.name.function, support.function */
 .hljs-title,
 .hljs-title.function_,
-.hljs-title.function_.invoke__ { color: #c8a6ff; }
+.hljs-title.function_.invoke__ { color: #a9b8ff; }
 
 /* entity.name.type, entity.name.class, support.type, support.class */
 .hljs-type,
 .hljs-title.class_,
 .hljs-title.class_.inherited__,
-.hljs-built_in { color: #c8a6ff; }
+.hljs-built_in { color: #a9b8ff; }
 
 /* variable, support.type.property-name */
 .hljs-variable,
 .hljs-property,
 .hljs-selector-attr,
-.hljs-template-variable { color: #f0efec; }
+.hljs-template-variable { color: #e7edf3; }
 
 /* entity.other.attribute-name */
 .hljs-attr,
-.hljs-attribute { color: #f0efec; }
+.hljs-attribute { color: #e7edf3; }
 
 /* constant.numeric */
-.hljs-number { color: #e3c07b; }
+.hljs-number { color: #7ee2c8; }
 
 /* string */
 .hljs-string,
-.hljs-meta .hljs-string { color: #e5b07e; }
+.hljs-meta .hljs-string { color: #5fd4e6; }
 
 /* string.regexp */
-.hljs-regexp { color: #e5b07e; }
+.hljs-regexp { color: #5fd4e6; }
 
 /* variable.other.constant, variable.other.enummember */
-.hljs-symbol { color: #e3c07b; }
+.hljs-symbol { color: #7ee2c8; }
 
 /* comment */
 .hljs-comment,
 .hljs-code,
-.hljs-quote { color: #8b8b81; }
+.hljs-quote { color: #7d8a99; }
 
 /* entity.name.tag */
 .hljs-name,
 .hljs-selector-tag,
-.hljs-selector-pseudo { color: #ff8d77; }
+.hljs-selector-pseudo { color: #6cb6ff; }
 
 /* entity.other.attribute-name.class.css, .id.css */
 .hljs-selector-class,
-.hljs-selector-id { color: #c8a6ff; }
+.hljs-selector-id { color: #a9b8ff; }
 
 /* keyword.operator */
 .hljs-operator,
-.hljs-punctuation { color: #f0efec; }
+.hljs-punctuation { color: #e7edf3; }
 
-.hljs-subst { color: #f0efec; }
+.hljs-subst { color: #e7edf3; }
 
 /* markup.heading */
-.hljs-section { color: #f0efec; font-weight: bold; }
+.hljs-section { color: #e7edf3; font-weight: bold; }
 
 /* markdown list punctuation */
-.hljs-bullet { color: #ff8d77; }
+.hljs-bullet { color: #6cb6ff; }
 
 /* markup.italic, markup.bold */
-.hljs-emphasis { color: #f0efec; font-style: italic; }
+.hljs-emphasis { color: #e7edf3; font-style: italic; }
 
-.hljs-strong { color: #f0efec; font-weight: bold; }
+.hljs-strong { color: #e7edf3; font-weight: bold; }
 
 /* markup.inserted, markup.deleted */
 .hljs-addition { color: #4cc38a; }

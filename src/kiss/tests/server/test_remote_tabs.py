@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import sqlite3
 import tempfile
 import threading
 from collections.abc import AsyncIterator
@@ -107,10 +108,13 @@ class _FinishingModel(BaseHTTPRequestHandler):
     one after it is a ``finish``.  An agent without the tool (the one
     that writes a task's update for a page that shows the task, and
     calls beside the task's own) is answered as ever.
+    With ``held`` set, every ``finish`` waits for ``released``, a minute
+    at most: the task that asked keeps running until then.
     """
 
     parallel_on_first_call = False
     question = ""
+    held = False
     hold_sub_agent = 2.0
     released = threading.Event()
     calls = 0
@@ -138,7 +142,9 @@ class _FinishingModel(BaseHTTPRequestHandler):
             }
             _FinishingModel.question = ""
         else:
-            if _FinishingModel.parallel_on_first_call and _FinishingModel.calls == 2:
+            if _FinishingModel.held:
+                _FinishingModel.released.wait(60)
+            elif _FinishingModel.parallel_on_first_call and _FinishingModel.calls == 2:
                 _FinishingModel.released.wait(_FinishingModel.hold_sub_agent)
             function = {
                 "name": "finish",
@@ -271,6 +277,7 @@ class RemoteTabsHarness(IsolatedAsyncioTestCase):
         self.addCleanup(mach.save_machines, [])
         _FinishingModel.parallel_on_first_call = False
         _FinishingModel.question = ""
+        _FinishingModel.held = False
         _FinishingModel.hold_sub_agent = 2.0
         _FinishingModel.released = threading.Event()
         _FinishingModel.calls = 0
@@ -648,6 +655,79 @@ class TestRemoteTabs(RemoteTabsHarness):
         self.assertEqual(folders[0], shown)
         self.assertEqual(folders[1], folders[2], "the machine's own folder")
         self.assertNotIn(folders[1], (shown, self.tmpdir))
+
+    async def test_a_submit_runs_on_the_machine_under_the_budget_of_its_task_info(self) -> None:
+        """The Max budget set in the tab's Task Info goes to the machine with the task.
+
+        The machine's daemon runs the task under exactly that budget, and
+        under its own default when the ``submit`` names none.
+        """
+        tab = "tab-budget"
+        budgets: list[float] = []
+        for fields in ({"maxBudget": 4.25}, {}):
+            await self._send({
+                "type": "submit", "prompt": "Say hello", "tabId": tab, "machine": "box",
+                "model": self.model, "workDir": self.tmpdir, **fields,
+            })
+            frames = await self._run_until_idle(tab)
+            budgets += [f["settings"]["max_budget"] for f in frames if f["type"] == "task_settings"]
+        self.assertEqual(budgets[0], 4.25)
+        self.assertNotEqual(budgets[1], 4.25)
+        self.assertEqual(len(budgets), 2)
+
+    async def test_the_budget_of_a_task_running_on_the_machine_is_changed_there(self) -> None:
+        """``setTaskBudget`` from the Task Info of a bound tab changes the task the machine runs.
+
+        The machine's daemon answers (``taskBudget``, stamped ``machine`` here), publishes
+        the task's ``task_settings`` again, which the tab's stream relays, and stores the
+        budget on the task's row.  This daemon's settings sheet keeps its default.
+        """
+        tab = "tab-rebudget"
+        _FinishingModel.held = True
+        default = (await self._ask({"type": "getConfig"}, "configData"))["config"]["max_budget"]
+        await self._submit(tab, "Say hello", "box")
+        first = await self._until("task_settings", tab)
+        task = first["taskId"]  # the task's id as the page knows it
+        self.assertEqual(first["settings"]["max_budget"], 100.0, "the machine's default")
+        # The task waits for its model, which holds the call.
+        self.assertTrue(await asyncio.to_thread(wait_for, lambda: _FinishingModel.calls > 0, 90))
+        await self._send(
+            {"type": "setTaskBudget", "taskId": task, "maxBudget": 7.5, "machine": "box"},
+        )
+        # The answer comes back on the machine's link and the settings on the tab's stream:
+        # the page takes them in either order.
+        got: dict[str, dict[str, Any]] = {}
+        for _ in range(300):
+            if {"taskBudget", "task_settings"} <= got.keys():
+                break
+            msg = await self._next()
+            got[msg["type"]] = msg
+        answer = {key: value for key, value in got["taskBudget"].items() if key != "ts"}
+        self.assertEqual(
+            answer, {"type": "taskBudget", "taskId": task, "maxBudget": 7.5, "machine": "box"},
+            "the new budget, with no error and without the link's generation",
+        )
+        changed = got["task_settings"]
+        self.assertEqual((changed["tabId"], changed["taskId"]), (tab, task))
+        defaulted = [key for key in first["settings"]["defaulted"] if key != "max_budget"]
+        self.assertEqual(
+            changed["settings"], {**first["settings"], "max_budget": 7.5, "defaulted": defaulted},
+        )
+        box_db = sqlite3.connect(self.remote.home / "history.db")
+        self.addCleanup(box_db.close)
+        stored = "SELECT max_budget FROM task_history WHERE id = ?"
+        self.assertEqual(box_db.execute(stored, (task,)).fetchone()[0], 7.5)
+        # Let go, the task ends as ever: its last step was checked against the new budget,
+        # which its row keeps.
+        _release_model()
+        frames = await self._run_until_idle(tab)
+        self.assertIn("/$7.50", next(f for f in frames if f["type"] == "usage_info")["text"])
+        result = next(f for f in frames if f["type"] == "result")
+        self.assertEqual((result["success"], result["summary"]), (True, SUMMARY))
+        self.assertEqual(box_db.execute(stored, (task,)).fetchone()[0], 7.5)
+        # The budget was the task's alone: this daemon's settings sheet says what it said.
+        sheet = (await self._ask({"type": "getConfig"}, "configData"))["config"]
+        self.assertEqual(sheet["max_budget"], default)
 
     async def test_a_fetch_into_a_tab_whose_first_task_is_starting_leaves_it_bound(self) -> None:
         """A page's fetch of the chat the tab showed before a submit bound it reads the tab.

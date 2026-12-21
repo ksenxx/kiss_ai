@@ -44,7 +44,8 @@ const {
   menuItem,
   rightClick,
   toast: toastById,
-  toastButton,
+  question,
+  questionButton,
   overwriteId,
   makeRunner,
 } = require('./ui_antipattern_harness');
@@ -575,11 +576,21 @@ async function testAFileOfTheMachineIsSavedAndReloadedThere() {
     machine: 'gpu-box',
   });
   posted.length = 0;
-  const toast = win.document.querySelector(
-    '[data-notification-id^="file-save-conflict-"]',
+  const conflict = win.document.querySelector(
+    '.inline-question[data-question-id^="file-save-conflict-"]',
   );
-  assert.ok(toast, 'the conflict toast');
-  click(win, toastButton(toast, 'Reload from disk'));
+  assert.ok(conflict, 'the conflict question');
+  assert.ok(
+    conflict.previousElementSibling.classList.contains('content-save-bar') &&
+      conflict.parentNode.classList.contains('content-tab-view'),
+    "it is asked in the file's own view, under its Save bar",
+  );
+  assert.strictEqual(
+    all(win, '.kiss-notification').length,
+    0,
+    'and not in the notification area',
+  );
+  click(win, questionButton(conflict, 'Reload from disk'));
   const reloads = msgs(posted, 'openFile');
   assert.strictEqual(reloads.length, 1);
   assert.strictEqual(reloads[0].machine, 'gpu-box');
@@ -684,18 +695,17 @@ function testAnActionKeepsTheMachineItWasPickedOn() {
   const {win, posted} = boot();
   goToBox(win);
   answerListing(win, posted, '/srv/proj', 'gpu-box', [DIR, FILE]);
-  // Delete asks first; the chat comes home while the question is up.
+  // Delete asks first, in the row of the machine's file.
+  posted.length = 0;
   rightClick(win, rowFor(win, '/srv/proj/main.py'));
   click(win, menuItem(win, 'Delete'));
-  pickMachine(win, '');
-  answerListing(win, posted, '/work/ws', '', [
-    {name: 'home.txt', path: '/work/ws/home.txt', isDir: false},
-  ]);
-  posted.length = 0;
-  const toast = win.document.querySelector(
-    '[data-notification-id="fs-delete"]',
+  assert.strictEqual(
+    question(win, 'fs-delete').parentNode,
+    rowFor(win, '/srv/proj/main.py'),
+    'the question is in the row of the file it is about',
   );
-  click(win, toastButton(toast, 'Delete'));
+  assert.strictEqual(all(win, '.kiss-notification').length, 0);
+  click(win, questionButton(question(win, 'fs-delete'), 'Delete'));
   const deletes = msgs(posted, 'fsAction');
   assert.strictEqual(deletes.length, 1);
   assert.strictEqual(
@@ -704,6 +714,24 @@ function testAnActionKeepsTheMachineItWasPickedOn() {
     'deleted where it was picked',
   );
   assert.strictEqual(deletes[0].path, '/srv/proj/main.py');
+  // Asked again, and the chat comes home while the question is up: the
+  // question leaves with the machine's tree, so it cannot be answered
+  // over this machine's files, and nothing more is deleted.
+  rightClick(win, rowFor(win, '/srv/proj/main.py'));
+  click(win, menuItem(win, 'Delete'));
+  assert.ok(question(win, 'fs-delete'), 'asked again');
+  pickMachine(win, '');
+  answerListing(win, posted, '/work/ws', '', [
+    {name: 'home.txt', path: '/work/ws/home.txt', isDir: false},
+  ]);
+  assert.strictEqual(
+    all(win, '.inline-question').length,
+    0,
+    'no question is left once the tree shows this machine',
+  );
+  assert.strictEqual(all(win, '.kiss-notification').length, 0);
+  assert.strictEqual(msgs(posted, 'fsAction').length, 1, 'nothing more sent');
+  posted.length = 0;
   // Cut on this machine, pasted on the machine: refused.
   rightClick(win, rowFor(win, '/work/ws/home.txt'));
   click(win, menuItem(win, 'Cut'));
@@ -730,8 +758,9 @@ function testAnActionKeepsTheMachineItWasPickedOn() {
   assert.strictEqual(moves[0].action, 'move');
   assert.strictEqual(moves[0].machine, 'gpu-box');
   assert.strictEqual(moves[0].dest, '/srv/proj/pkg');
-  // pkg already holds a main.py; the chat comes home while the
-  // overwrite question is up.  Replace retries the move on gpu-box.
+  // pkg already holds a main.py.  The question is asked in the row of
+  // pkg (the folder is collapsed, so the main.py in the way has no row
+  // of its own); Replace retries the move on gpu-box.
   send(win, {
     type: 'fsResult',
     token: moves[0].token,
@@ -739,16 +768,15 @@ function testAnActionKeepsTheMachineItWasPickedOn() {
     error: 'exists',
     exists: true,
   });
-  pickMachine(win, '');
   posted.length = 0;
   // Keyed by the machine too: the same path on this machine is
   // another file, with a question of its own.
-  const clash = toastById(
-    win,
-    overwriteId('gpu-box', '/srv/proj/pkg', 'main.py'),
-  );
+  const clashId = overwriteId('gpu-box', '/srv/proj/pkg', 'main.py');
+  const clash = question(win, clashId);
   assert.ok(clash, 'the overwrite question is up');
-  click(win, toastButton(clash, 'Replace'));
+  assert.strictEqual(clash.parentNode, rowFor(win, '/srv/proj/pkg'));
+  assert.strictEqual(toastById(win, clashId), null, 'not a notification');
+  click(win, questionButton(clash, 'Replace'));
   const retries = msgs(posted, 'fsAction');
   assert.strictEqual(retries.length, 1, 'Replace retries the move');
   assert.strictEqual(retries[0].action, 'move');
@@ -758,6 +786,36 @@ function testAnActionKeepsTheMachineItWasPickedOn() {
     'gpu-box',
     'retried where it was picked',
   );
+  // Pasted once more, and the chat comes home before the machine
+  // answers: its tree is not on screen to ask in, so nothing is asked
+  // and nothing replaced, and a notice says so.
+  posted.length = 0;
+  rightClick(win, rowFor(win, '/srv/proj/pkg'));
+  click(win, menuItem(win, 'Paste'));
+  const again = msgs(posted, 'fsAction');
+  assert.strictEqual(again.length, 1);
+  assert.strictEqual(again[0].overwrite, false);
+  pickMachine(win, '');
+  answerListing(win, posted, '/work/ws', '', [
+    {name: 'home.txt', path: '/work/ws/home.txt', isDir: false},
+  ]);
+  posted.length = 0;
+  send(win, {
+    type: 'fsResult',
+    token: again[0].token,
+    machine: 'gpu-box',
+    error: 'exists',
+    exists: true,
+  });
+  assert.strictEqual(all(win, '.inline-question').length, 0, 'not asked');
+  assert.strictEqual(
+    toastById(win, 'sidebar-action-error').querySelector(
+      '.kiss-notification-message',
+    ).textContent,
+    "A file or folder named 'main.py' already exists in the destination " +
+      'folder. Nothing was replaced.',
+  );
+  assert.strictEqual(msgs(posted, 'fsAction').length, 0, 'nothing retried');
 }
 
 function testAHomeChatSendsNothingStamped() {

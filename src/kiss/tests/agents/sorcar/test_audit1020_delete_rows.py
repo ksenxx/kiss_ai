@@ -173,15 +173,11 @@ class TestDeleteRows:
         refresh = [i for i, s in enumerate(statements) if "INSERT INTO chat_summaries" in s]
         assert len(refresh) == 1 and begin[-1] < refresh[0] < commit[-1], statements
 
-        # The last listable task gone: nothing derived is left on the row,
-        # the title and the star are (the chat may run its next task).
+        # The last task gone: the chat is deleted with it, title and star
+        # included, and tombstoned like a deleted chat.
         assert th._delete_task(first_id) == 1
-        assert th._chat_summaries([chat_id])[chat_id] == {
-            "summary": "My title", "last_launched": 0, "last_finished": 0,
-            "is_favorite": True, "is_pinned": False}
-        assert _count(
-            "SELECT COUNT(*) FROM chat_summaries WHERE chat_id = ? AND summary = ''", chat_id
-        ) == 1
+        assert th._chat_summaries([chat_id]) == {}
+        assert _count("SELECT COUNT(*) FROM deleted_chats WHERE chat_id = ?", chat_id) == 1
 
     def test_delete_task_leaves_no_rows_for_a_subtask_with_queued_events(self) -> None:
         parent, chat_id = th._add_task("parent")

@@ -80,7 +80,7 @@
     live = data.scripts[command.prompt.trim()] || data.live;
     steps = live.steps;
     run = {
-      tabId: command.tabId, starts: {}, played: {}, at: -1, ended: false,
+      tabId: command.tabId, task: command.prompt, starts: {}, played: {}, at: -1, ended: false,
       sent: {}, answer: '', update: null,
     };
     run.starts[live.taskId] = now;
@@ -227,6 +227,23 @@
     ];
   }
 
+  // server.py: _replay_session for the task a submit started, which no
+  // stored chat holds: its status and what it has printed so far, whole
+  // (main.js: loadGonePanels asks for it so, for the events of the
+  // transcript that left the page).
+  function attachRun(tabId) {
+    const taskId = String(live.taskId);
+    const started = run.starts[taskId];
+    const status = {type: 'status', running: !run.ended, tabId: tabId};
+    if (!run.ended) status.startTs = started;
+    return [
+      status,
+      {type: 'task_events', events: (run.sent[taskId] || []).slice(), task: run.task,
+        task_id: taskId, chat_id: live.chatId, tabId: tabId,
+        extra: JSON.stringify({model: live.model, work_dir: live.workDir, startTs: started})},
+    ];
+  }
+
   // server.py: _replay_session, _broadcast_replay_status, _replay_events
   // (the lazy first piece), _emit_pending_ask; main.js: the task_events
   // case of handleEvent, replayTaskEvents.
@@ -237,6 +254,7 @@
       !run.played[last('subagent-done-' + taskId)];
     if (subagentRuns) return attachSubagent(tabId, taskId);
     const task = stored[taskId];
+    if (!task && run && taskId === String(live.taskId)) return attachRun(tabId);
     if (!task) {
       return [
         {type: 'status', running: false, tabId: tabId},
@@ -332,8 +350,19 @@
     daemon.emit({type: 'tasks_updated'});
   }
 
+  // commands.py: task_budget_event; main.js: showTaskBudget.  The running
+  // task takes the new budget; any other task is not running here.
+  function setTaskBudget(command) {
+    const runs = run && !run.ended && command.taskId === String(live.taskId);
+    const reply = {type: 'taskBudget', taskId: String(command.taskId || ''),
+      maxBudget: runs ? command.maxBudget : null};
+    if (!runs) reply.error = 'This task is not running: its budget cannot be changed.';
+    return reply;
+  }
+
   daemon.run = {play: play, last: last, position: position, script: script, sequel: sequel};
   daemon.on('submit', submit);
+  daemon.on('setTaskBudget', setTaskBudget);
   daemon.on('userAnswer', userAnswer);
   daemon.on('getTaskUpdate', getTaskUpdate);
   daemon.on('resumeSession', resumeSession);

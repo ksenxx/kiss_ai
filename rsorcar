@@ -36,6 +36,30 @@
 #      moves the home directory onto it (scripts/move-home-to-disk.sh, a bind
 #      mount recorded in /etc/fstab, so $HOME keeps its path).  A deploy that
 #      ran out of room half-way used to fail in a different place each time.
+#   1d. Check that the remote's machine keys are its own.  The machines a
+#      machine is linked with know it by its key (~/.kiss/keys), and a
+#      machine made from a copy of another's disk comes up with that
+#      machine's keys: to everybody else the two are one machine, whoever
+#      registers one of them loses the other, and once the copy is given
+#      keys of its own, by hand and days later, every machine that knew it
+#      by the copied key keeps an entry that no longer answers.  So a copy
+#      gets keys of its own in the deploy that finds it (step 6), and two
+#      things find it.  ~/.kiss/keys.host on the remote names the host its
+#      keys belong to (step 6 writes it, at the first deploy), so a copied
+#      disk names the machine it was copied from.  And
+#      src/kiss/scripts/machine_key_twin.py looks for the remote's key on
+#      another host: this machine, and the machines registered here with
+#      that key, which are asked over ssh what they hold now.  A remote
+#      that names another host, on which the same keys are found, is a
+#      copy and gets new ones.  A remote that names its own host keeps its
+#      keys, whoever else has them (that one is the copy).  In between,
+#      the deploy stops before it has synced anything or touched the keys,
+#      and asks: the remote names another host that was not found with the
+#      keys (a copy, or that host under a new name), or it names none and
+#      another host has its keys (one of the two is a copy).  New keys for
+#      a machine that is no copy would cut it off from every machine that
+#      knows it, so the deploy does not guess: SORCAR_RENEW_KEYS=1 gives
+#      the remote new keys, SORCAR_RENEW_KEYS=0 keeps the ones it has.
 #   2. Leave the private ssh keys here (the default, SORCAR_SKIP_SSH_COPY=1):
 #      a private key that has travelled to a cloud VM is readable by whoever
 #      gets root there, and the deploy does not need it to travel.  The
@@ -162,6 +186,19 @@
 #      task mid-step): it keeps serving the release it was started with, and
 #      the next deploy -- or ``systemctl --user restart kiss-web`` -- puts the
 #      new one live.  SORCAR_FORCE_RESTART=1 restarts it anyway.
+#      While the web app is stopped for the restart, a remote whose machine
+#      keys are a copy (step 1d) gets its own:
+#      src/kiss/scripts/renew_machine_keys.py, run there in the environment
+#      just built, makes new keys, carries over to them what the old ones
+#      guard (the sealed API keys, the stores of the guests), keeps the old
+#      ones in ~/.kiss/keys.replaced-<time> and writes ~/.kiss/keys.host.  A
+#      machine that had registered the remote under the copied keys no
+#      longer reaches it, and the remote says what to do there (/kssync,
+#      /machine add).  A web app that is left running, or that did not
+#      stop, keeps its keys until a deploy restarts it.  A renewal that was
+#      cut short after it had made the new keys is finished by the next
+#      deploy that gets as far as this step and stops the web app (step 1d
+#      may ask its question again first).
 #   7. Publish it worldwide: a remote password is required (kiss-web only opens
 #      a Cloudflare tunnel when one is set), ``cloudflared`` is installed when
 #      missing, and the resulting public https URL is verified from this
@@ -224,6 +261,16 @@
 #                       web app is restarted regardless)
 #   SORCAR_FORCE_RESTART  set to 1 to restart the remote web app even while
 #                       a task is running on it (the restart kills the task)
+#   SORCAR_RENEW_KEYS   1 gives the remote new machine keys in this deploy: it
+#                       was made from a copy of another machine's disk and
+#                       has that machine's keys.  0 keeps the keys it has
+#                       and records them as its own: it is the original of
+#                       a copy, or was given another host name.  Unset, the
+#                       deploy looks for itself, and stops to ask when it
+#                       cannot tell (steps 1d and 6).  A renewal that an
+#                       earlier deploy began and did not finish is finished
+#                       by the next one that stops the web app, whatever
+#                       this says
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
@@ -280,6 +327,7 @@ for helper in scripts/install-ssh-identity.sh scripts/install-remote-prereqs.sh 
               src/kiss/scripts/db_fingerprint.py \
               src/kiss/scripts/running_tasks.py \
               src/kiss/scripts/legacy_task_db.py \
+              src/kiss/scripts/machine_key_twin.py \
               src/kiss/scripts/remote_config.py; do
     [[ -f "$SCRIPT_DIR/$helper" ]] || die "No $helper next to $0 — the deploy needs it."
 done
@@ -402,6 +450,65 @@ if [[ "${SORCAR_SKIP_DISK_CHECK:-}" != "1" ]]; then
     ssh "$TARGET" "NEED_BYTES=$NEED_BYTES DB_BYTES=$DB_BYTES TARGET=$(shquote "$TARGET") bash -s" \
         < "$SCRIPT_DIR/scripts/check-remote-disk-space.sh" \
         || die "$TARGET does not have room for the deploy (see above)."
+fi
+
+# ---------------------------------------------------------------------------
+# 1d. Machine keys of the remote's own
+#
+# A VM was made from a copy of another VM's disk and came up with that
+# machine's keys in ~/.kiss/keys.  The machines a machine is linked with know
+# it by its key, so the two were one machine to all of them: registering the
+# copy took the original out of the list, and registering the original took
+# the copy out.  Days later the copy was given keys of its own by hand, and
+# every machine that had learned its address under the copied key went on
+# dialling it with that key, to be told "the daemon that answered is not the
+# machine that was registered": the copy looked unreachable from there.
+#
+# So a copy gets its own keys in the deploy that finds it (step 7c:
+# src/kiss/scripts/renew_machine_keys.py), before any more machines learn
+# the copied ones.  New keys for a machine that is no copy would do to it
+# what happened to that one, on every machine that knows it, so this step
+# finds out, and the deploy gives new keys to a proven copy alone
+# (src/kiss/scripts/machine_key_twin.py says what it found, and its exit
+# status which case it is):
+#   - The remote's ~/.kiss/keys.host names the host its keys belong to (step
+#     7c writes it), and a disk that was copied names the machine it came
+#     from.  When that host holds the same keys, where this machine knows
+#     keys (its own, and those of the machines it has registered with the
+#     remote's key, which are asked for their host name and the key they
+#     hold now: the registry has the one they were registered with), the
+#     remote is the copy: status 4, new keys.
+#   - The remote names its own host: the keys stay, and another host that
+#     holds them is the copy (status 0, and a warning).
+#   - The remote names another host that was not found with the keys: a
+#     copy of that host's disk, or that host under a new name.  Or it
+#     names none (no deploy has written the file yet) and another host
+#     holds its keys: one of the two is a copy, and the registry, which
+#     holds whichever was added last, does not say which.  Status 3: the
+#     deploy stops here, with nothing synced and the keys untouched, and
+#     the user says which it is (SORCAR_RENEW_KEYS).
+# Not being able to look is a warning: the deploy itself does not depend on
+# the answer, and step 7c renews nothing it was not told to (it finishes a
+# renewal that an earlier deploy began, and that alone).
+# ---------------------------------------------------------------------------
+case "${SORCAR_RENEW_KEYS:-}" in
+    "") KEY_ORDER="" ;;
+    1)  KEY_ORDER=renew ;;
+    0)  KEY_ORDER=keep ;;
+    *)  die "SORCAR_RENEW_KEYS must be 1 (new machine keys for $TARGET) or 0 (it keeps the ones it has), got '$SORCAR_RENEW_KEYS'." ;;
+esac
+if [[ -z "$KEY_ORDER" ]]; then
+    step "Checking that the machine keys of $TARGET are its own ..."
+    KEY_STATUS=0
+    KEY_FINDING="$(python3 "$SCRIPT_DIR/src/kiss/scripts/machine_key_twin.py" "$TARGET")" \
+        || KEY_STATUS=$?
+    case "$KEY_STATUS" in
+        0)  [[ -z "$KEY_FINDING" ]] || warn "$KEY_FINDING" ;;
+        3)  die "$KEY_FINDING" ;;
+        4)  info "$KEY_FINDING"
+            KEY_ORDER=renew ;;
+        *)  warn "Could not look for the machine keys of $TARGET on other machines (see above); continuing." ;;
+    esac
 fi
 
 # ---------------------------------------------------------------------------
@@ -738,10 +845,17 @@ ssh "$TARGET" "REMOTE_DIR=$(shquote "$REMOTE_DIR") WEB_PORT=$(shquote "$WEB_PORT
     PASSWORD=$(shquote "$PASSWORD") LOCAL_NTFY_TOPIC=$(shquote "$LOCAL_NTFY_TOPIC") \
     LIVE_TASK_WINDOW=$(shquote "$LIVE_TASK_WINDOW") \
     FORCE_RESTART=$(shquote "${SORCAR_FORCE_RESTART:-}") \
+    KEY_ORDER=$(shquote "$KEY_ORDER") \
     bash -s" <<'REMOTE'
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
-[ -f "$HOME/.kiss/api_keys.env" ] && . "$HOME/.kiss/api_keys.env"
+# A key store that does not open ends the deploy here, unless a renewal of
+# the machine keys was cut short (~/.kiss/keys.renewed is there): the store
+# is then sealed to the keys that renewal made, and step 7c puts them in
+# place.
+if [ -f "$HOME/.kiss/api_keys.env" ]; then
+    . "$HOME/.kiss/api_keys.env" || [ -d "$HOME/.kiss/keys.renewed" ]
+fi
 rinfo() { printf '\033[0;36m[%s]\033[0m %s\n' "$(hostname -s)" "$*"; }
 
 cd "$REMOTE_DIR"
@@ -928,6 +1042,29 @@ systemctl --user enable kiss-web.service >/dev/null 2>&1 || true
 # A probe that gives no answer is read as "a task may be running": reading
 # "I could not look" as "nothing is running" is how a deploy kills the task
 # it was told to look for.
+#
+# Between the stop and the start, with no daemon holding the old ones, this
+# host gets machine keys of its own if the ones it has are a copy (step 1d
+# found that, or the user said so; KEY_ORDER is renew then, and keep on the
+# user's word that they are its own): src/kiss/scripts/renew_machine_keys.py
+# of the branch just deployed, in the environment just built, renews them
+# and writes this host's name into ~/.kiss/keys.host.  Told neither, it
+# writes that name for a home that names none, and warns of a home that
+# names another host.  Its lines are this host's report.  A renewal that
+# fails ends the deploy as failed, with the web app started on the keys the
+# host is left with: what was carried over before the failure does not open
+# with them, nothing is lost (the script changes no content and keeps every
+# key), and the next deploy that gets here with the web app stopped
+# finishes the renewal with the keys this one made, whatever it is told.
+# A web app that is left running keeps its keys for now, and says so
+# if they are to be renewed; so does one that the stop below did not stop
+# (whether the stop worked is not looked at, whether the service is still
+# active after it is).  A branch older than the script renews nothing.
+KEY_SCRIPT="$REMOTE_DIR/src/kiss/scripts/renew_machine_keys.py"
+if [ ! -f "$KEY_SCRIPT" ] && [ -n "${KEY_ORDER:-}" ]; then
+    rinfo "WARNING: the deployed branch has no src/kiss/scripts/renew_machine_keys.py:" \
+          "SORCAR_RENEW_KEYS is not followed, and this host keeps its machine keys as they are."
+fi
 RESTART=1
 if [ "${FORCE_RESTART:-}" != "1" ] && [ "${LIVE_TASK_WINDOW:-300}" != "0" ] \
    && systemctl --user is-active --quiet kiss-web.service; then
@@ -970,7 +1107,25 @@ else:
     fi
     pkill -f "cloudflared.*--url .*:$WEB_PORT" >/dev/null 2>&1 || true
     rm -f "$HOME/.kiss/cloudflared.pid" "$HOME/.kiss/remote-url.json"
+    if [ -f "$KEY_SCRIPT" ]; then
+        KEYS_HELD=""
+        if systemctl --user is-active --quiet kiss-web.service; then
+            KEYS_HELD=--running
+        fi
+        .venv/bin/python -m kiss.scripts.renew_machine_keys \
+                ${KEYS_HELD:+"$KEYS_HELD"} ${KEY_ORDER:+"$KEY_ORDER"} \
+            | while IFS= read -r line; do rinfo "$line"; done \
+            || { echo "ERROR: the machine keys of this host could not be renewed (see above)." \
+                      "kiss-web is started with the keys the host has; deploy again," \
+                      "the same way, once that is repaired, to finish the renewal." >&2
+                 systemctl --user restart kiss-web.service
+                 exit 1; }
+    fi
     systemctl --user restart kiss-web.service
+elif [ -f "$KEY_SCRIPT" ]; then
+    .venv/bin/python -m kiss.scripts.renew_machine_keys --running ${KEY_ORDER:+"$KEY_ORDER"} \
+        | while IFS= read -r line; do rinfo "$line"; done \
+        || rinfo "WARNING: could not look at the machine keys of this host (see above)."
 fi
 
 # --- 7d. Wait for the local endpoint, then for the public URL --------------

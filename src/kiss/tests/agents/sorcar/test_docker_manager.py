@@ -249,14 +249,17 @@ def test_bash_until_re_runs_the_command_until_its_output_matches() -> None:
         assert 2.9 <= time.monotonic() - t0 < 10, result
         assert re.search(r"not matched after 1 runs and 3\.\d s of the 3 s", result), result
         # A run the deadline kills ends the loop with the timeout result: a first run
-        # that hangs, and a later run that gets only what is left of the deadline.
+        # that hangs, and a later run that gets only what is left of the deadline (under
+        # two seconds of the three, where it needs 2.5).  The run before it is quick: one
+        # of 1.5 s left the exec and the search half a second to start the second run in,
+        # and on a loaded machine, where they cost more, the wait was cut at the deadline.
         result = env.Bash("echo early; tail -f /dev/null", "hang", timeout_seconds=2, until="late")
         assert result.startswith("Error: command timed out after 2") and "early" in result
         assert re.search(r"\[until 'late': not matched after 1 runs and [2-9]\.\d s of the 2 s "
                          r"timeout_seconds\]$", result), result
         t0 = time.monotonic()
-        result = env.Bash("sleep 1.5; echo slow", "slow poll", timeout_seconds=3, until="NEVER",
-                          poll_seconds=1)
+        result = env.Bash("test -e /tmp/again && sleep 2.5; touch /tmp/again; echo slow",
+                          "slow poll", timeout_seconds=3, until="NEVER", poll_seconds=1)
         assert time.monotonic() - t0 < 6, result
         assert result.startswith("Error: command timed out after 3"), result
         assert re.search(r"not matched after 2 runs and [3-4]\.\d s of the 3 s", result), result

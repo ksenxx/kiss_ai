@@ -114,8 +114,8 @@ from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.history_columns import CRON_TASK_MARKER, has_table
 from kiss.agents.sorcar.useful_tools import _popen_kwargs
-from kiss.core import guest
-from kiss.core.config import machine_home
+from kiss.core import guest, singularity, user_context
+from kiss.core.config import kiss_home, machine_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
 from kiss.core.processes import (
@@ -139,8 +139,11 @@ logger = logging.getLogger(__name__)
 COMMAND_TIMEOUT_SECONDS = 600.0
 """Seconds a command job may run unless it names its own ``timeout``; a prompt job has no limit."""
 
+type _RunKey = str | tuple[str, str]
+"""What a run is registered under (:func:`_run_key`): the job's id, a guest's with the address."""
+
 _running_lock = threading.RLock()
-_running: dict[str, threading.Thread] = {}
+_running: dict[_RunKey, threading.Thread] = {}
 """Job id -> thread of every job run in progress in this process.
 
 Ticks register the thread they launch, ``run_now`` the calling thread.
@@ -213,8 +216,107 @@ def format_schedule_time(timestamp: float) -> str:
 
 
 def _cron_dir() -> Path:
-    """Return the cron state directory (``$KISS_HOME/cron``)."""
-    return machine_home() / "cron"
+    """Return the cron state directory (``$KISS_HOME/cron``; a guest's is in the guest's store)."""
+    return kiss_home() / "cron"
+
+
+@singularity.takes_over("multiuser.user_cron")
+def _guest_jobs(strict: bool) -> list[dict[str, Any]] | None:
+    """Return the stored jobs of the guest this code runs for; ``None`` for the owner.
+
+    A machine of one user has no guest, and its jobs are the table's.
+    Where a machine serves several users, each guest has a schedule of
+    their own, which the private package keeps in that guest's store.
+
+    Args:
+        strict: As for :func:`load_jobs`.
+    """
+    return None
+
+
+@singularity.takes_over("multiuser.user_cron")
+def _save_guest_jobs(jobs: list[dict[str, Any]]) -> bool:
+    """Store *jobs* as the schedule of the guest this code runs for; ``False`` for the owner.
+
+    Args:
+        jobs: As for :func:`save_jobs`.
+    """
+    return False
+
+
+@singularity.takes_over("multiuser.user_cron")
+def _guest_refusal(job: dict[str, Any], others: int = 0) -> str:
+    """Return why the guest this code runs for may not have *job* scheduled; ``""`` for the owner.
+
+    Args:
+        job: The job as it would be stored and enabled.
+        others: How many jobs the store holds besides it.
+    """
+    return ""
+
+
+@singularity.takes_over("multiuser.user_cron")
+def _guest_run(job: dict[str, Any], run_dir: Path) -> tuple[str, str | None] | None:
+    """Run the prompt job *job* of the guest this code runs for; ``None`` for the owner.
+
+    The owner's run is :func:`_run_prompt_job`'s to send.  A guest's is
+    sent as that guest, so that the daemon runs it as it runs what the
+    guest types.
+
+    Args:
+        job: The job dict.
+        run_dir: The task's working directory (see :func:`_job_work_dir`).
+
+    Returns:
+        ``(status, summary)`` as :func:`_run_prompt_job`.
+
+    Raises:
+        UnresolvedRunError: As :func:`_run_prompt_job`.
+    """
+    return None
+
+
+@singularity.takes_over("multiuser.user_cron")
+def _guest_hold(run: threading.Thread | None = None) -> contextlib.AbstractContextManager[object]:
+    """Return the block that keeps open the store of the guest this code runs for.
+
+    A guest's store is sealed once nobody holds it, and a folder made
+    in its place meanwhile would be taken for the store.  So it is held
+    wherever the job store is worked on (:func:`_jobs_lock`), by the
+    thread that works on it, and a run holds it from its launch until
+    it is over (:func:`_launch`): that hold is the run's, whichever
+    thread gives it back.  The owner has no store to hold.
+
+    Args:
+        run: The run thread the hold is for; ``None`` for a hold of the
+            calling thread's own.
+    """
+    return contextlib.nullcontext()
+
+
+@singularity.takes_over("multiuser.user_cron")
+def _tick_guests(stop: threading.Event) -> None:
+    """Start the due jobs of the guests of this machine: their part of a scheduler pass.
+
+    Called by :func:`run_scheduler` after the owner's :func:`tick`, and
+    never waits for a run.  A machine of one user has no guest: there
+    is nothing to start.
+
+    Args:
+        stop: The stop event of the scheduler, as for :func:`tick`.
+    """
+
+
+def _run_key(job_id: str) -> _RunKey:
+    """Return the key a run of the job *job_id* has in :data:`_running`.
+
+    The job's id, which is unique in one store.  A guest has a store of
+    their own, so a guest's run is keyed by the guest's address and the
+    id: it is no run of the owner's job, or of another guest's, that
+    happens to have the same id.
+    """
+    ctx = user_context.current()
+    return job_id if ctx is None else (ctx.user, job_id)
 
 
 def _legacy_jobs_path(home: Path | None = None) -> Path:
@@ -290,6 +392,9 @@ def _jobs_lock(blocking: bool) -> Iterator[bool]:
     Every change of the store is made under this lock, so the job file
     an earlier release left is imported as soon as it is held
     (:func:`_import_legacy_jobs`): no change is made ahead of the import.
+    A guest's lock is a file of the guest's store, which is held open
+    meanwhile (:func:`_guest_hold`): nothing is written where a sealed
+    store belongs.
 
     Args:
         blocking: Whether to wait for the lock (tool path) or give up
@@ -298,9 +403,15 @@ def _jobs_lock(blocking: bool) -> Iterator[bool]:
     Yields:
         ``True`` while the lock is held, or ``False`` when *blocking*
         is ``False`` and another process holds it.
+
+    Raises:
+        OSError: A guest's store cannot be opened.
     """
-    with exclusive_file_lock(_cron_dir() / "jobs.lock", blocking=blocking) as held:
-        if held:
+    with (
+        _guest_hold(),
+        exclusive_file_lock(_cron_dir() / "jobs.lock", blocking=blocking) as held,
+    ):
+        if held and not guest.active():  # the job file is the owner's, as the table is
             _import_legacy_jobs()
         yield held
 
@@ -553,6 +664,9 @@ def load_jobs(strict: bool = False, home: Path | None = None) -> list[dict[str, 
             earlier release cannot be read, or that file is not a JSON
             list (the message says which).
     """
+    guests = _guest_jobs(strict)  # a guest's jobs are in no home's table
+    if guests is not None:
+        return guests
     path = _legacy_jobs_path(home)
     try:
         # The file before the table: an import commits its rows before it
@@ -597,6 +711,8 @@ def save_jobs(jobs: list[dict[str, Any]]) -> None:
         sqlite3.Error: The jobs could not be written; the table is as
             it was.
     """
+    if _save_guest_jobs(jobs):
+        return
     rows = [(str(job["id"]), json.dumps(job)) for job in jobs]
     db = persistence._get_db()
     # Jobs carry prompts and commands: private on every save, as the
@@ -867,7 +983,8 @@ def _deliver(job: dict[str, Any], text: str) -> list[str]:
     notes: list[str] = []
     for target in str(job.get("deliver", "local")).split(","):
         target = target.strip()
-        if not target or target in ("local", "none"):
+        # A guest's job has the log alone: a channel is sent to by the daemon itself.
+        if not target or target in ("local", "none") or guest.active():
             continue
         channel, _, chat = target.partition(":")
         notes.append(_deliver_to_channel(channel.strip(), chat.strip(), text))
@@ -921,12 +1038,29 @@ CONNECTOR_WORDS: dict[str, tuple[str, str]] = {
 CONNECTOR_OK_STATUSES = ("ACTIVE", "UNKNOWN")
 
 #: A prompt that (re)connects a connector is the fix, not a victim, of a
-#: dead connection: it is never held back by the pre-flight.  Each word
+#: dead connection: it is not held back by the pre-flight until its own
+#: run has failed on that connector (:func:`connector_problem`).  Each word
 #: must start a word of the prompt ("blog in" is not "log in").
 CONNECTOR_AUTH_WORDS = re.compile(r"\b(?:(?:re-?)?authenticate|re-?connect|log ?in|sign in)")
 
 
-def connector_problem(prompt: str, in_chat: bool = False) -> str | None:
+def _names_connector(text: str, sea: str) -> bool:
+    """Return whether *text* names the connector of *sea* by one of its :data:`CONNECTOR_WORDS`.
+
+    The words are its label and its command, and its service id is one
+    of them once an underscore separates words like a space, as in the
+    error of a signed-out Google tool ("google_drive is not connected;
+    call authenticate_google_drive() first").  Each must start a word
+    of *text*, as in a prompt ("DebugMail" names no Gmail).
+    """
+    lowered = text.lower().replace("_", " ")
+    return any(
+        word_sea == sea and re.search(rf"\b{re.escape(word)}", lowered)
+        for word, (word_sea, _) in CONNECTOR_WORDS.items()
+    )
+
+
+def connector_problem(prompt: str, in_chat: bool = False, failure: str = "") -> str | None:
     """Return the fixed message to deliver when a connector the prompt names is not connected.
 
     Checked before a prompt job is dispatched, so a run never spends
@@ -936,11 +1070,18 @@ def connector_problem(prompt: str, in_chat: bool = False) -> str | None:
     the sorcar layer does not import third-party code).  A status the
     SEA could not determine (``UNKNOWN``) lets the run proceed, and so
     do an ``in_chat`` job (a person is there to finish an OAuth flow)
-    and a prompt that asks to authenticate or reconnect a connector.
+    and a prompt that asks to authenticate or reconnect a connector,
+    until the job's own run has failed with a text that names that
+    connector (*failure*): nobody was there to finish the sign-in, or
+    the prompt only mentions it ("if Gmail is not authenticated, stop
+    instead of trying to authenticate" started an agent every hour for
+    weeks in the 2026-12-19 audit).
 
     Args:
         prompt: The job's prompt text.
         in_chat: Whether the job runs as a message in a new chat.
+        failure: The text the job's previous run failed with (``""``
+            when it did not fail).
 
     Returns:
         ``None`` when every named connector is active (or none is
@@ -948,13 +1089,16 @@ def connector_problem(prompt: str, in_chat: bool = False) -> str | None:
         it is delivered once (see :func:`_execute_job`).
     """
     lowered = prompt.lower()
-    if in_chat or CONNECTOR_AUTH_WORDS.search(lowered):
+    if in_chat:
         return None
+    reconnects = CONNECTOR_AUTH_WORDS.search(lowered) is not None
     seen: set[str] = set()
     for word, (sea, label) in CONNECTOR_WORDS.items():
         if sea in seen or not re.search(rf"\b{re.escape(word)}", lowered):
             continue
         seen.add(sea)
+        if reconnects and not _names_connector(failure, sea):
+            continue
         module = importlib.import_module(f"kiss.agents.third_party_agents.{sea}.{sea}_sea")
         status = module.connection_status()
         if status in CONNECTOR_OK_STATUSES:
@@ -1170,10 +1314,13 @@ def _job_work_dir(job: dict[str, Any], scratch_dir: Path) -> Path:
         absent): the chat the user continues in after the run (see
         :func:`_run_in_chat_job`) keeps its work directory, which
         *scratch_dir* — removed when the run ends — could not be.  Any
-        other job runs in *scratch_dir*.
+        other job runs in *scratch_dir*.  A guest's job runs where a
+        guest may work (:mod:`kiss.core.guest`): in its ``work_dir`` if
+        that is such a folder, else in the work folder of the guest's
+        home.
     """
-    if job.get("work_dir"):
-        return Path(str(job["work_dir"]))
+    if job.get("work_dir") or guest.active():
+        return Path(guest.work_dir(str(job.get("work_dir") or "")))
     if not job.get("in_chat"):
         return scratch_dir
     chat_dir = _cron_dir() / "chats" / str(job["id"])
@@ -1236,7 +1383,9 @@ class UnresolvedRunError(TimeoutError):
         self.task_id = task_id
 
 
-def _run_in_chat_job(job: dict[str, Any], prompt: str, run_dir: Path) -> tuple[str, str | None]:
+def _run_in_chat_job(
+    job: dict[str, Any], prompt: str, run_dir: Path, **run_options: Any,
+) -> tuple[str, str | None]:
     """Run an ``in_chat`` prompt job as a message typed in a new chat.
 
     The prompt goes to the daemon verbatim (no unattended preamble, no
@@ -1253,11 +1402,16 @@ def _run_in_chat_job(job: dict[str, Any], prompt: str, run_dir: Path) -> tuple[s
         job: The job dict (uses ``model_name``).
         prompt: The job's prompt.
         run_dir: The task's working directory (see :func:`_job_work_dir`).
+        run_options: Further arguments of
+            :func:`kiss.agents.sorcar.daemon_client.run`; none for the
+            owner's job.  A guest's run names the tab that makes it the
+            guest's (:func:`_guest_run`).
 
     Returns:
         ``(status, summary)`` as :func:`_run_prompt_job`; the run's
         summary stays in the chat and is also logged to the job's
-        output file by the caller.
+        output file by the caller.  The task the daemon ran is noted
+        on *job* as ``last_task_id``, as :func:`_run_prompt_job` does.
 
     Raises:
         UnresolvedRunError: When the run was interrupted and the daemon
@@ -1283,6 +1437,7 @@ def _run_in_chat_job(job: dict[str, Any], prompt: str, run_dir: Path) -> tuple[s
             # The prompt runs verbatim (no preamble), so the row is
             # marked as a cron run explicitly.
             cron_job=True,
+            **run_options,
         )
     except daemon_client.ConnectionLostError as exc:
         # The task may still be running in the chat's directory: the
@@ -1308,6 +1463,7 @@ def _run_in_chat_job(job: dict[str, Any], prompt: str, run_dir: Path) -> tuple[s
             "STILL BE RUNNING (and spending) on the daemon",
             interrupted.task_id,
         ) from exc
+    job["last_task_id"] = result.task_id
     return _run_outcome(result_summary(result), result.success)
 
 
@@ -1355,7 +1511,11 @@ def _run_prompt_job(
         ``(status, summary)`` where status is ``"ok"``, ``"error"`` or
         ``"silent"`` (summary ``None`` — nothing to deliver).  Failures
         to reach the daemon and SEA errors come back as ``"error"`` with
-        the ``run_agent`` error text.
+        the ``run_agent`` error text.  The ``task_history`` row id of
+        the task the daemon ran is noted on *job* as ``last_task_id``
+        (the Schedule panel's link to the run's chat,
+        :func:`kiss.server.sidebar_panels.cron_jobs_report`); a run
+        that ended before the daemon named a task notes none.
 
     Raises:
         UnresolvedRunError: When the task may still be running: the run
@@ -1380,6 +1540,10 @@ def _run_prompt_job(
     from kiss.agents.sorcar.sea_commands import slash_command_task
     from kiss.agents.sorcar.sea_settings import script_name
 
+    # First of all: nothing below sends a run as anybody but the owner.
+    guests = _guest_run(job, run_dir)
+    if guests is not None:
+        return guests
     prompt = str(job.get("prompt", ""))
     if job.get("in_chat"):
         return _run_in_chat_job(job, prompt, run_dir)
@@ -1429,6 +1593,7 @@ def _run_prompt_job(
     finally:
         # Nothing else ever collects an ownerless job from the registry.
         forget_agent_job(run)
+        job["last_task_id"] = run.task_id
     if may_still_run(reply, name):
         raise UnresolvedRunError(
             f"prompt job lost its connection to the daemon, so the task may still be "
@@ -1948,7 +2113,13 @@ def _execute_job(job: dict[str, Any]) -> None:
     ``last_summary`` fields (a damaged store is logged and left as it
     is; the run's output file still holds the result).  Errors are
     still delivered (so the user learns the automation broke), silent
-    results are not.
+    results are not.  Two more fields are recorded with them:
+    ``last_finished_at``, when the outcome was recorded (``last_run_at``
+    is the start of the last scheduled run, which a "run now" leaves
+    alone), and ``last_task_id``, the daemon task of a prompt job's run
+    (the chat the Schedule panel links the outcome to), ``""`` for a
+    command job's and for a run that ended before the daemon named a
+    task.
 
     Prompt jobs are submitted to the kiss-web daemon whose endpoint
     file :func:`start_scheduler_thread` recorded (standard resolution
@@ -1956,7 +2127,10 @@ def _execute_job(job: dict[str, Any]) -> None:
     when none was recorded, e.g. under ``kiss-cron --tick``).
 
     Args:
-        job: The job dict to execute.
+        job: The job dict to execute.  It is not changed: the run
+            notes its task on a copy of its own, because a tick whose
+            other due job could not start saves this dict again while
+            the job runs (:func:`_launch_or_record`).
     """
     is_command = bool(str(job.get("command", "")).strip())
     # The watermark a successful run leaves for the next run's window:
@@ -1965,6 +2139,9 @@ def _execute_job(job: dict[str, Any]) -> None:
     work_dir: Path | None = None
     keep_work_dir = False
     running_task_id = ""
+    # The run names its own task (_run_prompt_job): the last run's is
+    # not this one's.  On a copy: the caller's dict is a tick's to save.
+    job = {**job, "last_task_id": ""}
     text: str | None
     try:
         # Inside the try: a scratch directory that cannot be created (a
@@ -1979,7 +2156,10 @@ def _execute_job(job: dict[str, Any]) -> None:
         problem = (
             None
             if is_command
-            else connector_problem(str(job.get("prompt", "")), bool(job.get("in_chat")))
+            else connector_problem(
+                str(job.get("prompt", "")), bool(job.get("in_chat")),
+                str(job.get("last_summary") or "") if job.get("last_status") == "error" else "",
+            )
         )
         if problem is not None:
             status, text = "error", problem
@@ -2054,6 +2234,8 @@ def _execute_job(job: dict[str, Any]) -> None:
                     break
                 stored["last_status"] = status
                 stored["last_summary"] = (text or "")[:MAX_STORED_SUMMARY_CHARS]
+                stored["last_finished_at"] = time.time()
+                stored["last_task_id"] = running_task_id or job["last_task_id"]
                 stored["last_delivery"] = notes
                 stored["failure_streak"] = streak
                 if status == "silent" or delivered:
@@ -2122,12 +2304,17 @@ def running_job_ids() -> set[str]:
     Also prunes finished threads from the registry.
 
     Returns:
-        The ids of every job whose run thread is still alive.
+        The ids of every job whose run thread is still alive: of the
+        owner's jobs, or of the jobs of the guest this code runs for
+        (:func:`_run_key`).
     """
+    ctx = user_context.current()
     with _running_lock:
-        for job_id in [jid for jid, thread in _running.items() if not thread.is_alive()]:
-            del _running[job_id]
-        return set(_running)
+        for key in [key for key, thread in _running.items() if not thread.is_alive()]:
+            del _running[key]
+        if ctx is None:
+            return {key for key in _running if isinstance(key, str)}
+        return {key[1] for key in _running if isinstance(key, tuple) and key[0] == ctx.user}
 
 
 def _disable_malformed(job: dict[str, Any], error: Exception) -> None:
@@ -2144,6 +2331,8 @@ def _disable_malformed(job: dict[str, Any], error: Exception) -> None:
     job["enabled"] = False
     job["last_status"] = "error"
     job["last_summary"] = f"disabled: malformed job: {error}"
+    job["last_finished_at"] = time.time()
+    job["last_task_id"] = ""
 
 
 def tick(
@@ -2234,7 +2423,8 @@ def tick(
                     logger.warning(
                         "kiss-cron: skipping the run of %r (%s) due %s ago, past "
                         "the %s grace window; next run at %s",
-                        job.get("name"), job["id"],
+                        # A guest's job is named in the guest's store alone.
+                        "a guest's job" if guest.active() else job.get("name"), job["id"],
                         timedelta(seconds=int(overdue)),
                         timedelta(seconds=MISSED_RUN_GRACE_SECONDS),
                         format_schedule_time(next_run) if next_run else "never",
@@ -2289,7 +2479,8 @@ def run_scheduler(
     wait for the jobs they launch (``tick(wait=False)``): a long run
     never delays the next tick, which starts the other due jobs and
     leaves the still-running one alone.  A failing tick is logged and
-    never stops the loop.
+    never stops the loop.  Where the machine has guests, each pass
+    starts their due jobs as well (:func:`_tick_guests`).
 
     Args:
         stop_event: Setting this event stops the loop (the wait
@@ -2305,6 +2496,10 @@ def run_scheduler(
                 logger.info("kiss-cron: launched %d job(s)", ran)
         except Exception as e:
             logger.error("Scheduler tick failed: %s", e, exc_info=True)
+        try:
+            _tick_guests(stop_event)
+        except Exception as e:
+            logger.error("Scheduler tick of the guests' jobs failed: %s", e, exc_info=True)
         stop_event.wait(interval)
 
 
@@ -2709,8 +2904,12 @@ def _enable(job: dict[str, Any]) -> str:
     Returns:
         ``""`` on success, else the error text: a one-shot job that has
         already run cannot be resumed, nor a job without a next run
-        whose stored schedule gives none (:func:`_next_run_or_error`).
+        whose stored schedule gives none (:func:`_next_run_or_error`),
+        nor a job its guest may not have (:func:`_guest_refusal`).
     """
+    refusal = _guest_refusal(job)
+    if refusal:
+        return refusal
     if job.get("next_run_at") is None:
         if job.get("one_shot"):
             return f"one-shot job {job['id']!r} already ran; create a new job instead"
@@ -2751,7 +2950,8 @@ def _update(job: dict[str, Any], name: str, schedule: str, what: str) -> str:
 
     Returns:
         ``""`` on success, else the error text (an empty field, an
-        unsupported schedule or one that never fires).
+        unsupported schedule, one that never fires, or what the job's
+        guest may not have: :func:`_guest_refusal`).
     """
     name, schedule, what = name.strip(), schedule.strip(), what.strip()
     if not (name and schedule and what):
@@ -2765,10 +2965,12 @@ def _update(job: dict[str, Any], name: str, schedule: str, what: str) -> str:
         job["next_run_at"] = next_run
     job["name"] = name
     job["command" if job.get("command") else "prompt"] = what
-    return ""
+    return _guest_refusal(job)
 
 
-def _claim_run(running: dict[str, threading.Thread], job_id: str, me: threading.Thread) -> bool:
+def _claim_run(
+    running: dict[_RunKey, threading.Thread], job_id: _RunKey, me: threading.Thread,
+) -> bool:
     """Register *me* as the thread running *job_id* in *running*; ``False`` when one is alive."""
     current = running.get(job_id)
     if current is not None and current.is_alive():
@@ -2777,7 +2979,9 @@ def _claim_run(running: dict[str, threading.Thread], job_id: str, me: threading.
     return True
 
 
-def _release_run(running: dict[str, threading.Thread], job_id: str, me: threading.Thread) -> None:
+def _release_run(
+    running: dict[_RunKey, threading.Thread], job_id: _RunKey, me: threading.Thread,
+) -> None:
     """Drop *me*'s registration of *job_id* from *running* (a newer thread's is kept)."""
     if running.get(job_id) is me:
         del running[job_id]
@@ -2857,7 +3061,8 @@ def _launch(job: dict[str, Any]) -> threading.Thread | None:
     :func:`running_job_ids` can never observe, and prune, a
     registered-but-idle entry.  The run lock is the thread's once the
     thread has taken it, the first thing it does, and is given up when
-    its run is over (:func:`_run_locked`).
+    its run is over (:func:`_run_locked`).  A guest's store is held
+    with it (:func:`_guest_hold`).
 
     Args:
         job: The stored job record to execute.
@@ -2873,8 +3078,10 @@ def _launch(job: dict[str, Any]) -> threading.Thread | None:
     started = False
     try:
         if run_lock.enter_context(_job_run_lock(job["id"])) and _claim_run(
-            _running, job["id"], thread,
+            _running, _run_key(job["id"]), thread,
         ):
+            # In one step: a Stop raised meanwhile finds the hold in ``run_lock``.
+            call_without_injection(run_lock.enter_context, _guest_hold(thread))
             # ``run_now`` launches on the cron agent's task thread.
             call_without_injection(thread.start)
             started = True
@@ -2887,7 +3094,7 @@ def _launch(job: dict[str, Any]) -> threading.Thread | None:
         # taken back only from a thread that has not taken it, which
         # then runs nothing.
         if not started and handoff.pop("run_lock", None) is not None:
-            _release_run(_running, job["id"], thread)
+            _release_run(_running, _run_key(job["id"]), thread)
             run_lock.close()
     return thread if started else None
 
@@ -2914,6 +3121,8 @@ def _launch_or_record(job: dict[str, Any]) -> threading.Thread | None:
         logger.error("Cron job %s could not start: %s", job["id"], e, exc_info=True)
         job["last_status"] = "error"
         job["last_summary"] = f"could not start: {type(e).__name__}: {e}"
+        job["last_finished_at"] = time.time()
+        job["last_task_id"] = ""
         return None
 
 
@@ -3144,7 +3353,8 @@ def _create_or_ensure(
     if work_dir.strip():
         try:
             run_dir = str(Path(work_dir.strip()).expanduser().resolve())
-            is_dir = Path(run_dir).is_dir()
+            # A guest names a folder a guest may work in, and learns of no other.
+            is_dir = guest.work_dir(run_dir) == run_dir and Path(run_dir).is_dir()
         except (OSError, RuntimeError, ValueError):
             # No such user's home, a NUL in the name, a name too long.
             is_dir = False
@@ -3210,6 +3420,9 @@ def _create_or_ensure(
                 f"and delivery targets; {hint}",
                 "existing": _job_view(duplicate),
             }
+        refusal = _guest_refusal(job, len(jobs))
+        if refusal:
+            return {"error": refusal}
         job["id"] = _new_job_id(jobs)
         jobs.append(job)
         save_jobs(jobs)
@@ -3351,13 +3564,12 @@ def cron_job(
 
     Returns:
         A YAML string describing the result (created job, job list,
-        confirmation, or an ``error`` key explaining what went wrong; the
-        latter for every action of a guest of the machine
-        (:mod:`kiss.core.guest`): the schedule is the machine's, and its
-        jobs run as the owner.
+        confirmation, or an ``error`` key explaining what went wrong).
+        A guest of the machine (:mod:`kiss.core.guest`) manages a
+        schedule of their own, kept in the guest's store: its jobs run
+        as that guest, and what a guest may not schedule is refused
+        (:func:`_guest_refusal`).
     """
-    if guest.active():
-        return _dump({"error": "Scheduled jobs are not available to a guest of this machine"})
     if action in ("create", "ensure"):
         return _dump(_create_or_ensure(
             action, name, prompt, command, schedule, deliver, model_name,
@@ -3402,7 +3614,8 @@ def cron_job(
                     claimed = bool(match) and not task_id and (
                         run_lock.enter_context(_job_run_lock(job_id))
                         and locked_call(
-                            canonical._running_lock, _claim_run, canonical._running, job_id, me,
+                            canonical._running_lock, _claim_run, canonical._running,
+                            _run_key(job_id), me,
                         )
                     )
                 if not match:
@@ -3413,7 +3626,9 @@ def cron_job(
                     return _dump({"error": f"job {job_id!r} is already running"})
                 _execute_job(match[0])
         finally:
-            locked_call(canonical._running_lock, _release_run, canonical._running, job_id, me)
+            locked_call(
+                canonical._running_lock, _release_run, canonical._running, _run_key(job_id), me,
+            )
         refreshed = [job for job in load_jobs() if job["id"] == job_id]
         return _dump({"ran": _job_view(refreshed[0] if refreshed else match[0])})
 
@@ -3793,9 +4008,11 @@ class CronAgentSea(ChannelSea):
         the API's ``sea_path``.
 
         Returns:
-            The :func:`cron_job` and :func:`gateway_command` tools.
+            The :func:`cron_job` and :func:`gateway_command` tools; for
+            a guest of the machine :func:`cron_job` alone: a gateway is
+            the owner's to schedule.
         """
-        return tools + [cron_job, gateway_command]
+        return tools + ([cron_job] if guest.active() else [cron_job, gateway_command])
 
     def description(self) -> str:
         """Return the one-sentence help text shown by ``/cron help``."""
@@ -3812,8 +4029,12 @@ class CronAgentSea(ChannelSea):
         none), nothing inherited from the calling task, the channel
         preamble in the system prompt.  Classification is off: unattended
         scheduled automations should not spend a classifier round trip.
+        A guest's session works where a guest's task does, in the work
+        folder of the guest's home: the cron work directory and a
+        channel's scratch directory would be folders of the guest's
+        store, which no program of the guest writes.
         """
-        return settings | {"work_dir": cron_work_dir()}
+        return settings | {"work_dir": guest.work_dir("") if guest.active() else cron_work_dir()}
 
     def system_prompt(self, system_prompt: str) -> str:
         """Return :data:`CRON_DISPATCH_PREAMBLE`, appended to the session's system prompt."""

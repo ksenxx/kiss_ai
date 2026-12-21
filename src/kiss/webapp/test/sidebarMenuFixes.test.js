@@ -43,8 +43,8 @@ const {
   makeRunner,
   forbidNativeDialogs,
   menuItem,
-  toast,
-  toastInput,
+  question,
+  questionInput,
   WD,
   SHA_A,
   openExplorer,
@@ -85,16 +85,29 @@ function makePage() {
   return {win, posted, copied};
 }
 
-/** The in-page prompt toast *id* and its text input. */
-function promptToast(win, id) {
-  const el = toast(win, id);
+/**
+ * The text input of the question *id*, which must be asked under the
+ * commit *row* and not in the notification area.
+ */
+function promptInput(win, id, row) {
+  const el = question(win, id);
   assert.ok(el, 'the prompt ' + id + ' is on screen');
-  return {toast: el, input: toastInput(el)};
+  assert.strictEqual(
+    el.previousElementSibling,
+    row,
+    id + ' is under its commit',
+  );
+  assert.strictEqual(
+    all(win, '.kiss-notification').length,
+    0,
+    id + ' is not in the notification area',
+  );
+  return questionInput(el);
 }
 
-/** Type *value* into the prompt toast *id* and press Enter. */
-function answerPrompt(win, id, value) {
-  const {input} = promptToast(win, id);
+/** Type *value* into the question *id* under *row* and press Enter. */
+function answerPrompt(win, id, row, value) {
+  const input = promptInput(win, id, row);
   input.value = value;
   key(win, input, 'Enter');
 }
@@ -480,10 +493,10 @@ async function main() {
     const row = openScm(win, posted);
     rightClick(win, row);
     click(win, menuItem(win, 'Create Tag...'));
-    // The name, then the message box submitted empty (in-page
-    // prompts replaced window.prompt, which the page never showed).
-    answerPrompt(win, 'git-create-tag', 'v9');
-    answerPrompt(win, 'git-create-tag-message', '');
+    // The name, then the message box submitted empty (questions under
+    // the commit replaced window.prompt, which the page never showed).
+    answerPrompt(win, 'git-create-tag', row, 'v9');
+    answerPrompt(win, 'git-create-tag-message', row, '');
     let actions = ofType(posted, 'gitAction');
     assert.strictEqual(
       actions.length,
@@ -501,19 +514,23 @@ async function main() {
       ok: true,
       output: '',
     });
+    const created = all(win, '.kiss-notification');
+    assert.strictEqual(created.length, 1, 'the result is a notification');
     assert.ok(
-      win.document.body.textContent.includes('Created tag v9'),
+      created[0].textContent.includes('Created tag v9'),
       'the notification names the tag',
     );
+    click(win, created[0].querySelector('.kiss-notification-close'));
     // Cancelling the NAME box creates nothing.
     rightClick(win, row);
     click(win, menuItem(win, 'Create Tag...'));
-    key(win, promptToast(win, 'git-create-tag').input, 'Escape');
+    key(win, promptInput(win, 'git-create-tag', row), 'Escape');
+    assert.strictEqual(question(win, 'git-create-tag'), null);
     assert.strictEqual(ofType(posted, 'gitAction').length, 1);
     // Create Branch... names the branch in its notification.
     rightClick(win, row);
     click(win, menuItem(win, 'Create Branch...'));
-    answerPrompt(win, 'git-create-branch', 'topic');
+    answerPrompt(win, 'git-create-branch', row, 'topic');
     actions = ofType(posted, 'gitAction');
     assert.strictEqual(actions.length, 2);
     assert.strictEqual(actions[1].action, 'createBranch');

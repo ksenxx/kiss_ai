@@ -32,6 +32,7 @@ LEVERS = {
     "ttl": "cache_long_prefix",
     "stub": "cache_bulk_stubbing",
     "summary": "cache_small_model_summaries",
+    "payback": "cache_capped_payback_floor",
 }
 AGENTS_MD = "Standing instruction from the user's AGENTS.md: answer in haiku."
 CACHED = {"type": "ephemeral"}
@@ -40,8 +41,8 @@ CACHED = {"type": "ephemeral"}
 @pytest.mark.parametrize(
     ("value", "on"),
     [
-        (None, {"order", "prefix", "pings"}),
-        ("", {"order", "prefix", "pings"}),
+        (None, {"order", "prefix", "pings", "payback"}),
+        ("", {"order", "prefix", "pings", "payback"}),
         ("all", set(LEVERS)),
         ("1", set(LEVERS)),
         ("none", set()),

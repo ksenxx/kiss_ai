@@ -42,8 +42,7 @@
   // src/kiss/server/commands.py: _config_data_event; main.js: populateConfigForm.
   function getConfig() {
     return {type: 'configData', config: Object.assign({}, data.config),
-      apiKeys: Object.assign({}, data.apiKeys), machine: data.machine, user: data.user,
-      opensBrowser: true};
+      apiKeys: Object.assign({}, data.apiKeys), machine: data.machine, opensBrowser: true};
   }
   // src/kiss/server/commands.py: _cmd_get_my_models/_my_models_event;
   // main.js: renderCustomModels.

@@ -20,8 +20,9 @@ fixed reply, so the tests can steer the transcript exactly:
   the dual check, whatever the STT hallucinated was submitted as the
   user's command);
 - a non-English transcript without the wake word is accepted only when
-  both browser recognizers heard it (``wakeAgreed``), because gpt-audio
-  may drop the English wake word while translating;
+  both browser recognizers heard it (``wakeAgreed``), because the
+  audio model may leave the wake word out of speech in another
+  language, or write it in that language's script;
 - the audio attached to the API request is the WAV of the PCM handed
   in, proving the capture itself is what gets transcribed.
 
@@ -398,8 +399,8 @@ class TestDualCheckEndToEnd(unittest.TestCase):
         self.assertEqual(result, {"text": "practice is at five.", "language": "en"})
 
     def test_non_english_speech_needs_both_browser_recognizers(self) -> None:
-        # gpt-audio may drop the English wake word while it
-        # TRANSLATES non-English speech, so an unconfirmed transcript
+        # The audio model may leave the wake word out of speech in
+        # another language, so an unconfirmed transcript
         # with a non-English language tag is still reported when both
         # browser recognizers heard the word (wakeAgreed).
         result, _bodies = self._transcribe(

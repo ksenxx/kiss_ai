@@ -39,6 +39,7 @@ from kiss.core.kiss_error import ContentFilterError, KISSError, OutputCapError
 from kiss.core.locked import locked
 from kiss.core.models.model import (
     FRAMEWORK_ONLY_CONFIG_KEYS,
+    OPENROUTER_METADATA_HEADER,
     TOOL_RESULT_ATTACHMENT_NOTE,
     Attachment,
     Model,
@@ -1160,13 +1161,19 @@ class OpenAICompatibleBase(Model):
         also reaches a request whose connection is still being set up
         (:meth:`_abort_pending_request`).  A client for requests sent once
         (:attr:`Model.send_once`) goes without the SDK's silent second attempt.
+        Its requests ask OpenRouter for the routing metadata of their
+        replies, which names the provider that served each one
+        (:func:`~kiss.core.models.model.openrouter_provider`).
         """
+        headers = self.model_config.get("extra_headers") or {}
+        if self.model_name.startswith("openrouter/") or self._base_url_is_openrouter():
+            headers = {OPENROUTER_METADATA_HEADER: "enabled", **headers}
         client = OpenAI(
             base_url=self.base_url,
             api_key=self.api_key,
             timeout=_CLIENT_TIMEOUT,
             max_retries=self._sdk_retries(),
-            default_headers=self.model_config.get("extra_headers") or {},
+            default_headers=headers,
         )
         make_pool_abortable(client._client)
         return client
@@ -1417,14 +1424,35 @@ class OpenAICompatibleBase(Model):
         what it must and then keeps the subset its SDK call accepts via
         :meth:`_finish_request_kwargs`.
 
+        ``run_speed: "fast"`` becomes ``service_tier: "fast"`` for a
+        Claude model on OpenRouter (Anthropic's fast mode: the same model
+        served faster at twice the price; OpenRouter serves a Claude
+        model without one as usual) unless the caller names a tier
+        himself.  The model is told by the id the request names (the
+        caller's ``extra_body``, which the SDK merges last, may name
+        another), so a model registered under a name of the user's own
+        is one too.  Nothing else gets a tier: measured on 2026-12-17, the
+        tier of the GPT and Gemini models costs up to twice as much, on
+        OpenRouter and on their own APIs, for a tenth to a third less
+        time at best.
+
         Returns:
             A fresh dict of the forwardable config entries.
         """
-        return {
+        params = {
             k: v
             for k, v in self.model_config.items()
             if k not in FRAMEWORK_ONLY_CONFIG_KEYS and k != "extra_headers"
         }
+        wire_model = self._extra_body().get("model", self._api_model_name)
+        if (
+            self.model_config.get("run_speed") == "fast"
+            and self._base_url_is_openrouter()
+            and isinstance(wire_model, str)  # sent as its value, a string enum too
+            and wire_model.startswith(("anthropic/", "~anthropic/"))
+        ):
+            params.setdefault("service_tier", "fast")
+        return params
 
     def _finish_request_kwargs(
         self, kwargs: dict[str, Any], supported: frozenset[str], label: str
@@ -2754,7 +2782,11 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         without the effort; on success the verdict is cached as True.  An
         endpoint already known to reject the combination gets the request
         without the effort straight away; other known endpoints and
-        requests without tools or effort pass straight through.
+        requests without tools or effort pass straight through.  A 400
+        that refuses the level sent (:func:`_rejects_effort_value`) is no
+        verdict on the pair and is retried without the effort whatever
+        is known of it: the same request then runs the same way before
+        and after the pair answered another level.
 
         Both sends go through *client*, bound by the caller when the turn
         began: a Stop meanwhile drops ``self.client`` (and a later turn
@@ -2792,9 +2824,14 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         try:
             response = client.chat.completions.create(**kwargs)
         except BadRequestError as e:
-            if unverified and "reasoning_effort" in str(e):
+            refused_level = _rejects_effort_value(e)
+            if (
+                "reasoning_effort" in kwargs
+                and "reasoning_effort" in str(e)
+                and (unverified or refused_level)
+            ):
                 dropped = kwargs.pop("reasoning_effort")
-                if _rejects_effort_value(e):
+                if refused_level:
                     # The level, not the combination, is refused: no
                     # verdict, so the pair's other levels are still sent.
                     logger.warning(

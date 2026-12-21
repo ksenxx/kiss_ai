@@ -123,6 +123,7 @@ from kiss.core.llm_reply import LLMReply
 from kiss.core.locked import locked, locked_call
 from kiss.core.tool_interrupt import call_without_injection
 from kiss.core.tool_verdict import ALLOW, Verdict
+from kiss.core.user_config import load_config
 
 logger = logging.getLogger("kiss.sea_commands")
 
@@ -460,10 +461,11 @@ bundled SEA does file, process or database work of its own (the paper
 and patent agents, ``coding``, the memory jobs), answers from a
 task named by its id (``ask``, ``task_update``: their tool reads what
 the user it runs for may read, and no run of them is offered a guest),
-or works on the machine itself (``cron``, ``machine``, ``install``,
-the sync agents, ``ccxbestrouter``'s command-line models).  The private
+or works on the machine itself (``machine``, ``install``, the sync
+agents, ``ccxbestrouter``'s command-line models).  The private
 package lists the ones of its ``seas`` folder in its own ``GUEST_SEAS``
-(:func:`_private_guest_seas`).
+(:func:`_private_guest_seas`), and names the built-in command it
+keeps for each guest apart, ``cron`` (:func:`_guest_commands`).
 """
 
 GUEST_CONNECTORS = frozenset({
@@ -485,10 +487,57 @@ port or speaks from a C library or a protocol the guard does not see
 """
 
 
+DEMO3P_RELAY_NAME = "demo3p"
+"""The relay name of the machine demo3p, whose address is ``https://demo3p.projectberkeley.ai``."""
+
+DEMO3P_SEAS: dict[str, str] = {"cheaprouter": _ROUTER}
+"""The SEAs of the private package's ``seas`` folder that exist on demo3p alone, each with the
+reason a guest may run it there.
+
+On every other machine they are no command, no model-picker entry and no
+SEA a guest may run (:func:`is_demo3p`).
+"""
+
+
+def is_demo3p() -> bool:
+    """Return whether this machine is demo3p: its KISS relay name is :data:`DEMO3P_RELAY_NAME`.
+
+    The name is the one the relay tunnel asks for, ``KISS_RELAY_NAME``
+    first, else ``kiss_relay_name`` of ``$KISS_HOME/config.json``.  It is
+    the switch between the demo3p version (with :data:`DEMO3P_SEAS`) and
+    the version of every other machine.
+    """
+    name = os.environ.get("KISS_RELAY_NAME") or load_config().get("kiss_relay_name")
+    return name == DEMO3P_RELAY_NAME
+
+
+def _private_seas(private: bool) -> dict[str, Path]:
+    """Return ``{command_name: script_path}`` for the private package's ``seas`` folder, with
+    *private* where it is installed, without :data:`DEMO3P_SEAS` off demo3p."""
+    folder = _private_seas_dir() if private else None
+    found = {} if folder is None else _scan_folder(folder)
+    if is_demo3p():
+        return found
+    return {name: path for name, path in found.items() if name not in DEMO3P_SEAS}
+
+
 def _private_guest_seas() -> dict[str, str]:
-    """Return the private package's own :data:`GUEST_SEAS`, empty in a release."""
+    """Return the private package's own :data:`GUEST_SEAS`, with :data:`DEMO3P_SEAS` on
+    demo3p; empty in a release."""
     package = singularity.module("seas")
-    return {} if package is None else package.GUEST_SEAS
+    guests: dict[str, str] = {} if package is None else package.GUEST_SEAS
+    return guests | DEMO3P_SEAS if package is not None and is_demo3p() else guests
+
+
+@singularity.takes_over("multiuser.user_cron")
+def _guest_commands() -> frozenset[str]:
+    """Return the commands of :data:`BUILTIN_COMMANDS` a guest of the machine may run.
+
+    None on a machine of one user: each works on the machine's own
+    files.  The private package names ``cron`` where it keeps a
+    schedule for each guest.
+    """
+    return frozenset()
 
 
 def _guest_script(sea_path: Path) -> Path | None:
@@ -509,12 +558,17 @@ def _guest_script(sea_path: Path) -> Path | None:
             continue
         if script == sea_script_in(folder.resolve() / name):
             return script
+    builtins = _builtin_commands()
+    if any(script == builtins.get(command) for command in _guest_commands()):
+        return script
     return None
 
 
 def _not_for_guests(sea_path: Path) -> str:
     """Return the refusal of the SEA script *sea_path* for a guest of the machine."""
-    allowed = sorted({*GUEST_SEAS, *_private_guest_seas(), *GUEST_CONNECTORS})
+    allowed = sorted(
+        {*GUEST_SEAS, *_private_guest_seas(), *GUEST_CONNECTORS, *_guest_commands()}
+    )
     return (
         f"{sea_path.name} is not an agent a guest of this machine may run; "
         f"a guest runs: {', '.join(allowed)}"
@@ -560,14 +614,15 @@ def _scan_sources(user_folders: Iterable[Path], private: bool = True) -> dict[st
 
     The built-in scripts (:data:`BUILTIN_COMMANDS`), the bundled
     ``seas/`` folder, the private package's ``seas/`` folder (with
-    *private*, where it is installed), *user_folders* (the ``SEAS.md``
+    *private*, where it is installed; :func:`_private_seas`), *user_folders* (the ``SEAS.md``
     folders, top line first) and the bundled ``third_party_agents/``
     folder, each source overwriting the ones before it
     (:func:`refresh_registry`).
     """
-    merged = _builtin_commands()
-    private_dir = _private_seas_dir() if private else None
-    for folder in (_seas_dir(), private_dir, *user_folders, _third_party_dir()):
+    seas_dir = _seas_dir()
+    merged = _builtin_commands() | ({} if seas_dir is None else _scan_folder(seas_dir))
+    merged.update(_private_seas(private))
+    for folder in (*user_folders, _third_party_dir()):
         if folder is not None:
             merged.update(_scan_folder(folder))
     return merged
@@ -1355,9 +1410,101 @@ def _fold_tools(
     return _fold_methods(methods, list(tools), _check_tools)
 
 
+_DISABLED_HOOKS = "_disabled_hooks"
+"""Name, in the namespace of a SEA instance, of the set of its optional hooks (hook name and
+function, as a class of its MRO defines it) that failed in the run under way: :func:`_hook`
+calls none of them again in that run, and the next run's toolset starts without the set
+(:func:`_run_tools`)."""
+
+
+def _run_tools(
+    seas: list[BaseSea], methods: list[Callable[..., Any]], tools: list[Callable[..., Any]]
+) -> list[Callable[..., Any]]:
+    """Return the toolset of a run of *seas*: *tools* folded through their ``tools`` *methods*.
+
+    A run builds its toolset once, when it starts, and the daemon runs
+    every ``<task>`` block and queued follow-up of a prompt on the
+    hooks of one :class:`SeaRun`.  So a run of *seas* starts here: an
+    optional hook the run before disabled (:func:`_hook`) is asked
+    again in this one.
+    """
+    for sea in seas:
+        vars(sea).pop(_DISABLED_HOOKS, None)
+    return _fold_tools(methods, tools)
+
+
+def _optional(method: Callable[..., Any], hook: str) -> bool:
+    """Whether every class that defines *method* as its *hook* calls *hook* optional.
+
+    The hook is named by the chain that calls it, not by the function's
+    own name, so a function bound under another hook's name is judged
+    as the hook it serves.  A bound method does not say which class of
+    the chain it came from, so a function two classes bind as the same
+    hook is optional only when both say so: a guard is never passed
+    over because another class reuses its function.
+    """
+    function = method.__func__  # type: ignore[attr-defined]
+    owners = [
+        cls
+        for cls in type(method.__self__).__mro__  # type: ignore[attr-defined]
+        if vars(cls).get(hook) is function
+    ]
+    return bool(owners) and all(hook in vars(cls).get("optional_hooks", ()) for cls in owners)
+
+
+def _hook[T](
+    hook: str, method: Callable[..., Any], check: Callable[[str, Any], T], *args: Any
+) -> T | None:
+    """Return the checked result of *method*, the SEA's *hook*, ``None`` for one to skip.
+
+    A hook that raises, or returns what *check* refuses, is a defect of
+    the SEA, never of the model.  What follows depends on what the
+    class that defines the hook says of it (``BaseSea.optional_hooks``):
+
+    * A hook listed there adds to the run and guards nothing.  Its
+      failure is logged once with its traceback (:func:`_call`), the
+      hook is disabled for the rest of the run (:data:`_DISABLED_HOOKS`:
+      the instance is the run's) and ``None`` is returned: the caller
+      goes on as if the SEA had no such hook.  Nothing reaches the
+      agent, which would tell the model that its request had failed,
+      ask it again and end the task at the third failure in a row.
+    * Any other hook may be a guard, for all the launcher knows, and a
+      guard that cannot answer must not be passed over: the
+      :exc:`SeaError` is raised as it always was, so the tool call the
+      hook was asked about does not run and the model request it was
+      to pass is not made, and three such failures in a row end the
+      task.  A hook is never disabled unless its class asked for it:
+      a model cannot switch a guard off with arguments that make it
+      raise.
+    """
+    sea, function = method.__self__, method.__func__  # type: ignore[attr-defined]
+    disabled: set[tuple[str, Any]] = vars(sea).setdefault(_DISABLED_HOOKS, set())
+    if (hook, function) in disabled:
+        return None
+    optional = _optional(method, hook)
+    try:
+        return check(_label(method), _call(method, *args, log=not optional))
+    except SeaError as exc:
+        if not optional:
+            raise
+        disabled.add((hook, function))
+        logger.warning(
+            "%s: an optional hook, disabled for the rest of the run", exc, exc_info=True
+        )
+        return None
+
+
 def _fold_llm_call_hook(methods: list[Callable[..., Any]], new_messages: list[Any]) -> list[Any]:
-    """Thread *new_messages* through the ``llm_call_hook`` *methods* in order."""
-    return _fold_methods(methods, new_messages, _check_list)
+    """Thread *new_messages* through the ``llm_call_hook`` *methods* in order.
+
+    An optional hook that failed is passed over (:func:`_hook`): the
+    messages go on as the hooks before it left them.
+    """
+    for method in methods:
+        result = _hook("llm_call_hook", method, _check_list, new_messages)
+        if result is not None:
+            new_messages = result
+    return new_messages
 
 
 def _first_refusal(
@@ -1367,11 +1514,15 @@ def _first_refusal(
 
     The allowance carries the notes of the allowing verdicts
     (:func:`~kiss.core.tool_verdict.allow_with_note`), in chain order;
-    it is ``ALLOW`` itself when none carries one.
+    it is ``ALLOW`` itself when none carries one.  An optional hook
+    that failed has no say (:func:`_hook`); the failure of any other
+    is raised, and the call does not run.
     """
     notes = ""
     for method in methods:
-        verdict = _check_verdict(_label(method), _call(method, name, args))
+        verdict = _hook("tool_call_hook", method, _check_verdict, name, args)
+        if verdict is None:
+            continue
         if not verdict.allowed:
             return verdict
         notes += verdict.text
@@ -1387,8 +1538,8 @@ def _first_run_end(methods: list[Callable[..., Any]], reply: LLMReply) -> Verdic
             refused, only acted on or made the run's end).
     """
     for method in methods:
-        verdict = _check_verdict(_label(method), _call(method, reply))
-        if not verdict.allowed:
+        verdict = _hook("llm_response_hook", method, _check_verdict, reply)
+        if verdict is not None and not verdict.allowed:
             if not verdict.ends_run:
                 raise SeaError(
                     f"{_label(method)} must return ALLOW or end_run(result), "
@@ -1503,7 +1654,7 @@ def evaluate_sea(seas: list[BaseSea], task: str, task_id: str = "") -> SeaRun:
         base_settings(seas),
         base_prompt(seas, task, task_id),
         functools.partial(_fold_system_prompt, chains["system_prompt"]),
-        functools.partial(_fold_tools, chains["tools"]),
+        functools.partial(_run_tools, seas, chains["tools"]),
         functools.partial(_fold_llm_call_hook, chains["llm_call_hook"]),
         functools.partial(_first_refusal, chains["tool_call_hook"]),
         functools.partial(_first_run_end, chains["llm_response_hook"]),

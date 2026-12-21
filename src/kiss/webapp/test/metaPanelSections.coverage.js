@@ -3,7 +3,7 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// Coverage gate: requires 100% line coverage of the task-info panel
+// Coverage gate: requires 100% line coverage of the side panel's
 // SECTIONS code in media/main.js (the region fenced by
 // `// metasections-coverage:start` / `// metasections-coverage:end`)
 // when running the functional jsdom suites
@@ -21,7 +21,7 @@ const {gateRegions} = require('./coverage_gate');
 gateRegions({
   testFile: ['metaPanelSections.test.js', 'metaPanelSectionsStack.test.js'],
   mark: 'metasections',
-  label: 'task-info sections',
+  label: 'side panel sections',
   targets: [
     {file: 'main.js', sourceUrl: 'metasections-main.js'},
   ],

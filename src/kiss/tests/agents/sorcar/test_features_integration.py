@@ -25,15 +25,16 @@ from kiss.tests.core.test_features_integration import (  # noqa: F401
 
 # The browser group as the agent registers it: the classic page tools,
 # the DevTools-grade ones (evaluate_script, list_console_messages,
-# list_network_requests, wait_for) and the two routes into the user's own
+# list_network_requests, wait_for), the two routes into the user's own
 # Chrome (attach_to_chrome over CDP, use_my_chrome through the extension
-# bridge).  Listed here so the toggle test fails when a tool is added to
-# WebUseTool but left out of BROWSER_TOOL_NAMES or vice versa.
+# bridge) and open_in_user_browser for sign-in pages.  Listed here so the
+# toggle test fails when a tool is added to WebUseTool but left out of
+# BROWSER_TOOL_NAMES or vice versa.
 _EXPECTED_BROWSER_TOOLS = {
     "go_to_url", "click", "type_text", "press_key", "scroll", "screenshot",
     "get_page_content", "show_browser", "close_browser",
     "evaluate_script", "list_console_messages", "list_network_requests", "wait_for",
-    "attach_to_chrome", "use_my_chrome",
+    "attach_to_chrome", "use_my_chrome", "open_in_user_browser",
 }
 
 

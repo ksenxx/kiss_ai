@@ -67,6 +67,10 @@ out = {
     "same_argv": guest.command(argv, work, str(root / "scratch"), {"A": "b"})[0] is argv,
     "readable": guest.readable("/etc/passwd", work),
     "writable": guest.writable("/etc/passwd", work),
+    "browsable": [guest.browsable("/etc/passwd"), guest.browsable("users/another", work)],
+    "own": guest.own("/etc/passwd"),
+    "others_below": guest.others_below("/"),
+    "another_users": [guest.another_users("/etc/passwd"), guest.another_users(work, whole=True)],
     "work_dir": [guest.work_dir(""), guest.work_dir("/not/there", ["/shared"])],
     "refused": guard_proxy.refused("127.0.0.1", 80),
     "available": sandbox.available(),
@@ -92,6 +96,8 @@ try:
     guest.make_dir(root / "new-folder", work)
 except FileExistsError:
     out["new_folder"] = mode(root / "new-folder") == mode(root / "plain-folder")
+with guest.one_look():
+    out["one_look"] = guest.browsable(str(root / "anybody's"))
 with guest.helper():
     env = guest.helper_env()
 out["helper_env"] = env == dict(os.environ)
@@ -138,6 +144,8 @@ calls = [
     partial(guest.set_blocked_ports, [80]), partial(guest.policy, work),
     partial(guest.command, argv, work), partial(guest.sandboxed, argv),
     partial(guest.readable, str(owners), work), partial(guest.writable, str(owners), work),
+    partial(guest.browsable, str(owners), work), partial(guest.own, work), guest.one_look,
+    partial(guest.others_below, work), partial(guest.another_users, str(owners)),
     partial(guest.open_file, owners, os.O_RDONLY, work),
     partial(guest.make_dirs, root / "made", work), partial(guest.work_dir, work),
     partial(guard_proxy.refused, "127.0.0.1", 80), guard_proxy.start, guard_proxy.guarded,
@@ -209,6 +217,13 @@ def test_what_every_function_does_where_one_user_works(tmp_path: Path) -> None:
         # Every file may be read and written, and is opened and made as ``os`` does it.
         "readable": "",
         "writable": "",
+        # Every path may be shown: no folder is another user's, none holds one, and no
+        # tool or file action of the owner's is told to leave a path alone.
+        "browsable": [True, True],
+        "own": True,
+        "one_look": True,
+        "others_below": [],
+        "another_users": ["", ""],
         "file": "the owner's",
         "bytes": ["the owner's bytes", ["file"]],
         "modes": [True, True],

@@ -4,7 +4,7 @@
 # add your name here
 # ruff: noqa: F811  (the `harness` module fixture is imported from
 # test_explorer_scm_commands and re-exported here for pytest)
-"""E2E tests: the chat header follows the machine a tab runs its tasks on.
+"""E2E tests: the bottom strip follows the machine a tab runs its tasks on.
 
 The real remote webapp (an in-process ``RemoteAccessServer``) with a
 real second daemon (:mod:`kiss.tests.remote_daemon`) registered as
@@ -13,12 +13,13 @@ machine ``box``, driven by headless Chromium:
 * picking ``box`` in the machine drop-down lists box's working
   directory and the directories selected there so far, not this
   daemon's; picking this machine again lists this daemon's;
-* opening one of box's chats from the CHATS panel switches the header
+* opening one of box's chats from the CHATS panel switches the strip
   to ``box`` and box's directories;
 * picking one of box's directories makes it box's working directory
   (persisted there) and leaves this daemon's alone; "Choose ..." opens
   the folder picker on box's folders and a pick there is adopted by box;
-* the phone layout keeps both drop-downs at the top of the chat;
+* the phone layout keeps both drop-downs on the one line of the strip
+  at the bottom of the window;
 * the Settings sheet opened on a chat of ``box`` shows box's default
   working directory, default model and budget, among box's folders and
   models, and saves them on box, never here; a folder box refuses is
@@ -35,7 +36,7 @@ import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
 from kiss.agents.sorcar import machines as mach
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.conftest import goto_retrying_network_change, pick_in_strip
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
@@ -154,11 +155,11 @@ def test_machine_pick_lists_the_machines_directories(
         )
         local = page.evaluate(WORKDIR_OPTIONS)
         assert local[0] == str(harness.work_dir) and local[-1] == ""
-        page.select_option("#chat-machine", "box")
+        pick_in_strip(page, "chat-machine", "box")
         _wait_workdirs(page, [str(box.work), str(box.other), ""], str(box.work))
-        assert "box" in str(page.get_attribute("#chat-workdir", "title"))
+        assert "box" in str(page.get_attribute("#chat-workdir-wrap .strip-select-btn", "title"))
         # Back to this machine: its own list again.
-        page.select_option("#chat-machine", "")
+        pick_in_strip(page, "chat-machine", "")
         _wait_workdirs(page, local, str(harness.work_dir))
     finally:
         page.context.close()
@@ -187,18 +188,15 @@ def test_pick_on_the_machine_adopts_there_and_leaves_this_daemon_alone(
 ) -> None:
     page = _open(browser, harness)
     try:
-        page.select_option("#chat-machine", "box")
+        pick_in_strip(page, "chat-machine", "box")
         _wait_workdirs(page, [str(box.work), str(box.other), ""], str(box.work))
-        page.select_option("#chat-workdir", str(box.other))
+        pick_in_strip(page, "chat-workdir", str(box.other))
         _wait_workdirs(page, [str(box.other), str(box.work), ""], str(box.other))
         assert box.work_dir() == str(box.other)
         assert harness.server._agent_server.work_dir == str(harness.work_dir)
         # "Choose ..." browses box's folders; the pick is adopted by box.
-        page.evaluate(
-            "() => { const s = document.getElementById('chat-workdir');"
-            " s.selectedIndex = [...s.options].findIndex(o => o.id === 'chat-workdir-choose');"
-            " s.dispatchEvent(new Event('change', {bubbles: true})); }"
-        )
+        page.click("#chat-workdir-wrap .strip-select-btn")
+        page.click('#chat-workdir-wrap .search-select-item:has-text("Choose ...")')
         page.wait_for_selector("#folder-picker:not([hidden])", timeout=10000)
         assert "on box" in str(page.text_content("#folder-picker-title"))
         page.fill("#folder-picker .folder-picker-input", str(box.work))
@@ -220,19 +218,19 @@ def test_pick_on_the_machine_adopts_there_and_leaves_this_daemon_alone(
         assert box.work_dir() == sub
         assert harness.server._agent_server.work_dir == str(harness.work_dir)
         # This daemon's own list is untouched.
-        page.select_option("#chat-machine", "")
+        pick_in_strip(page, "chat-machine", "")
         local = page.evaluate(WORKDIR_OPTIONS)
         assert local[0] == str(harness.work_dir) and sub not in local
     finally:
         page.context.close()
 
 
-def test_phone_layout_keeps_machine_and_workdir_at_the_top(
+def test_phone_layout_keeps_machine_and_workdir_in_the_bottom_strip(
     browser: Browser, harness: ExplorerHarness, box: Box,
 ) -> None:
     page = _open(browser, harness, width=390)
     try:
-        page.select_option("#chat-machine", "box")
+        pick_in_strip(page, "chat-machine", "box")
         # Box's current directory (whatever an earlier test picked there).
         page.wait_for_function(
             "(dir) => document.getElementById('chat-workdir').value === dir",
@@ -240,23 +238,23 @@ def test_phone_layout_keeps_machine_and_workdir_at_the_top(
             timeout=15000,
         )
         rects = page.evaluate(
-            "() => ['chat-header', 'chat-machine', 'chat-workdir'].map(id => {"
-            " const r = document.getElementById(id).getBoundingClientRect();"
+            "() => ['#bottom-strip', '#chat-machine-wrap .strip-select-btn',"
+            " '#chat-workdir-wrap .strip-select-btn'].map(selector => {"
+            " const r = document.querySelector(selector).getBoundingClientRect();"
             " return [r.x, r.y, r.width, r.height]; })"
         )
-        header, machine, workdir = rects
-        # The header heads the window, 12px clear of its top edge.
-        assert header[1] == 12 and header[2] == 390 and header[3] > 0
+        strip, machine, workdir = rects
+        # The strip ends the window (390 by 900), from edge to edge.
+        assert strip[0] == 0 and strip[2] == 390 and strip[3] > 0
+        assert strip[1] + strip[3] == 900
         for x, y, w, h in (machine, workdir):
-            assert w > 0 and h > 0 and y >= header[1] and y + h <= header[1] + header[3]
+            assert w > 0 and h > 0 and y >= strip[1] and y + h <= strip[1] + strip[3]
             assert x >= 0 and x + w <= 390
-        # The machine select is as wide as its widest option (the local
-        # machine's name among them): the directory shares its row when
-        # that leaves it at least half of the row, else it moves whole
-        # onto a second line (main.css, ``@media (width < 900px)``).
-        same_row = machine[0] + machine[2] <= workdir[0]
-        second_line = workdir[1] >= machine[1] + machine[3]
-        assert same_row or second_line, rects
+        # "machine > directory" is one line at every width (main.css,
+        # ``#bottom-strip``): the directory's button follows the
+        # machine's on the machine's line.
+        assert machine[0] + machine[2] <= workdir[0], rects
+        assert (workdir[1], workdir[3]) == (machine[1], machine[3]), rects
     finally:
         page.context.close()
 
@@ -317,7 +315,7 @@ def test_the_settings_sheet_of_the_machine_shows_and_saves_its_three_defaults(
     doomed.mkdir()
     page = _open(browser, harness)
     try:
-        page.select_option("#chat-machine", "box")
+        pick_in_strip(page, "chat-machine", "box")
         label = page.eval_on_selector("#chat-machine", "el => el.selectedOptions[0].textContent")
         # The sheet says whose it is; the three defaults are on show, and box's.
         _open_box_sheet(page, folder, "box-first", "11")
@@ -366,7 +364,7 @@ def test_the_settings_sheet_of_the_machine_shows_and_saves_its_three_defaults(
         assert page.eval_on_selector("#chat-workdir", "el => el.value") == picked
 
         # Back on this machine the sheet is this daemon's again.
-        page.select_option("#chat-machine", "")
+        pick_in_strip(page, "chat-machine", "")
         page.click("#settings-row")
         page.wait_for_selector("#settings-panel.open:not(.for-machine)", state="visible")
         page.wait_for_function(

@@ -1477,6 +1477,53 @@ def test_on_a_short_phone_screen_a_submenu_goes_with_its_row_when_the_menu_scrol
     assert not errors, errors
 
 
+def _open_from_calendar(page: Page) -> dict[str, float]:
+    """Tap the menu, its Date row and the calendar button of the From box; the calendar's box."""
+    page.tap(BUTTON)
+    page.tap(ROW("date"))
+    page.tap("#hf-from-btn")
+    return _box(page, SUBMENU("date") + " .kiss-datepicker")
+
+
+def test_on_a_phone_with_a_home_indicator_no_card_ends_inside_its_inset(
+    harness: _ServerHarness, windows: _Windows,
+) -> None:
+    """Under a 34px bottom safe-area inset the menu, a calendar and a submenu end above the inset.
+
+    The phone says the lowest 34 pixels of its screen are the home
+    indicator's.  Checks: on the 844 pixel screen the calendar of the From
+    box hangs under its box; on a screen that ends 15 pixels under that
+    place the calendar stands over its box instead of ending inside the
+    inset, and the menu, now too long for the screen, is cut 34 pixels above
+    the screen's lower edge and scrolls; on the phone turned on its side
+    (844 x 390) the Tag list, longer than the screen is high, opens beside
+    the menu and ends 34 pixels above the lower edge as well.
+    """
+    _seed_week(harness)
+    page = windows.open(phone=True).page
+    page.context.new_cdp_session(page).send(
+        "Emulation.setSafeAreaInsetsOverride", {"insets": {"bottom": 34}},
+    )
+    _show_chats(page)
+    under = _open_from_calendar(page)
+    assert under["top"] > _box(page, "#hf-from-btn")["bottom"], under
+    height = round(under["bottom"]) + 15
+    page.set_viewport_size({"width": 390, "height": height})
+    _after_frames(page)
+    over = _open_from_calendar(page)
+    assert over["bottom"] < _box(page, "#hf-from-btn")["top"], over
+    menu = _box(page, MENU)
+    assert height - menu["bottom"] == pytest.approx(34, abs=0.5), menu
+    assert page.locator(MENU).evaluate("menu => menu.scrollHeight > menu.clientHeight")
+    page.set_viewport_size({"width": 844, "height": 390})
+    _after_frames(page)
+    page.tap(BUTTON)
+    page.tap(ROW("tag"))
+    tags = _box(page, SUBMENU("tag"))
+    assert tags["right"] < _box(page, MENU)["left"], tags
+    assert 390 - tags["bottom"] == pytest.approx(34, abs=0.5), tags
+
+
 _HEIGHTS_JS = """menu => [...menu.querySelectorAll(
   ':scope > .fg-row, :scope > .fg-option, .fg-clear')]
   .filter(button => button.getClientRects().length > 0)

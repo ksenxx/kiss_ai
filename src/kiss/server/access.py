@@ -301,6 +301,16 @@ def own_rows_sql(viewer: Viewer) -> tuple[str, list[object]]:
     return _every_row(viewer)
 
 
+def _caller() -> Viewer:
+    """Return who the calling code runs for: the guest of its context, the owner outside one.
+
+    A context is a guest's whatever address it carries: one without an
+    address is a guest who has nothing, never the owner.
+    """
+    ctx = user_context.current()
+    return viewer_of({"user": ctx.user, "isOwner": False} if ctx else {})
+
+
 @singularity.takes_over("multiuser.access")
 def caller_rows_sql() -> tuple[str, list[object]]:
     """Build :func:`own_rows_sql` for the user the calling code runs for.
@@ -310,22 +320,26 @@ def caller_rows_sql() -> tuple[str, list[object]]:
     rows of the user whose task runs it, the owner's outside a task of
     somebody else.
     """
-    ctx = user_context.current()
-    return own_rows_sql(viewer_of({}, ctx.user if ctx else ""))
+    return own_rows_sql(_caller())
 
 
 def caller_reads(task_id: str) -> bool:
     """Return whether the user the calling code runs for may read task *task_id*.
 
     For a tool of an agent, which is handed the id by its model: the
-    transcript the model was shown may have told it which.  Inside a
-    task of somebody other than the owner, the tasks that user may
-    open in a page: their own and what is shared with them
-    (:func:`task_mode`).  Everywhere else nothing is asked: the owner's
-    code reads what it read before.
+    transcript the model was shown may have told it which.  The tasks
+    that user may open in a page: their own and what is shared with
+    them (:func:`task_mode`), for the owner as for anybody else.  An
+    id that names no task is the owner's to ask about: the reader says
+    itself that there is none.  The id is read as the readers of
+    ``kiss.agents.sorcar.task_digest`` read it, without the white space
+    around it, so that the task asked about is the task read.
     """
-    ctx = user_context.current()
-    return ctx is None or bool(task_mode(viewer_of({}, ctx.user), task_id))
+    task_id = str(task_id or "").strip()
+    viewer = _caller()
+    if viewer.owner and persistence._top_level_task(task_id) is None:
+        return True
+    return bool(task_mode(viewer, task_id))
 
 
 @singularity.takes_over("multiuser.access")
@@ -397,6 +411,26 @@ def shared_folders(viewer: Viewer) -> list[str]:
         used first.  With one user: none, as nothing is shared.
     """
     return []
+
+
+@singularity.takes_over("multiuser.access")
+def nudged(sender: str) -> list[str] | None:
+    """Return whom to tell that the history of *sender* changed.
+
+    A page is told to list its history again by an event that says
+    nothing else (``tasks_updated``).  Such an event still tells that
+    somebody is at work, so it is for the user whose command or task
+    changed the history and for whom that user shares with.
+
+    Args:
+        sender: The user the calling code runs for, as the printer
+            names its users: a guest's address, ``""`` for the owner.
+
+    Returns:
+        The users to tell, named the same way; ``None`` for every peer
+        there is.  With one user: ``None``, as every peer is the owner's.
+    """
+    return None
 
 
 @singularity.takes_over("multiuser.access")

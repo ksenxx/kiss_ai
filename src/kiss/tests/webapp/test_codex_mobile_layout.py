@@ -6,7 +6,7 @@
 
 The remote webapp (served by ``RemoteAccessServer`` via
 ``_build_html()``) must adopt Claude Code Desktop's visual language —
-a near-black ``#0b0b0b`` page, a raised ``#1f1f1f`` composer box with a
+a near-black ``#0b0f14`` page, a raised ``#1a212b`` composer box with a
 hairline and a 10px corner, quiet 6px tab chips, and docked side
 panels — WITHOUT changing any control: every DOM id present in
 ``media/chat.html`` must survive, and the event panels styled by
@@ -24,8 +24,9 @@ to ``kiss.tests.server.test_codex_mobile_layout``):
   ``chat.html`` is still present in the built page.
 * Every top-level selector in ``remote-codex.css`` is scoped under
   ``body.remote-chat`` (including selectors inside ``@media`` blocks).
-* The design tokens are actually in the stylesheet: page ``#0b0b0b``,
-  composer surface ``#1f1f1f`` at a 10px radius with 36px controls,
+* The design tokens are actually in the stylesheet: page ``#0b0f14``,
+  composer surface ``#1a212b`` at a 10px radius with 28px controls
+  that a finger gets at 36px,
   the primary-fill send button, 6px tab chips.
 * The restyle stops at the chrome: the EVENT PANELS (including the
   inline ``.task-panel`` that heads each task's thread) are NOT
@@ -62,7 +63,9 @@ CONTROL_IDS = [
     "tab-list",
     # The Settings and Inject panels open in the flow of the chat pane,
     # in or beside these two hosts, and cover nothing: their scrims
-    # (#settings-overlay, #tricks-overlay) are gone on purpose.
+    # (#settings-overlay, #tricks-overlay) are gone on purpose.  So is
+    # the one behind a phone's drawers (#sidebar-overlay): the chats
+    # and the task info are cards that fill the screen.
     "chat-panels",
     "composer-panels",
     "tab-status-bar",
@@ -116,7 +119,6 @@ CONTROL_IDS = [
     "hf-to-btn",
     "hf-tag",
     "history-list",
-    "sidebar-overlay",
     "tricks-panel",
     "tricks-panel-close",
     "tricks-list",
@@ -180,13 +182,13 @@ def test_chat_html_template_does_not_hardcode_codex_css() -> None:
 def test_main_css_and_remote_css_share_one_canvas() -> None:
     """The retired remote-only page background ``#0d0d0d`` is gone from
     both stylesheets: main.css and remote-codex.css now fall back to the
-    same ``#0b0b0b`` canvas, so the page looks the same with or without
+    same ``#0b0f14`` canvas, so the page looks the same with or without
     the remote restyle."""
-    canvas = r"--bg:\s*var\(--theme-editor-background,\s*#0b0b0b\)"
+    canvas = r"--bg:\s*var\(--theme-editor-background,\s*#0b0f14\)"
     for name in ("main.css", "remote-codex.css"):
         css = (MEDIA_DIR / name).read_text(encoding="utf-8")
         assert "#0d0d0d" not in css, f"{name} still carries the retired canvas"
-        assert re.search(canvas, css), f"{name} must fall back to the #0b0b0b canvas"
+        assert re.search(canvas, css), f"{name} must fall back to the #0b0f14 canvas"
 
 
 def _split_selector_list(header: str) -> list[str]:
@@ -272,11 +274,11 @@ def test_codex_page_palette() -> None:
     dark palette's values as fallbacks."""
     dark = _dark_palette_block()
     assert re.search(
-        r"--bg:\s*var\(--theme-editor-background,\s*#0b0b0b\)", dark
-    ), "page background must be editor.background (dark #0b0b0b)"
+        r"--bg:\s*var\(--theme-editor-background,\s*#0b0f14\)", dark
+    ), "page background must be editor.background (dark #0b0f14)"
     assert re.search(
-        r"--fg:\s*var\(--theme-editor-foreground,\s*#f0efec\)", dark
-    ), "primary text must be editor.foreground (dark #f0efec)"
+        r"--fg:\s*var\(--theme-editor-foreground,\s*#e7edf3\)", dark
+    ), "primary text must be editor.foreground (dark #e7edf3)"
 
 
 def _dark_palette_block() -> str:
@@ -293,7 +295,7 @@ def test_codex_composer_card() -> None:
     --shadow-sm; focus darkens the hairline instead of adding a glow."""
     dark = _dark_palette_block()
     assert re.search(
-        r"--surface2:\s*var\(--theme-input-background,\s*#1f1f1f\)", dark
+        r"--surface2:\s*var\(--theme-input-background,\s*#1a212b\)", dark
     ), "composer surface --surface2 must be input.background"
     assert re.search(
         r"--border-input:\s*var\(--theme-input-border,\s*#ffffff26\)", dark
@@ -331,16 +333,17 @@ def test_codex_composer_card() -> None:
 
 
 def test_codex_circular_composer_controls() -> None:
-    """Composer controls are 36px circles; send is a --send-bg circle
+    """Composer controls are circles, 28px for a mouse and 36px for a
+    finger (``body.remote-mobile``); send is a --send-bg circle
     in the theme's primary-button colours (button.background /
     button.foreground, reached through --primary-bg / --primary-fg)."""
     dark = _dark_palette_block()
     assert re.search(
-        r"--primary-bg:\s*var\(--theme-button-background,\s*#efefef\)", dark
-    ), "--primary-bg must be button.background (dark #efefef)"
+        r"--primary-bg:\s*var\(--theme-button-background,\s*#4d9fff\)", dark
+    ), "--primary-bg must be button.background (dark #4d9fff)"
     assert re.search(
-        r"--primary-fg:\s*var\(--theme-button-foreground,\s*#0b0b0b\)", dark
-    ), "--primary-fg must be button.foreground (dark #0b0b0b)"
+        r"--primary-fg:\s*var\(--theme-button-foreground,\s*#0b0f14\)", dark
+    ), "--primary-fg must be button.foreground (dark #0b0f14)"
     assert re.search(r"--send-bg:\s*var\(--primary-bg\);", dark), (
         "--send-bg must be the primary button fill"
     )
@@ -359,8 +362,16 @@ def test_codex_circular_composer_controls() -> None:
     main_css = inline_design_tokens((MEDIA_DIR / "main.css").read_text(encoding="utf-8"))
     main_send = re.search(r"(?m)^#send-btn,\n#input-drawer-btn \{([^}]*)\}", main_css)
     assert main_send and "border-radius: 50%" in main_send.group(1)
-    assert "width: 36px" in send and "height: 36px" in send, (
-        "36px circular send button size missing"
+    assert "width: 28px" in send and "height: 28px" in send, (
+        "28px circular send button size (a mouse's) missing"
+    )
+    # A finger's size is one rule for the buttons of the composer's row,
+    # Send among them.
+    touch = re.search(
+        r"body\.remote-chat\.remote-mobile :is\([^)]*#send-btn[^)]*\)\s*\{([^}]*)\}", css
+    )
+    assert touch and "width: 36px" in touch.group(1) and "height: 36px" in touch.group(1), (
+        "36px circular send button size (a finger's) missing"
     )
 
 
@@ -397,9 +408,9 @@ def test_codex_rounded_panels() -> None:
     assert "body.remote-chat #sidebar" in css
     assert "body.remote-chat #settings-panel" in css
     assert re.search(
-        r"--surface:\s*var\(--theme-sideBar-background,\s*#151515\)",
+        r"--surface:\s*var\(--theme-sideBar-background,\s*#121820\)",
         _dark_palette_block(),
-    ), "drawer surface must be sideBar.background (dark #151515)"
+    ), "drawer surface must be sideBar.background (dark #121820)"
 
 
 def test_no_decorative_color_tokens_in_codex_css() -> None:
@@ -443,10 +454,10 @@ def test_muted_label_color_tokens_present() -> None:
     for --faint."""
     dark = _dark_palette_block()
     assert re.search(
-        r"--dim:\s*var\(--theme-tab-inactiveForeground,\s*#9c9a92\)", dark
+        r"--dim:\s*var\(--theme-tab-inactiveForeground,\s*#93a1b0\)", dark
     )
     assert re.search(
-        r"--faint:\s*var\(--theme-input-placeholderForeground,\s*#898781\)",
+        r"--faint:\s*var\(--theme-input-placeholderForeground,\s*#8391a0\)",
         dark,
     )
 

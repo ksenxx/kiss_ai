@@ -8,20 +8,21 @@
 #   for pytest by name)
 """The phone's machine drop-down survives the daemon's reply to its own tap.
 
-A phone opens the native ``<select>`` picker on the ``focus`` a tap gives
-``#chat-machine``, and that focus asks the daemon for a fresh machine list
-(the drop-down's ``focus`` listener).  iOS dismisses a picker whose options
-are replaced under it (or keeps showing the old ones), so the reply must
-leave the ``<option>`` nodes alone when it changes nothing.  After a page
-refresh nothing is focused yet, so the first tap always goes through this
-path: that is the "no list of machines after I refresh the app" report.
+A tap on the machine's name, in the strip along the bottom of the window,
+opens the page's own list of machines (``media/searchSelect.js``: a search
+box and an entry for every ``<option>`` of ``#chat-machine``, which is
+never shown), and the list asks the daemon for a fresh machine list as it
+opens (``onMachineListOpen`` in main.js).  An open list is painted again
+when the options change under it, so the reply must leave the ``<option>``
+nodes alone when it changes nothing.  After a page refresh the first tap
+always goes through this path: that is the "no list of machines after I
+refresh the app" report.
 
 Real ``RemoteAccessServer`` + headless Chromium with a phone's viewport,
-touch screen and user agent; the tap is Playwright's touch tap.  Chromium
-reports its open picker through the ``:open`` pseudo-class, so the test
-sees the list open on the tap and still open after the reply; Chromium
-patches an open picker when the options change, iOS does not, so the
-iOS-relevant check is that the option nodes themselves are untouched.
+touch screen and user agent; the tap is Playwright's touch tap.  The test
+sees the list open on the tap, with the keyboard in its search box, and
+still open after the reply: the same machines, from option nodes that are
+untouched, in a list that was painted once.
 
 The drop-down also follows the registry while the page is open, with
 nobody touching it: a machine registered behind the daemon is listed, and
@@ -53,20 +54,28 @@ _IPHONE_UA = (
 )
 
 # Tags every option node, so a later look can tell a repaint (new nodes)
-# from an untouched list.
+# from an untouched list, and counts how often the list's entries are
+# painted from now on.
 _MARK_JS = """() => {
   const sel = document.getElementById('chat-machine');
   Array.from(sel.options).forEach(o => { o.__kept = true; });
+  window.__paints = 0;
+  new MutationObserver(() => { window.__paints += 1; }).observe(
+    document.getElementById('chat-machine-list'), {childList: true});
   return Array.from(sel.options).map(o => [o.value, o.textContent]);
 }"""
 _STATE_JS = """() => {
   const sel = document.getElementById('chat-machine');
+  const button = sel.parentNode.querySelector('.strip-select-btn');
+  const list = sel.parentNode.querySelector('.search-select');
   return {
     kept: Array.from(sel.options).every(o => o.__kept === true),
     options: Array.from(sel.options).map(o => [o.value, o.textContent]),
-    focused: document.activeElement === sel,
-    open: sel.matches(':open'),
-    visible: sel.getClientRects().length > 0,
+    entries: Array.from(list.querySelectorAll('.search-select-item'), e => e.textContent),
+    paints: window.__paints,
+    focused: document.activeElement === list.querySelector('.search-select-search'),
+    open: !list.hidden && button.getAttribute('aria-expanded') === 'true',
+    visible: list.getClientRects().length > 0,
     phone: document.body.classList.contains('remote-mobile') &&
       !document.body.classList.contains('remote-desktop'),
   };
@@ -122,7 +131,7 @@ def _wait_for_boot(page, received) -> None:
     )
 
 
-def test_a_tap_after_a_refresh_keeps_the_picker_s_options(browser, harness):
+def test_a_tap_after_a_refresh_keeps_the_list_s_entries(browser, harness):
     context, page, sent, received = _open_phone_page(browser, harness)
     try:
         _wait_for_boot(page, received)
@@ -135,27 +144,28 @@ def test_a_tap_after_a_refresh_keeps_the_picker_s_options(browser, harness):
         assert not page.evaluate(_STATE_JS)["open"], "closed before the tap"
         asked = _count(sent, "getMachines")
         answered = _count(received, "machines")
-        page.tap("#chat-machine")
+        page.tap("#chat-machine-wrap .strip-select-btn")
         _wait_for_count(page, sent, "getMachines", asked)
         opened = page.evaluate(_STATE_JS)
         assert opened["phone"], "the phone layout is on"
-        assert opened["focused"], "the tap focused the drop-down"
+        assert opened["focused"], "the tap put the keyboard in the list's search box"
         assert opened["open"], "the tap opened the list"
         _wait_for_count(page, received, "machines", answered)
         page.wait_for_timeout(300)
         state = page.evaluate(_STATE_JS)
         assert state["open"], "the list is still open after the reply"
-        assert state["visible"]
+        assert state["visible"] and state["focused"]
         assert state["options"] == before
+        assert state["entries"] == [text for _value, text in before]
         assert state["kept"], "the daemon's reply replaced the option nodes"
-        # A phone has no Escape key: tapping away blurs the drop-down, which
-        # closes its picker.  (Escape closes it on Linux Chromium but not on
-        # macOS Chromium, where the picker stays open.)
-        page.locator("#chat-machine").blur()
+        assert state["paints"] == 1, "the daemon's reply painted the open list again"
+        # A phone has no Escape key: a tap away from the list closes it.
+        page.tap("#output", position={"x": 20, "y": 20})
         page.wait_for_function(
-            "!document.getElementById('chat-machine').matches(':open')",
+            "document.querySelector('#chat-machine-wrap .search-select').hidden",
             timeout=5000,
         )
+        assert not page.evaluate(_STATE_JS)["open"]
     finally:
         context.close()
 
@@ -172,7 +182,7 @@ def test_the_drop_down_follows_the_registry_at_once(browser, harness):
     The registry is written behind the daemon, as a ``/machine add``
     task or the CLI writes it.  The machine does not answer: it is
     listed all the same, and marked so once its ping has failed.
-    Nothing focuses the drop-down and nothing reloads the page: the
+    Nothing opens the drop-down and nothing reloads the page: the
     list follows what the daemon pushes, well inside the 30 seconds of
     the page's own poll.
     """

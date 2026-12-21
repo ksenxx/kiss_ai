@@ -9,7 +9,8 @@
 // `isComposing` or with keyCode 229 (Safari sends only the latter); it
 // must neither submit nor cancel:
 // * the Explorer's inline Rename / New File box;
-// * a prompt toast ("Find in Folder...": Enter submits, Escape cancels).
+// * a question that asks for text in place ("Find in Folder...", in the
+//   folder's row: Enter submits, Escape cancels).
 // The Schedule row editor's case is in sidebarPanels.test.js, whose
 // coverage gate needs it.
 
@@ -56,19 +57,30 @@ async function main() {
 
   await test('an IME Enter or Escape neither submits nor cancels a prompt', () => {
     const {win, posted} = explorerPage();
-    h.runMenuItem(win, h.explorerRow(win, h.WD + '/dir'), 'Find in Folder...');
-    const toastEl = h.toast(win, 'find-in-folder');
-    assert.ok(toastEl, 'the prompt is open');
-    const input = h.toastInput(toastEl);
+    const dir = h.explorerRow(win, h.WD + '/dir');
+    h.runMenuItem(win, dir, 'Find in Folder...');
+    const asked = h.question(win, 'find-in-folder');
+    assert.ok(asked, 'the prompt is open');
+    assert.strictEqual(asked.parentNode, dir, "in the folder's row");
+    assert.strictEqual(
+      h.all(win, '.kiss-notification').length,
+      0,
+      'not in the notification area',
+    );
+    const input = h.questionInput(asked);
     input.value = 'けんさく';
     for (const ime of IME_FORMS) {
       h.key(win, input, 'Enter', ime);
       h.key(win, input, 'Escape', ime);
     }
     assert.strictEqual(fsActions(posted, 'findInFolder').length, 0);
-    assert.ok(toastEl.isConnected, 'the prompt is still open');
+    assert.ok(asked.isConnected, 'the prompt is still open');
+    assert.strictEqual(input.value, 'けんさく', 'with the text typed so far');
     h.key(win, input, 'Enter');
-    assert.strictEqual(fsActions(posted, 'findInFolder').length, 1);
+    const finds = fsActions(posted, 'findInFolder');
+    assert.strictEqual(finds.length, 1, 'a plain Enter submits');
+    assert.strictEqual(finds[0].query, 'けんさく');
+    assert.strictEqual(h.question(win, 'find-in-folder'), null);
     win.close();
   });
 

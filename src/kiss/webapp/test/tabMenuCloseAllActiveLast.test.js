@@ -11,7 +11,10 @@
 //   close, so it stays, idle or running, and a chat whose transcript
 //   the daemon deferred is not fetched;
 // * the content tab on screen is closed LAST, so no tab that is about
-//   to be closed anyway is brought on screen in between.
+//   to be closed anyway is brought on screen in between;
+// * the content pane's close button (the "x" at the pane's top right)
+//   does what "Close All" does, and the pane leaves the page with its
+//   tabs.
 'use strict';
 
 const assert = require('assert');
@@ -171,6 +174,34 @@ async function main() {
     );
     assertChatsUntouched(posted);
     win.close();
+  });
+
+  await test("the content pane's close button closes every content tab, the one on screen last, and no chat", () => {
+    const paneOpen = win =>
+      ['content-pane-open', 'content-tab-open'].some(cls =>
+        win.document.body.classList.contains(cls),
+      );
+    // Beside the chat (the split layout) and in the chat's place.
+    for (const page of [pageWithFiles(), fileScreen()]) {
+      const {win, posted, chats} = page;
+      const close = win.document.querySelector(
+        '#content-tab-bar > .content-pane-close',
+      );
+      assert.strictEqual(close.getAttribute('aria-label'), 'Close contents');
+      assert.strictEqual(close.dataset.tooltip, 'Close contents');
+      assert.strictEqual(
+        close.previousElementSibling.id,
+        'content-tab-list',
+        'it follows the tabs of the row',
+      );
+      assert.ok(paneOpen(win), 'precondition: the pane is on the page');
+      const shown = viewsShownDuring(win, () => harness.click(win, close));
+      assert.strictEqual(shown, 0, 'no file about to close came on screen');
+      assert.deepStrictEqual(harness.tabIds(win), chats);
+      assert.ok(!paneOpen(win), 'the pane left with its last tab');
+      assertChatsUntouched(posted);
+      win.close();
+    }
   });
 
   await test('Close Others from a file off screen brings that file on screen', () => {

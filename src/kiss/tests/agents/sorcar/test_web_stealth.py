@@ -346,7 +346,10 @@ class _Handler(BaseHTTPRequestHandler):
     ``/so-nocaptcha-done`` or opens the puzzle, and with ``back=N`` leads
     back to the page that led there on all but the *N*-th request;
     ``/links?to=P`` is a page with a link to *P* and a search form
-    submitting to *P*.
+    submitting to *P*.  ``/turnstile?post=1`` submits its form by POST
+    once ticked, as Cloudflare's challenge does, and a POST to
+    ``/turnstile-slow`` answers the content after 11.5 s, as
+    worldwide.espacenet.com's origin did on 19 Dec 2026.
     """
 
     challenge_hits: dict[str, int] = {}
@@ -456,14 +459,21 @@ class _Handler(BaseHTTPRequestHandler):
             # tells the page when its box is ticked; the page then loads
             # the content (``?then=`` another page), as the real challenge
             # reloads it.
-            then = parse_qs(urlparse(self.path).query).get("then", ["/turnstile-done"])[0]
+            query = parse_qs(urlparse(self.path).query)
+            then = query.get("then", ["/turnstile-done"])[0]
+            go = (
+                "document.forms[0].submit()"
+                if query.get("post") == ["1"]
+                else f"location.href = {json.dumps(then)}"
+            )
             headers["cf-mitigated"] = "challenge"
             body = (
                 "<title>Just a moment...</title><body><h2>Performing security "
                 "verification</h2><iframe src='https://challenges.cloudflare.com/"
                 "cdn-cgi/challenge-platform/turnstile/widget' style='width:300px;"
-                "height:65px;border:0'></iframe><script>addEventListener('message',"
-                f" e => {{ if (e.data === 'ticked') location.href = {json.dumps(then)}; }})"
+                f"height:65px;border:0'></iframe><form method='post' action='{then}'>"
+                "</form><script>addEventListener('message',"
+                f" e => {{ if (e.data === 'ticked') {go}; }})"
                 "</script></body>"
             )
         elif path == "/turnstile-done":
@@ -532,6 +542,17 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         for key, value in headers.items():
             self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
+        """Answer a challenge's form submission to ``/turnstile-slow`` after 11.5 s."""
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        time.sleep(11.5)
+        payload = b"<title>Real content</title><body><h1>Welcome</h1></body>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
@@ -1754,6 +1775,26 @@ def test_turnstile_checkbox_is_ticked_once(tool, server):
     elapsed = time.monotonic() - start
     assert tree.startswith("Page: Real content"), tree[:300]
     assert 5 <= elapsed < 2 * 12 + 10, elapsed
+
+
+def test_turnstile_verdict_posted_to_a_slow_origin_is_waited_for(tool, server):
+    """The content answering the challenge's POST more than 10 s later still loads.
+
+    Once its box is ticked, Cloudflare's challenge POSTs its form back to
+    the site.  worldwide.espacenet.com took 10-11 s to answer that POST on
+    19 Dec 2026, and the check for the challenge, a page read bounded at
+    10 s, waited on the document still to come: ``go_to_url`` answered
+    ``Error navigating to ...: Timeout 10000ms exceeded`` in 2 of 3 fresh
+    sessions instead of the page.
+    """
+    tool.go_to_url(f"{server}/inert")
+    tool._context.route("https://challenges.cloudflare.com/**", _serve_turnstile_widget)
+    try:
+        tree = tool.go_to_url(f"{server}/turnstile?post=1&then=/turnstile-slow")
+    finally:
+        tool._context.unroute("https://challenges.cloudflare.com/**")
+    assert tree.startswith("Page: Real content"), tree[:300]
+    assert "Note:" not in tree
 
 
 def test_turnstile_is_not_ticked_when_the_widget_shows_no_box(tool, server):

@@ -107,6 +107,28 @@ window instead (Chromium's process singleton opens the ``--app`` page
 in the running instance, which opens a new popup; the page opens none
 when the daemon tells it the popup is connected after all).
 
+Chrome 159 loses a window that the window server moves to another
+display by itself (its title bar dragged while another app was in
+front): Chromium's window drops AppKit's adjustment to the new screen
+(fixed in Chromium on 2026-12-04, commit 5da4a48926e3, after Chrome
+159 branched), and from then on the browser resizes and zooms the
+window from the position it had on the display it left: stretched
+across both displays, or back on the old one.  The window server
+still has the window where it is, so the popup asks the daemon for
+its position (:data:`APP_WINDOW_POSITION_API`,
+:func:`app_window_position`) and moves itself there
+(``media/appWindow.js``), which hands the window back to the browser.
+The browser fits a window a page places into the work area of the
+display it is on, so the popup moves to where it is as well when it
+is larger than its display (it came from a larger one), though only
+where each display has its own desktops
+(:func:`macos_separate_spaces`): elsewhere the user may have laid the
+window across two displays.
+A page may move its window to another display only with the browser's
+window-management permission, so ``kiss-app`` grants it to the
+daemon's pages in the app's profile before the browser starts
+(:func:`allow_window_management`).
+
 ``kiss-app`` waits for the daemon's URL file (:func:`wait_for_url`)
 but not for the daemon: the file outlives a reboot, and macOS
 relaunches the app at login a minute before the daemon's LaunchAgent
@@ -567,23 +589,87 @@ def disable_profile_picker(profile_dir: Path) -> bool:
         atomic_write_text(
             path,
             json.dumps(state),
-            guard=functools.partial(_refuse_taken_profile, profile_dir, read),
+            guard=functools.partial(_refuse_taken_profile, profile_dir, path, read),
         )
     except (OSError, ValueError):
         return False
     return True
 
 
-def _refuse_taken_profile(profile_dir: Path, read: bytes) -> None:
-    """Raise ``OSError`` when a browser has *profile_dir* or its ``Local State`` is not *read*.
+def allow_window_management(profile_dir: Path, slug: str, url: str) -> bool:
+    """Let the pages of *url*'s site move their windows to any display, in the app's profile.
 
-    The guard of :func:`disable_profile_picker`'s write: called with the
-    new file staged, it leaves the file a browser reads or wrote alone.
+    The profile is *slug* in the user-data directory *profile_dir*.
+    Chromium's window-management permission is what a page must hold
+    for ``window.moveTo`` to leave the display the browser takes its
+    window to be on, which the popup needs to get back a window the
+    browser lost (see the module doc); a page without it has to ask
+    the user.  The grant is an exception for the site in the profile's
+    ``Preferences``, under the permission's first name
+    (``window_placement``).  It is written as
+    :func:`disable_profile_picker` writes its setting: for the next
+    browser, under the caller's launch lock and the same guard.  A
+    profile that never ran gets a ``Preferences`` that holds nothing
+    else, which the browser completes.  A file that is no JSON object,
+    holds something else where the exceptions go or cannot be replaced
+    (the new file is renamed into place, as the browser's own is) is
+    left alone, as is everything for a *url* that names no web site
+    (``http`` or ``https``, a host name of ASCII letters, digits, dots
+    and hyphens or an IP address, a port other than 0): the popup then
+    leaves its window alone.  Whether the file was written.
     """
-    if (
-        profile_browser_pid(profile_dir) is not None
-        or read_bytes_waiting_for_writer(profile_dir / "Local State", regular_only=True) != read
-    ):
+    try:
+        site = urllib.parse.urlsplit(url)
+        default = {"http": 80, "https": 443}[site.scheme]
+        port = default if site.port is None else site.port
+    except (ValueError, KeyError):  # no URL, no web scheme, a port that is no number
+        return False
+    host = site.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    if not port or not re.fullmatch(r"[a-z0-9.-]+|\[[0-9a-f:.]+\]", host):
+        return False
+    pattern = f"{site.scheme}://{host}:{port},*"
+    path = profile_dir / slug / "Preferences"
+    try:
+        read = _profile_file(path)
+        prefs: object = {} if read is None else json.loads(read)
+        settings = prefs
+        for key in ("profile", "content_settings", "exceptions", "window_placement"):
+            settings = settings.setdefault(key, {}) if isinstance(settings, dict) else None
+        if not isinstance(settings, dict):
+            return False
+        granted = settings.get(pattern)
+        if isinstance(granted, dict) and granted.get("setting") == 1:
+            return False
+        settings[pattern] = {"setting": 1}
+        atomic_write_text(
+            path,
+            json.dumps(prefs),
+            guard=functools.partial(_refuse_taken_profile, profile_dir, path, read),
+        )
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _profile_file(path: Path) -> bytes | None:
+    """Return what the browser's file *path* holds, None when there is no such file."""
+    try:
+        return read_bytes_waiting_for_writer(path, regular_only=True)
+    except FileNotFoundError:
+        return None
+
+
+def _refuse_taken_profile(profile_dir: Path, path: Path, read: bytes | None) -> None:
+    """Raise ``OSError`` when a browser has *profile_dir* or its file *path* is not *read*.
+
+    The guard of the writes of :func:`disable_profile_picker` and
+    :func:`allow_window_management`: called with the new file staged, it
+    leaves the file a browser reads or wrote alone.  *read* is what the
+    file held, None when there was none.
+    """
+    if profile_browser_pid(profile_dir) is not None or _profile_file(path) != read:
         raise OSError(errno.EBUSY, "a browser has the profile", str(profile_dir))
 
 
@@ -592,14 +678,15 @@ PROFILE_LOCK_SECS = 10.0
 
 
 def prepare_profile(
-    profile_dir: Path, foreground: bool, timeout: float = PROFILE_LOCK_SECS
+    profile_dir: Path, foreground: bool, timeout: float = PROFILE_LOCK_SECS, url: str = ""
 ) -> int | None:
     """Prepare *profile_dir* for the browser about to start; return its launch lock's descriptor.
 
     One launch at a time prepares the directory
-    (:func:`disable_profile_picker`) and starts its browser, under an
-    exclusive lock on a file next to the directory: a browser another
-    launch started between this one's last look at ``Local State`` and
+    (:func:`disable_profile_picker`, and :func:`allow_window_management`
+    for the daemon at *url* when one is named) and starts its browser,
+    under an exclusive lock on a file next to the directory: a browser
+    another launch started between this one's last look at a file and
     its write had its own copy of the file replaced.  The caller keeps
     the descriptor open until its browser has the directory: until
     :func:`launch` has returned (the browser's first seconds are over),
@@ -621,6 +708,8 @@ def prepare_profile(
     while profile_browser_pid(profile_dir) is None:
         if lock_exclusive(lock, blocking=False):
             disable_profile_picker(profile_dir)
+            if url:
+                allow_window_management(profile_dir, brand_slug(), url)
             os.set_inheritable(lock, foreground)
             return lock
         if time.monotonic() >= deadline:
@@ -1217,8 +1306,48 @@ def macos_windows(
         return None
 
 
+_SEPARATE_SPACES_JXA = """
+ObjC.import('AppKit');
+function run(argv) {
+  $.NSApplication.sharedApplication;
+  return String($.NSScreen.screensHaveSeparateSpaces);
+}
+"""
+
+_separate_spaces: bool | None = None
+"""What :func:`macos_separate_spaces` was told, None until AppKit has answered."""
+
+
+def macos_separate_spaces() -> bool:
+    """Whether each display has its own desktops, so that no window lies across two displays.
+
+    macOS' "Displays have separate Spaces", on unless the user turned
+    it off: a window larger than its display is then cut off at the
+    display's edge, where without it the user may have laid the window
+    across two displays.  AppKit tells (JXA; the setting reads as off
+    in a process that is not yet an application of the window server).
+    The answer is kept: macOS applies a change of the setting at the
+    next login, which starts the daemon anew.  False until AppKit has
+    answered: when ``osascript`` fails, does not answer within
+    :data:`PROBE_TIMEOUT_SECS` or answers anything else, it is asked
+    again the next time.
+    """
+    global _separate_spaces
+    if _separate_spaces is None:
+        result = _probe(
+            ["osascript", "-l", "JavaScript", "-e", _SEPARATE_SPACES_JXA], PROBE_TIMEOUT_SECS
+        )
+        told = result.stdout.strip() if result is not None and result.returncode == 0 else ""
+        if told in ("true", "false"):
+            _separate_spaces = told == "true"
+    return bool(_separate_spaces)
+
+
 APP_WINDOW_API = "/api/app-window"
 """The daemon route that tells ``kiss-app`` whether the popup window is open."""
+
+APP_WINDOW_POSITION_API = "/api/app-window-position"
+"""The daemon route that tells the popup where the window server has its window."""
 
 APP_WINDOW_WS_QUERY = "appWindow=1"
 """The query of the popup's WebSocket URL (``/ws?appWindow=1``), which marks it as the popup."""
@@ -1463,6 +1592,51 @@ def find_app_window(pid: int, bounds: tuple[int, int, int, int]) -> int | None:
         if all(abs(edge - named) <= 1 for edge, named in zip(at, bounds))
     ]
     return found[0] if len(found) == 1 else None
+
+
+def app_window_position(bounds: tuple[int, int, int, int]) -> tuple[int, int] | None:
+    """Return where the window server has the popup whose page reads *bounds*, or None.
+
+    The window's left and top in screen points: where the popup moves
+    itself when the browser has lost its window (see the module doc).
+    The browser still has the window's size, so the popup is the
+    window of the browser that runs the app (:func:`app_browser_pid`)
+    that is on screen with the size the page reads, each edge within a
+    point.  When such a window is where the page reads it, the browser
+    has not lost it, and the page's own left and top are returned.
+    None when no window has the size (the popup is minimized or on
+    another desktop, or Mission Control shows it scaled), when several
+    have it and none is where the page reads it (the popup is not told
+    from the others), when no browser runs the app and when the window
+    server cannot be asked (:func:`macos_windows`; it is macOS').
+    """
+    pid = app_browser_pid()
+    windows = (macos_windows(pid) if pid is not None else None) or {}
+    left, top, width, height = bounds
+    places = [
+        (at[0], at[1])
+        for at in windows.values()
+        if at[4] and abs(at[2] - width) <= 1 and abs(at[3] - height) <= 1
+    ]
+    if any(abs(x - left) <= 1 and abs(y - top) <= 1 for x, y in places):
+        return left, top
+    return places[0] if len(places) == 1 else None
+
+
+def app_window_position_answer(query: str) -> dict[str, object]:
+    """Return what the daemon serves at :data:`APP_WINDOW_POSITION_API` for a request's *query*.
+
+    ``bounds=<left>,<top>,<width>,<height>`` names the bounds the
+    popup's page reads (:func:`app_window_bounds`).  ``position`` is
+    the window's left and top on the window server
+    (:func:`app_window_position`), None when they cannot be told or
+    the query names no bounds.  ``fit`` is whether the popup is to
+    have a window that is larger than its display fitted into it
+    (:func:`macos_separate_spaces`), False without a position.
+    """
+    bounds = app_window_bounds(query)
+    position = app_window_position(bounds) if bounds is not None else None
+    return {"position": position, "fit": position is not None and macos_separate_spaces()}
 
 
 def quit_closed_window(bundle: Path, armed: int | None = None, pid: int | None = None) -> bool:
@@ -2293,7 +2467,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     # For the browser about to start, which is started under the profile's
     # launch lock: nothing is written under one that runs or starts.
-    profile_lock = prepare_profile(profile_dir, args.foreground) if macos else None
+    profile_lock = (
+        prepare_profile(profile_dir, args.foreground, url=daemon_url) if macos else None
+    )
     log = machine_home() / "kiss-app.log"
     try:
         # macOS starts the clone under its bundle's lock; None: nothing started, the reason printed.

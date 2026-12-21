@@ -172,7 +172,7 @@ def start_remote_daemon(
     home: Path, *, password: str = "", seed: list[dict[str, Any]] | None = None,
     certfile: Path | None = None, keyfile: Path | None = None, timeout: float = 60.0,
     config: dict[str, Any] | None = None, port: int = 0, host: str = "127.0.0.1",
-    env: dict[str, str] | None = None,
+    env: dict[str, str] | None = None, scheduler: bool = True,
 ) -> RemoteDaemon:
     """Start a daemon under *home* on an OS-picked port and wait until it is bound.
 
@@ -202,6 +202,11 @@ def start_remote_daemon(
             daemon where an earlier one listened).
         host: The address to bind (``0.0.0.0`` makes the daemon
             reachable at the host's LAN address, as a non-loopback peer).
+        scheduler: Whether the child runs the cron scheduler, as an
+            installed daemon does: it seeds the default jobs of every
+            installation, which start a run of their own on the hour
+            (``cron_agent.DEFAULT_JOBS``).  ``False`` for a test that
+            counts what its daemon ran.
 
     Returns:
         The running daemon's handle.
@@ -239,6 +244,8 @@ def start_remote_daemon(
     ]
     if certfile is not None and keyfile is not None:
         cmd += ["--certfile", str(certfile), "--keyfile", str(keyfile)]
+    if not scheduler:
+        cmd.append("--no-scheduler")
     # The child's stderr is kept in its home: a child that dies names the reason there.
     with (home / _STDERR_FILE).open("w", encoding="utf-8") as stderr:
         process = subprocess.Popen(
@@ -353,6 +360,7 @@ def main() -> None:
     parser.add_argument("--config", default="{}")
     parser.add_argument("--certfile", default=None)
     parser.add_argument("--keyfile", default=None)
+    parser.add_argument("--no-scheduler", action="store_true")
     args = parser.parse_args()
 
     from kiss.agents.sorcar import persistence as th
@@ -411,6 +419,7 @@ def main() -> None:
         host=args.host, port=args.port, certfile=args.certfile, keyfile=args.keyfile,
         url_file=home / "remote-url.json",
         local_endpoint_file=home / local_endpoint.LOCAL_ENDPOINT_FILE,
+        scheduler=not args.no_scheduler,
     )
     server.start()
 

@@ -14,9 +14,12 @@ The fix:
   - ``renderAdjacentTask`` now saves/restores ``statusSteps`` (alongside
     ``statusTokens`` and ``statusBudget``) and captures the adjacent
     task's replayed metrics into ``container.dataset.metricTokens/Budget/Steps``.
-  - ``updateVisibleTask`` now reads those ``dataset`` attributes and
-    updates the header when the user scrolls to an adjacent task, and
-    restores ``currentTaskMetrics`` when scrolling back to the main task.
+  - Each adjacent task has a Task Info line of its own in the chat, whose
+    rows are written from those ``dataset`` attributes when the line first
+    opens (``neighbourInfoList``); the rows of the tab's own line say the
+    tab's own task wherever the reader is.  The page's suite
+    ``src/kiss/webapp/test/chatLines.test.js`` ("another task of the thread
+    has a Task Info line of its own") drives that in the page.
   - ``replayTaskEvents`` and ``processOutputEvent`` snapshot the current
     task's metrics into ``currentTaskMetrics`` so they can be restored.
   - ``clearUsageMetrics`` resets ``currentTaskMetrics``.
@@ -115,61 +118,6 @@ class TestAdjacentScrollMetrics(unittest.TestCase):
                 "the adjacent-task replay does not set "
                 f"container.dataset.{attr}",
             )
-
-
-    def test_update_visible_task_updates_metrics(self) -> None:
-        """updateVisibleTask must update statusTokens, statusBudget, and
-        statusSteps from the visible adjacent container's dataset, and
-        restore ``currentTaskMetrics`` when the reader is back on the
-        main task.  The restore lives in ``showLiveMetrics`` (the header
-        paints the tab's own metrics from the same place whether the
-        reader scrolled back or a live event arrived); follow that
-        delegation as ``_render_adjacent_replay_body`` does."""
-        body = self._function_body("updateVisibleTask")
-        for attr in ("metricTokens", "metricBudget", "metricSteps"):
-            self.assertIn(
-                f"dataset.{attr}",
-                body,
-                f"updateVisibleTask does not read dataset.{attr}",
-            )
-        restore = body if "currentTaskMetrics" in body else "".join(
-            self._function_body(helper, required=False)
-            for helper in re.findall(r"\b(\w+)\s*\(", body)
-        )
-        self.assertIn(
-            "currentTaskMetrics",
-            restore,
-            "updateVisibleTask does not restore currentTaskMetrics",
-        )
-
-
-    def test_update_visible_task_captures_visible_container(self) -> None:
-        """updateVisibleTask must capture a reference to the visible
-        adjacent-task container (not just the task name) so it can
-        read per-task dataset attributes."""
-        m = re.search(
-            r"function updateVisibleTask\b[^{]*\{(.*?)^\s{2}\}",
-            self.src,
-            re.DOTALL | re.MULTILINE,
-        )
-        self.assertIsNotNone(m, "Could not find updateVisibleTask body")
-        assert m is not None
-        body = m.group(1)
-        # The container reference is captured via the regionNeighbour()
-        # helper (formerly an inline `visibleContainer` lookup) and its
-        # dataset is what the metric reads below depend on.
-        self.assertIn(
-            "regionNeighbour(",
-            body,
-            "updateVisibleTask does not capture the visible adjacent-task "
-            "container via regionNeighbour()",
-        )
-        self.assertRegex(
-            body,
-            r"(const|let|var)\s+\w+\s*=\s*regionNeighbour\(",
-            "updateVisibleTask must store the container reference so it "
-            "can read per-task dataset attributes",
-        )
 
 
     def test_replay_task_events_snapshots_metrics(self) -> None:

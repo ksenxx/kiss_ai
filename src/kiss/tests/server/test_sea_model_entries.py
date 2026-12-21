@@ -238,6 +238,7 @@ class SeaModelHarness(DaemonRunApiHarness):
         KISSAgent.run = stub_run  # type: ignore[assignment,method-assign]
 
     def _run(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        """Run *prompt*: what the LLM was handed, plus ``settings``, its ``task_settings``."""
         runs: list[dict[str, Any]] = []
         self._record_runs(runs)
         result = sorcar.run(
@@ -246,7 +247,7 @@ class SeaModelHarness(DaemonRunApiHarness):
         )
         assert result.success is True, result
         assert len(runs) == 1, runs
-        return runs[0]
+        return runs[0] | {"settings": result.settings}
 
     def _models_event(self) -> dict[str, Any]:
         events: list[dict[str, Any]] = []
@@ -377,10 +378,16 @@ class SeaModelEntriesTest(SeaModelHarness):
         assert event["models"][0]["name"] == AUTOROUTER
 
     def test_autorouter_model_runs_the_task_through_the_autorouter_sea(self) -> None:
-        """The wire ``model`` field ``autorouter`` becomes an autorouter SEA run."""
+        """The wire ``model`` field ``autorouter`` becomes an autorouter SEA run.
+
+        The task's record names both: ``router`` the entry it was submitted to
+        (what the Task Info line shows as its model), ``model`` the model it ran on.
+        """
         run = self._run("say hello", model=AUTOROUTER)
         assert run["model_name"] == autorouter_sea.ROUTER_MODEL
         assert run["model_name"] in MODEL_INFO
+        assert run["settings"]["router"] == run["settings"]["sea"] == AUTOROUTER
+        assert run["settings"]["model"] == autorouter_sea.ROUTER_MODEL
         assert run["system_prompt"].startswith("<identity>"), run["system_prompt"][:200]
         assert AUTOROUTER_MARKER in run["system_prompt"]
         assert BESTROUTER_MARKER not in run["system_prompt"]
@@ -415,6 +422,7 @@ class SeaModelEntriesTest(SeaModelHarness):
         run = self._run("say hello")
         assert run["model_name"] == bestrouter_sea.SIMPLE_MODEL
         assert BESTROUTER_MARKER in run["system_prompt"]
+        assert run["settings"]["router"] == BESTROUTER
 
     def test_user_sea_without_model_setting_runs_on_the_default_model(self) -> None:
         """A registered SEA whose settings name no ``model`` runs on the default model."""
@@ -501,6 +509,7 @@ class Sea(BaseSea):
         run = self._run("say hello", model="gpt-6-astra", sea_path=str(sea))
         assert run["model_name"] == bestrouter_sea.SIMPLE_MODEL
         assert "PICKS BESTROUTER" in run["system_prompt"]
+        assert run["settings"]["router"] == BESTROUTER
         # The same name under the bestrouter tab: the picker's model, once.
         run = self._run("say hello", model=BESTROUTER, sea_path=str(sea))
         assert run["model_name"] == bestrouter_sea.SIMPLE_MODEL
@@ -590,6 +599,8 @@ class Sea(BaseSea):
         run = self._run("/sh echo hi", model=BESTROUTER)
         assert run["model_name"] == bestrouter_sea.SIMPLE_MODEL
         assert BESTROUTER_MARKER not in run["system_prompt"]
+        # The record names the router under the command's own SEA.
+        assert (run["settings"]["router"], run["settings"]["sea"]) == (BESTROUTER, "sh")
         assert run["prompt"] == "# Task\necho hi", run["prompt"]
         assert run["system_prompt"].startswith(sh_sea.SYSTEM_PROMPT), run["system_prompt"]
         assert run["tool_names"] == ["Bash", "finish"], run["tool_names"]
@@ -601,6 +612,7 @@ class Sea(BaseSea):
         assert run["model_name"] == model
         assert AUTOROUTER_MARKER not in run["system_prompt"]
         assert BESTROUTER_MARKER not in run["system_prompt"]
+        assert run["settings"]["model"] == model and "router" not in run["settings"]
 
     def test_picked_sea_hook_runs_once_with_the_work_dir_and_never_fails_the_run(self) -> None:
         """``on_picked_as_model(work_dir)`` fires once per picked run; a raising hook is logged.

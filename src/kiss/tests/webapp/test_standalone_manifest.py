@@ -91,10 +91,11 @@ def test_page_links_brand_icons_and_the_manifest() -> None:
     assert f'<link rel="apple-touch-icon" href="{_media_url("kiss-icon.png")}">' in head
     # An iPhone's Home Screen names the app by its short name.
     assert '<meta name="apple-mobile-web-app-title" content="Sorcar">' in head
-    # The page's title row starts with the app's icon.
-    header = html[html.index('<div id="chat-header">') :]
-    assert header.split("\n")[2].strip() == (
-        f'<img id="chat-header-icon" src="{_media_url("kiss-icon.png")}" alt="" aria-hidden="true">'
+    # The strip along the bottom of the page starts with the app's icon.
+    strip = html[html.index('<div id="bottom-strip">') :]
+    icon = _media_url("kiss-icon.png")
+    assert strip.split("\n")[2].strip() == (
+        f'<img id="bottom-strip-icon" src="{icon}" alt="" aria-hidden="true">'
     )
     assert '<link rel="manifest" href="/manifest.webmanifest">' in head
     # The icons are part of the offline app shell the service worker precaches.

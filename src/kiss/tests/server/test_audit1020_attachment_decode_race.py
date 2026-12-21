@@ -289,7 +289,9 @@ def test_pending_attachments_shape_check() -> None:
     assert pending is not None and len(pending) == 1
     att = pending[0]
     assert isinstance(att, PendingAttachment)
-    assert att.__dict__ == {"_raw": _wire(_PDF)}
+    # Nothing is decoded yet: the entry as it came, and where the file
+    # was dragged from (nowhere here), which is no part of its bytes.
+    assert att.__dict__ == {"_raw": _wire(_PDF), "path": ""}
     assert att.data == _PDF
     assert att.mime_type == "application/pdf"
     assert att.to_data_url() == Attachment(_PDF, "application/pdf").to_data_url()

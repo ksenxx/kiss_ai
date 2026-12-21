@@ -6,12 +6,12 @@
 // Fake-daemon answers of the showcase's panels area: the global
 // sections of the right sidebar (Schedule, Skills · Extensions ·
 // Plugins, Connectors, Spend, Recommendations) and the machines that
-// the chat header's drop-down lists.
+// the bottom strip's drop-down lists.
 //
 // The rows are data_panels.py's.  A reply repeats of its command what
 // the real daemon repeats (src/kiss/server/sorcar.py).
 //
-// The sections show the machine the chat header names, and in the
+// The sections show the machine the bottom strip names, and in the
 // showcase that is always Maya's laptop, which serves the page: the
 // rows are the laptop's, and no command here carries `machine`.
 (function () {
@@ -67,7 +67,7 @@
   // getMachines -> machines.  src/kiss/server/sorcar.py: get_machines
   // (_machines_event: the generation is repeated only when the command
   // carried one), rows of sidebar_panels.py: machines_report; main.js:
-  // noteMachines, which fills the chat header's drop-down.
+  // noteMachines, which fills the bottom strip's drop-down.
   function getMachines(command) {
     const event = {
       type: 'machines',

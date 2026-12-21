@@ -275,7 +275,8 @@
   // sign-in step, a tunnel switched, signed in at its server again or
   // signed out, the sign-in that waits there abandoned (one another
   // surface started since),
-  // a paid transcription or forced task update, a file or model usage
+  // a paid transcription, forced task update or model call of KISS
+  // Office, a file or model usage
   // count, a click on a suggestion (its recorded time would move past
   // the task the user started from it)), take back
   // the folder or the model another surface picked for the chat since,
@@ -331,6 +332,8 @@
     'browserNavigate',
     'browserInput',
     'officeOpen',
+    'officeAi',
+    'connectOpen',
     'terminalInput',
     'fsAction',
     'serverReset',
@@ -573,6 +576,7 @@
     } catch (_e) {}
   }
 
+  // @@singularity:probe-socket@@
   // Offline app shell: the service worker served at ``/sw.js`` (see
   // ``_build_service_worker``) caches this page and its ``/media``
   // assets, so the app still opens — and stays on screen — when the
@@ -756,6 +760,22 @@
   // admitted without a password and keeps this empty: its frames go
   // out bare.
   let _sessionPassword = '';
+
+  // The sign-in the server knows this page by, as far as it has said:
+  // at load what the browser holds (the first ``auth`` frame carries
+  // it), from ``auth_ok`` on the password of the frame the server
+  // accepted ('' on a page it lets in without one), and null once it
+  // says that nobody is signed in: it refused the frame
+  // (``auth_required``) or ended the session (``auth_failed``).  A
+  // socket that drops leaves it as it is: the server judges the
+  // reconnect.  It is never read back from localStorage, where
+  // another tab of the browser may have stored another sign-in since.
+  // main.js tells one sign-in's Chats list from the next one's by it
+  // (``signedInWith``).
+  let _signedInWith = '';
+  try {
+    _signedInWith = localStorage.getItem(_PASSWORD_KEY) || '';
+  } catch (_e) {}
 
   /** Send the JSON text *data* of one frame with the session password added. */
   function _sendFrame(data) {
@@ -1066,6 +1086,13 @@
           sessionStorage.setItem('sorcar-state', JSON.stringify(s));
         } catch (_e) {}
       },
+      // The sign-in the server knows this page by: a password or a
+      // session token, '' when it asks for none, null when nobody is
+      // signed in (``_signedInWith``).
+      signedInWith: function () {
+        return _signedInWith;
+      },
+      // @@singularity:probe@@
     };
   };
 
@@ -1239,6 +1266,7 @@
 
     _ws.onmessage = function (event) {
       _lastFrameAt = Date.now();
+      // @@singularity:probe-frame@@
       const text = _joinPart(event.data);
       if (text === null) return;
       const msg = JSON.parse(text);
@@ -1282,6 +1310,7 @@
         // would repaint the whole app on every blip.
         _hadAuthThenClosed = false;
         _authenticated = true;
+        _signedInWith = _sessionPassword;
         _stableTimer = setTimeout(() => {
           _stableTimer = null;
           _reconnectAttempt = 0;
@@ -1371,6 +1400,7 @@
         // Stored password (if any) was rejected; drop it so a refresh
         // re-prompts instead of silently retrying the bad value.
         _forgetStoredPassword();
+        _signedInWith = null;
         // @@singularity:visitor-sign-in-buttons@@
         // Reveal ``#app`` so the auth modal (which lives INSIDE #app
         // in the chat.html template — see the ``AUTH_MODAL`` template
@@ -1428,6 +1458,7 @@
         _forgetStoredPassword();
         _authPassword = '';
         _sessionPassword = '';
+        _signedInWith = null;
         // A session the server ended for another reason: the text says
         // which, and the dialog of the reconnect shows it.
         _shutOutNote = msg.text === 'Wrong password.' ? '' : msg.text;

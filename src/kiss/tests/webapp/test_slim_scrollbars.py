@@ -381,7 +381,7 @@ def test_remote_light_theme_thumb_follows_the_light_foreground(_page) -> None:
         page.evaluate("() => document.body.classList.remove('light-theme')")
     bg, thumb = rest[0], rest[2]
     assert _luma(bg) > 200, rest
-    # A 20% mix of the light theme's #0b0b0b foreground into the sidebar
-    # background (#f5f5f3) sits 47 luma below it; a thumb still mixed
-    # from the dark foreground (#f0efec) would come within 2.
+    # A 20% mix of the light theme's #0b0f14 foreground into the sidebar
+    # background (#f1f5f9) sits 47 luma below it; a thumb still mixed
+    # from the dark foreground (#e7edf3) would come within 2.
     assert _luma(bg) - _luma(thumb) > 25, rest

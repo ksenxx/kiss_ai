@@ -54,6 +54,7 @@ const {
   stubClipboard,
   fakeIntervals,
   pickMachine,
+  stripButton,
   ofType,
   withTeardown,
 } = require('./simplify2_harness');
@@ -86,12 +87,14 @@ const test = withTeardown(runTest, closeWindows);
  * an array that boots the page on the real transport
  * (media/transport.js) over a fake WebSocket and collects its sockets.
  * `logos` (default true): false leaves media/connectorLogos.js out, as
- * when the browser could not fetch it.
+ * when the browser could not fetch it.  `lists`: the drop-downs of the
+ * bottom strip have their lists (media/searchSelect.js), which a press
+ * on a drop-down's button opens.
  */
 function makePage(opts) {
   // `pane`: the page has a place for the Machines pane
   // (#meta-machines-pane), and, when 'mounted', the pane's script.
-  const {desktop = true, sockets, logos = true, pane} = opts || {};
+  const {desktop = true, sockets, logos = true, pane, lists} = opts || {};
   let intervals;
   let tick;
   // jsdom has no ResizeObserver: record the observers so a test can
@@ -102,7 +105,10 @@ function makePage(opts) {
     extraScripts: (logos
       ? ['marked.min.js', 'connectorLogos.js']
       : ['marked.min.js']
-    ).concat(pane === 'mounted' ? ['machinesPane.js'] : []),
+    ).concat(
+      pane === 'mounted' ? ['machinesPane.js'] : [],
+      lists ? ['searchSelect.js'] : [],
+    ),
     sourceUrl: 'sidebarpanels-main.js',
     beforeScripts(win) {
       if (pane) {
@@ -261,6 +267,24 @@ function pressEscape(win) {
 /** The Connectors status line's text. */
 function appsStatus(win) {
   return el(win, 'meta-apps-status').textContent;
+}
+
+/** The apps whose tiles are on show in the Connectors grid, in order. */
+function shownApps(win) {
+  return appTiles(win)
+    .filter(tile => !tile.hidden)
+    .map(tile => tile.dataset.app);
+}
+
+/**
+ * Type *text* into the Connectors search box, in place of what it
+ * holds; the apps then on show (shownApps).
+ */
+function searchApps(win, text) {
+  const box = el(win, 'meta-apps-query');
+  box.value = text;
+  box.dispatchEvent(new win.Event('input', {bubbles: true}));
+  return shownApps(win);
 }
 
 /**
@@ -590,7 +614,7 @@ async function main() {
     eq(posted, [], 'a hidden page does not poll');
   });
 
-  await test('the empty Schedule shows a hint; rows show badges, runs and tooltips', () => {
+  await test('the empty Schedule shows a hint; a row shows its name, its badge, its fold and menu buttons and the last run', () => {
     const {win} = makePage();
     send(win, {type: 'cronJobs', jobs: []});
     // A job is scheduled by asking for it in the chat: the header has
@@ -623,7 +647,13 @@ async function main() {
     send(win, {
       type: 'cronJobs',
       jobs: [
-        job({id: 'a', name: 'Digest', nextRunAt: times.a, lastStatus: 'ok'}),
+        job({
+          id: 'a',
+          name: 'Digest',
+          nextRunAt: times.a,
+          lastStatus: 'ok',
+          lastEndedAt: times.f,
+        }),
         job({
           id: 'b',
           name: 'Backup',
@@ -631,49 +661,187 @@ async function main() {
           what: 'rsync -a src dst',
           running: true,
           nextRunAt: times.b,
+          lastStatus: 'error',
         }),
-        job({id: 'c', name: 'Weekly', nextRunAt: times.c}),
+        job({id: 'c', name: 'Weekly', nextRunAt: times.c, lastStatus: 'silent'}),
         job({id: 'd', name: 'Soon', nextRunAt: times.d}),
-        job({id: 'e', name: 'No next run'}),
-        job({id: 'f', name: 'Old', enabled: false, lastRunAt: times.f}),
-        job({id: 'g', name: 'Never ran', enabled: false}),
+        job({id: 'e', name: 'No next run', lastStatus: 'missed'}),
+        job({
+          id: 'f',
+          name: 'Old',
+          enabled: false,
+          nextRunAt: times.a,
+          lastStatus: 'skipped',
+        }),
       ],
     });
     assert.strictEqual(el(win, 'meta-schedule-status').textContent, '');
     const rows = Array.from(el(win, 'meta-schedule-list').children);
-    // A row's second line: its next (or, paused, last) run alone, never
-    // the job's schedule; null for a row that has no such line.
-    const sub = r => {
-      const line = r.querySelector('.sidebar-panel-sub');
-      return line ? line.textContent : null;
-    };
     const badge = r => {
       const b = r.querySelector('.sidebar-panel-badge');
       return b ? b.textContent : '';
     };
-    assert.strictEqual(rows.length, 7);
+    assert.strictEqual(rows.length, 6);
     assert.strictEqual(
       rows[0].querySelector('.sidebar-panel-name').textContent,
       'Digest',
     );
-    assert.strictEqual(sub(rows[0]), `next ${runTime(times.a)} (in 5m)`);
-    assert.strictEqual(rows[0].dataset.tooltip, 'do it\n\nLast run: ok');
+    // The name line: the name, a badge, the fold button and the "…"
+    // button; the job's buttons are in the menu the "…" button opens.
+    eq(rowButtonLabels(rows[0]), ['Details', 'Job actions']);
+    assert.ok(
+      rows[0].querySelector(
+        '.sidebar-panel-row-top > .sidebar-item-more + .sidebar-item-actions',
+      ),
+      'the menu follows its button',
+    );
+    assert.strictEqual(badge(rows[0]), '');
+    assert.strictEqual(badge(rows[1]), 'running');
+    assert.ok(rows[5].classList.contains('paused'));
+    assert.strictEqual(badge(rows[5]), 'paused');
+    // A row is folded at first: its details are hidden and its tooltip
+    // is the job's prompt, or its command after "$ ".
+    for (const r of rows) {
+      assert.ok(r.querySelector('.sched-details').hidden, 'folded at first');
+      assert.strictEqual(
+        r.querySelector('.sched-fold').getAttribute('aria-expanded'),
+        'false',
+      );
+    }
+    assert.strictEqual(rows[0].dataset.tooltip, 'do it');
+    assert.strictEqual(rows[1].dataset.tooltip, '$ rsync -a src dst');
     assert.strictEqual(
       rows[0].title,
       '',
       'no native title: the custom tooltip shows the task',
     );
-    assert.strictEqual(badge(rows[0]), '');
-    assert.strictEqual(badge(rows[1]), 'running');
-    assert.strictEqual(sub(rows[1]), `next ${runTime(times.b)} (in 3h)`);
-    assert.strictEqual(rows[1].dataset.tooltip, '$ rsync -a src dst');
-    assert.strictEqual(sub(rows[2]), `next ${runTime(times.c)} (in 3d)`);
-    assert.strictEqual(sub(rows[3]), `next ${runTime(times.d)} (now)`);
-    assert.strictEqual(sub(rows[4]), null, 'no next run: no second line');
-    assert.ok(rows[5].classList.contains('paused'));
-    assert.strictEqual(badge(rows[5]), 'paused');
-    assert.strictEqual(sub(rows[5]), `last ${runTime(times.f)} (2h ago)`);
-    assert.strictEqual(sub(rows[6]), null, 'never ran: no second line');
+    // The details of a row: the prompt or command, the next run and,
+    // for a job that ran, when its last run ended.
+    const details = r =>
+      Array.from(r.querySelector('.sched-details').children, c => c.textContent);
+    eq(details(rows[0]), [
+      'do it',
+      `Next run: ${runTime(times.a)} (in 5m)`,
+      `Last run: ${runTime(times.f)} (2h ago)`,
+    ]);
+    eq(details(rows[1]), [
+      '$ rsync -a src dst',
+      `Next run: ${runTime(times.b)} (in 3h)`,
+    ]);
+    assert.strictEqual(details(rows[2])[1], `Next run: ${runTime(times.c)} (in 3d)`);
+    assert.strictEqual(details(rows[3])[1], `Next run: ${runTime(times.d)} (now)`);
+    assert.strictEqual(details(rows[4])[1], 'Next run: none scheduled');
+    assert.strictEqual(
+      details(rows[5])[1],
+      'Next run: none, the job is paused',
+      'a paused job has no next run, whatever the daemon kept',
+    );
+    // The last line of a row, folded or not: how the last run went.
+    // `ok` and `silent` (a run that had nothing to report) succeeded.
+    const last = r => {
+      const line = r.querySelector(':scope > .sched-last');
+      const mark = line.querySelector('.sched-last-mark');
+      return [line.textContent, mark ? mark.className : ''];
+    };
+    eq(last(rows[0]), ['Last run succeeded', 'sched-last-mark status-tick']);
+    eq(last(rows[1]), ['Last run failed', 'sched-last-mark status-cross']);
+    eq(last(rows[2]), ['Last run succeeded', 'sched-last-mark status-tick']);
+    eq(last(rows[3]), ['No finished run yet', '']);
+    // A run that was due and did not start is no success, and a status
+    // this page does not know is shown as it is, unmarked.
+    eq(last(rows[4]), ['Last run missed', 'sched-last-mark status-cross']);
+    eq(last(rows[5]), ['Last run: skipped', '']);
+    assert.ok(
+      rows.every(r => !r.querySelector('.sched-last-chat')),
+      'no link without a chat of the last run',
+    );
+  });
+
+  await test('Schedule rows: the fold button shows and hides the details, and a rebuild keeps it', () => {
+    const {win} = makePage();
+    const jobs = [
+      job({id: 'a', name: 'Digest', what: 'summarize my email'}),
+      job({id: 'b', name: 'Backup', kind: 'command', what: 'rsync'}),
+    ];
+    send(win, {type: 'cronJobs', jobs});
+    const list = el(win, 'meta-schedule-list');
+    const fold = i => list.children[i].querySelector('.sched-fold');
+    const shown = i => !list.children[i].querySelector('.sched-details').hidden;
+    const tip = win.document.getElementById('custom-tooltip');
+    // The folded row's tooltip is open (the keyboard is on the row)
+    // when the row unfolds: it says what the row now shows, and closes.
+    list.children[0].focus();
+    assert.ok(tip.classList.contains('visible'));
+    fold(0).click();
+    assert.ok(shown(0), 'the press unfolds the row');
+    assert.ok(!shown(1), 'and no other');
+    assert.strictEqual(fold(0).getAttribute('aria-expanded'), 'true');
+    assert.ok(!tip.classList.contains('visible'), 'the tooltip closed');
+    assert.strictEqual(
+      list.children[0].dataset.tooltip,
+      undefined,
+      'an unfolded row shows its task: no tooltip repeats it',
+    );
+    // A poll's reply rebuilds the rows as the user left them.
+    const before = list.children[0];
+    send(win, {type: 'cronJobs', jobs});
+    assert.notStrictEqual(list.children[0], before, 'the reply rebuilt the row');
+    assert.ok(shown(0), 'still unfolded');
+    assert.ok(!shown(1));
+    // A second press folds it again, tooltip and all.
+    fold(0).click();
+    assert.ok(!shown(0));
+    assert.strictEqual(fold(0).getAttribute('aria-expanded'), 'false');
+    assert.strictEqual(list.children[0].dataset.tooltip, 'summarize my email');
+    send(win, {type: 'cronJobs', jobs});
+    assert.ok(!shown(0), 'still folded');
+  });
+
+  await test("Schedule rows: the last line links to the chat of the job's last run", () => {
+    const {win, posted} = makePage();
+    const jobs = [
+      job({
+        id: 'a',
+        name: 'Digest',
+        what: 'summarize my email',
+        lastStatus: 'error',
+        lastTaskId: 'task-7',
+        lastChatId: 'chat-3',
+      }),
+      // A shell command has no chat, and a chat can be deleted.
+      job({id: 'b', kind: 'command', what: 'rsync', lastStatus: 'ok'}),
+      job({id: 'c', lastStatus: 'ok', lastTaskId: 'task-9', lastChatId: ''}),
+    ];
+    send(win, {type: 'cronJobs', jobs});
+    const rows = Array.from(el(win, 'meta-schedule-list').children);
+    const link = rows[0].querySelector('.sched-last > .sched-last-chat');
+    assert.strictEqual(link.tagName, 'BUTTON');
+    assert.strictEqual(link.textContent, 'Show chat');
+    assert.strictEqual(link.dataset.tooltip, "Show the last run's chat");
+    assert.strictEqual(
+      rows[0].querySelector('.sched-last').textContent,
+      'Last run failedShow chat',
+    );
+    assert.strictEqual(rows[1].querySelector('.sched-last-chat'), null);
+    assert.strictEqual(rows[2].querySelector('.sched-last-chat'), null);
+    // The press opens the chat in the chat pane, at the run's task,
+    // and gives it the screen: the right sidebar's drawer closes.
+    el(win, 'meta-panel').classList.add('open');
+    posted.length = 0;
+    link.click();
+    const resume = ofType(posted, 'resumeSession');
+    assert.strictEqual(resume.length, 1, 'one chat is asked for');
+    assert.strictEqual(resume[0].chatId, 'chat-3');
+    assert.strictEqual(resume[0].taskId, 'task-7');
+    assert.strictEqual(
+      el(win, 'output').querySelector('.task-panel-text').textContent,
+      'summarize my email',
+      'the chat pane shows the task while the chat loads',
+    );
+    assert.ok(
+      !el(win, 'meta-panel').classList.contains('open'),
+      'the drawer closed',
+    );
   });
 
   await test("Schedule run times are shown in the viewer's time zone, with its name", () => {
@@ -682,13 +850,13 @@ async function main() {
     const zones = [
       [
         'America/Los_Angeles',
-        /^next Sun, Sep 27, 5:00\s?AM PDT \(/,
-        /^next Tue, Dec 1, 9:00\s?AM PST \(/,
+        /^Next run: Sun, Sep 27, 5:00\s?AM PDT \(/,
+        /^Next run: Tue, Dec 1, 9:00\s?AM PST \(/,
       ],
       [
         'Asia/Tokyo',
-        /^next Sun, Sep 27, 9:00\s?PM GMT\+9 \(/,
-        /^next Wed, Dec 2, 2:00\s?AM GMT\+9 \(/,
+        /^Next run: Sun, Sep 27, 9:00\s?PM GMT\+9 \(/,
+        /^Next run: Wed, Dec 2, 2:00\s?AM GMT\+9 \(/,
       ],
     ];
     const savedTz = process.env.TZ;
@@ -704,7 +872,8 @@ async function main() {
           ],
         });
         const subs = Array.from(el(win, 'meta-schedule-list').children).map(
-          r => r.querySelector('.sidebar-panel-sub').textContent,
+          r =>
+            r.querySelector('.sched-details > .sidebar-panel-sub').textContent,
         );
         assert.match(subs[0], summer, zone);
         assert.match(subs[1], winter, zone);
@@ -716,7 +885,7 @@ async function main() {
     }
   });
 
-  await test('Schedule rows: edit, run now, pause / resume, copy and delete buttons', () => {
+  await test('Schedule rows: the menu has the edit, run now, pause / resume, copy and delete buttons', () => {
     const {win, posted} = makePage();
     send(win, {
       type: 'cronJobs',
@@ -733,21 +902,34 @@ async function main() {
       ],
     });
     const rows = Array.from(el(win, 'meta-schedule-list').children);
-    eq(rowButtonLabels(rows[0]), [
+    // The menu the row's "…" button opens: a popover, as a task row's.
+    const menuOf = r =>
+      r.querySelector('.sidebar-panel-row-top > .sidebar-item-actions');
+    const menuLabels = r =>
+      Array.from(menuOf(r).querySelectorAll(':scope > button'), b =>
+        b.getAttribute('aria-label'),
+      );
+    assert.strictEqual(menuOf(rows[0]).getAttribute('popover'), 'auto');
+    assert.strictEqual(menuOf(rows[0]).getAttribute('aria-label'), 'Job actions');
+    assert.strictEqual(
+      rows[0].querySelector('.sidebar-item-more').popoverTargetElement,
+      menuOf(rows[0]),
+    );
+    eq(menuLabels(rows[0]), [
       'Edit the job',
       'Run the job now',
       'Disable the job',
       'Copy the scheduled task to clipboard',
       'Delete the job',
     ]);
-    eq(rowButtonLabels(rows[1]), [
+    eq(menuLabels(rows[1]), [
       'Edit the job',
       'Run the job now',
       'Disable the job',
       'Copy the scheduled command to clipboard',
       'Delete the job',
     ]);
-    assert.strictEqual(rowButtonLabels(rows[2])[2], 'Enable the job');
+    assert.strictEqual(menuLabels(rows[2])[2], 'Enable the job');
     const button = (r, label) => r.querySelector(`[aria-label="${label}"]`);
     assert.ok(
       button(rows[1], 'Run the job now').disabled,
@@ -763,12 +945,12 @@ async function main() {
       {type: 'cronAction', action: 'pause', jobId: 'a'},
       {type: 'cronAction', action: 'resume', jobId: 'c'},
     ]);
-    // Delete is a two-step inline confirm: the trash icon only reveals
-    // Delete / Cancel; Cancel posts nothing, Delete posts the removal.
+    // Delete is asked in the menu: the trash icon only reveals Delete /
+    // Cancel; Cancel posts nothing, Delete posts the removal.
     posted.length = 0;
     const del = button(rows[0], 'Delete the job');
     del.click();
-    const confirm = rows[0].querySelector('.sidebar-item-confirm');
+    const confirm = menuOf(rows[0]).querySelector('.sidebar-item-confirm');
     assert.strictEqual(confirm.style.display, '');
     assert.strictEqual(del.style.display, 'none');
     confirm.querySelector('.sidebar-confirm-no').click();
@@ -778,39 +960,17 @@ async function main() {
     confirm.querySelector('.sidebar-confirm-yes').click();
     eq(posted, [{type: 'cronAction', action: 'remove', jobId: 'a'}]);
     // Answering Delete spends the button but keeps the question in
-    // place until the reply rebuilds the row: a double click can
-    // neither post the removal twice nor land on the row under it.
+    // place until the reply rebuilds the row: a double click cannot
+    // post the removal twice.
     assert.strictEqual(confirm.style.display, '');
     assert.ok(confirm.querySelector('.sidebar-confirm-yes').disabled);
     confirm.querySelector('.sidebar-confirm-yes').click();
     eq(posted, [{type: 'cronAction', action: 'remove', jobId: 'a'}]);
-    // A poll reply, or the reply to another job's removal, rebuilds the
-    // row while the removal is on its way: the question is still
-    // answered, so its Delete stays spent.
-    send(win, {type: 'cronJobs', jobs: [job({id: 'a'})]});
-    send(win, {
-      type: 'cronJobs',
-      jobs: [job({id: 'a'})],
-      action: 'remove',
-      jobId: 'c',
-    });
-    const waiting = el(win, 'meta-schedule-list').querySelector(
-      '.sidebar-panel-row',
-    );
-    assert.notStrictEqual(waiting, rows[0], 'the replies rebuilt the row');
-    assert.strictEqual(
-      waiting.querySelector('.sidebar-item-confirm').style.display,
-      '',
-    );
-    assert.ok(waiting.querySelector('.sidebar-confirm-yes').disabled);
-    waiting.querySelector('.sidebar-confirm-yes').click();
-    eq(posted, [
-      {type: 'cronAction', action: 'remove', jobId: 'a'},
-      {type: 'getAppsStatus'},
-    ]);
     // The reply to an action carries the action (a removal's names its
     // job), and an error when the daemon refused it: shown on the status
-    // line, cleared by the next clean reply.
+    // line, cleared by the next clean reply.  The row the reply rebuilt
+    // has a menu that asks nothing.
+    const list = el(win, 'meta-schedule-list');
     send(win, {
       type: 'cronJobs',
       jobs: [job({id: 'a'})],
@@ -821,22 +981,8 @@ async function main() {
     const status = el(win, 'meta-schedule-status');
     assert.strictEqual(status.textContent, 'job is already running');
     assert.ok(status.classList.contains('is-error'));
-    send(win, {type: 'cronJobs', jobs: [job({id: 'a'})]});
-    assert.strictEqual(status.textContent, '');
-    assert.ok(!status.classList.contains('is-error'));
-    // The refused removal's reply rebuilt the row: the daemon has
-    // answered, so the question comes back with a live Delete.
-    const row = el(win, 'meta-schedule-list').querySelector(
-      '.sidebar-panel-row',
-    );
+    const row = list.querySelector('.sidebar-panel-row');
     assert.notStrictEqual(row, rows[0], 'the reply rebuilt the row');
-    assert.strictEqual(
-      row.querySelector('.sidebar-item-confirm').style.display,
-      '',
-    );
-    assert.ok(!row.querySelector('.sidebar-confirm-yes').disabled);
-    // Cancel folds it; the trash icon is back.
-    row.querySelector('.sidebar-confirm-no').click();
     assert.strictEqual(
       row.querySelector('.sidebar-item-confirm').style.display,
       'none',
@@ -845,79 +991,97 @@ async function main() {
       row.querySelector('.sidebar-item-delete').style.display,
       '',
     );
-    // A question still open when a poll reply rebuilds the list is asked
-    // again in the new row, with the keyboard where it was.
-    button(row, 'Delete the job').click();
-    row.querySelector('.sidebar-confirm-yes').focus();
     send(win, {type: 'cronJobs', jobs: [job({id: 'a'})]});
-    const rebuilt = el(win, 'meta-schedule-list').querySelector(
-      '.sidebar-panel-row',
-    );
-    assert.notStrictEqual(rebuilt, row, 'the reply rebuilt the row');
+    assert.strictEqual(status.textContent, '');
+    assert.ok(!status.classList.contains('is-error'));
+    // A menu that closes (the browser's `toggle`) withdraws a question
+    // left open in it and rebuilds nothing: no reply was held back.
+    const fresh = list.querySelector('.sidebar-panel-row');
+    button(fresh, 'Delete the job').click();
     assert.strictEqual(
-      rebuilt.querySelector('.sidebar-item-confirm').style.display,
+      fresh.querySelector('.sidebar-item-confirm').style.display,
       '',
     );
+    menuOf(fresh).dispatchEvent(new win.Event('toggle'));
     assert.strictEqual(
-      win.document.activeElement,
-      rebuilt.querySelector('.sidebar-confirm-yes'),
-    );
-    // With the keyboard gone elsewhere meanwhile (the composer), the
-    // question is asked again and the keyboard stays where it went.
-    el(win, 'task-input').focus();
-    send(win, {type: 'cronJobs', jobs: [job({id: 'a'})]});
-    const again = el(win, 'meta-schedule-list').querySelector(
-      '.sidebar-panel-row',
-    );
-    assert.notStrictEqual(again, rebuilt, 'the reply rebuilt the row');
-    assert.strictEqual(
-      again.querySelector('.sidebar-item-confirm').style.display,
-      '',
-    );
-    assert.strictEqual(win.document.activeElement, el(win, 'task-input'));
-    // A row gone from the reply has nothing to restore.
-    send(win, {type: 'cronJobs', jobs: []});
-    assert.strictEqual(
-      el(win, 'meta-schedule-list').querySelector('.sidebar-item-confirm'),
-      null,
-    );
-    // W3 audit 2026-12-13: two removals on their way at once.  A
-    // rebuild kept the first open question alone, so a poll's reply,
-    // or the reply to the first job's removal, gave the second row a
-    // live trash again and its job a second removal.  The question of
-    // a third row, not answered yet, is withdrawn under the others.
-    const three = ['a', 'b', 'c'].map(id => job({id}));
-    send(win, {type: 'cronJobs', jobs: three});
-    const rowOf = id =>
-      Array.from(el(win, 'meta-schedule-list').children).find(
-        r => r.dataset.rowKey === id,
-      );
-    const yes = id => rowOf(id).querySelector('.sidebar-confirm-yes');
-    posted.length = 0;
-    for (const id of ['a', 'b']) {
-      button(rowOf(id), 'Delete the job').click();
-      yes(id).click();
-    }
-    button(rowOf('c'), 'Delete the job').click();
-    send(win, {type: 'cronJobs', jobs: three});
-    assert.ok(yes('a').disabled, 'the first stays spent across a poll');
-    assert.ok(yes('b').disabled, 'BUG - a poll re-armed the second removal');
-    assert.strictEqual(
-      rowOf('c').querySelector('.sidebar-item-confirm').style.display,
+      fresh.querySelector('.sidebar-item-confirm').style.display,
       'none',
     );
-    const others = {type: 'cronJobs', jobs: three.slice(1), action: 'remove'};
-    send(win, {...others, jobId: 'a'});
-    assert.ok(yes('b').disabled, "BUG - another job's reply re-armed it");
-    yes('b').click();
-    eq(
-      ofType(posted, 'cronAction').map(m => m.jobId),
-      ['a', 'b'],
-      'each removal is posted once',
+    assert.strictEqual(list.querySelector('.sidebar-panel-row'), fresh);
+  });
+
+  await test('Schedule rows: a rebuild leaves the keyboard on the row, or on the button of it, that had it', () => {
+    const {win} = makePage();
+    const jobs = [
+      job({id: 'a', lastStatus: 'ok', lastTaskId: 't1', lastChatId: 'c1'}),
+      job({id: 'b'}),
+    ];
+    const list = el(win, 'meta-schedule-list');
+    const rowOf = id =>
+      Array.from(list.children).find(r => r.dataset.rowKey === id);
+    const active = () => win.document.activeElement;
+    const poll = () => send(win, {type: 'cronJobs', jobs});
+    poll();
+    // The row itself.
+    const before = rowOf('b');
+    before.focus();
+    poll();
+    assert.notStrictEqual(rowOf('b'), before, 'the reply rebuilt the row');
+    assert.strictEqual(active(), rowOf('b'));
+    // Its fold button, its "…" button, the link of its last line.
+    for (const cls of ['sched-fold', 'sidebar-item-more', 'sched-last-chat']) {
+      rowOf('a').querySelector('.' + cls).focus();
+      poll();
+      assert.strictEqual(active(), rowOf('a').querySelector('.' + cls), cls);
+    }
+    // A button of its menu: the rebuilt row's menu is closed, and its
+    // "…" button stands in.
+    rowOf('a').querySelector('.sched-play').focus();
+    poll();
+    assert.strictEqual(active(), rowOf('a').querySelector('.sidebar-item-more'));
+    // A button of its editor: the editor's own Cancel, not the Cancel
+    // of the question in its menu, which has the same class name.  The
+    // reply that closes the editor leaves the keyboard on the row.
+    rowOf('a').querySelector('[aria-label="Edit the job"]').click();
+    const cancel = () => rowOf('a').querySelector('form .sidebar-confirm-no');
+    cancel().focus();
+    poll();
+    assert.strictEqual(active(), cancel());
+    rowOf('a').querySelector('.sidebar-inline-form-save').click();
+    send(win, {type: 'cronJobs', jobs, action: 'update', error: ''});
+    assert.strictEqual(cancel(), null, 'the editor closed');
+    assert.strictEqual(active(), rowOf('a'));
+    // A button the rebuilt row no longer has (the chat was deleted
+    // meanwhile): the row.
+    rowOf('a').querySelector('.sched-last-chat').focus();
+    send(win, {type: 'cronJobs', jobs: [job({id: 'a', lastStatus: 'ok'}), jobs[1]]});
+    assert.strictEqual(active(), rowOf('a'));
+    // A row that is gone hands the keyboard to nobody.
+    send(win, {type: 'cronJobs', jobs: [jobs[1]]});
+    assert.strictEqual(active(), win.document.body);
+    // The keyboard elsewhere stays there: in the composer, or on a
+    // row of another list.
+    el(win, 'task-input').focus();
+    poll();
+    assert.strictEqual(active(), el(win, 'task-input'));
+    send(win, {
+      type: 'skills',
+      skills: [
+        {
+          name: 'pdf',
+          description: 'Read PDF files.',
+          source: 'user',
+          deletable: true,
+        },
+      ],
+      error: '',
+    });
+    const skillButton = el(win, 'meta-skills-list').querySelector(
+      '.sidebar-panel-row button',
     );
-    // Its own refusal alone gives it a live Delete back.
-    send(win, {...others, jobId: 'b', error: 'job is already running'});
-    assert.ok(!yes('b').disabled);
+    skillButton.focus();
+    poll();
+    assert.strictEqual(active(), skillButton);
   });
 
   await test('Schedule rows: the edit button opens an in-place editor that saves or cancels', () => {
@@ -1415,7 +1579,7 @@ async function main() {
     eq(list.querySelector('.sidebar-panel-name').textContent, 'Morning');
   });
 
-  await test('each Schedule row copies its exact task and shows it in the tooltip', async () => {
+  await test('each Schedule row copies its exact task and shows it in the tooltip while it is folded', async () => {
     const {win} = makePage();
     const {writes} = stubClipboard(win);
     // A prompt with newlines, quotes and a shell-looking line: the
@@ -1428,34 +1592,27 @@ async function main() {
     send(win, {
       type: 'cronJobs',
       jobs: [
-        job({
-          id: 'p',
-          name: 'Weekly sweep',
-          what: prompt,
-          lastStatus: 'ok in 12m',
-        }),
+        job({id: 'p', name: 'Weekly sweep', what: prompt, lastStatus: 'ok'}),
         job({id: 'c', name: 'Sync', kind: 'command', what: 'rsync -a src dst'}),
         job({id: 'n', name: 'No text', what: null}),
       ],
     });
     const rows = Array.from(el(win, 'meta-schedule-list').children);
     const copies = rows.map(r =>
-      r.querySelector('.sidebar-panel-row-top > .sidebar-item-copy'),
+      r.querySelector('.sidebar-item-actions > .sidebar-item-copy'),
     );
-    assert.ok(
-      copies.every(Boolean),
-      'every row has a copy button on its name line',
-    );
+    assert.ok(copies.every(Boolean), 'every row has a copy button in its menu');
     assert.strictEqual(
       copies[0].getAttribute('aria-label'),
       'Copy the scheduled task to clipboard',
     );
-    assert.strictEqual(copies[0].dataset.tooltip, 'Copy the scheduled task');
     assert.strictEqual(
       copies[1].getAttribute('aria-label'),
       'Copy the scheduled command to clipboard',
     );
-    assert.strictEqual(copies[1].dataset.tooltip, 'Copy the scheduled command');
+    // The menu shows a button's label next to its icon (main.css), so
+    // the button has no tooltip to repeat it.
+    assert.ok(copies.every(c => !('tooltip' in c.dataset)));
 
     copies[0].click();
     copies[1].click();
@@ -1471,11 +1628,13 @@ async function main() {
       'the button flashes a check mark',
     );
 
-    // The row's tooltip is the same text (commands prefixed "$ "),
-    // then the last run's outcome; it opens on keyboard focus too.
+    // A folded row's tooltip is the same text (commands prefixed "$ "),
+    // the text its unfolded details show; it opens on keyboard focus too.
+    assert.strictEqual(rows[0].dataset.tooltip, prompt);
     assert.strictEqual(
-      rows[0].dataset.tooltip,
-      prompt + '\n\nLast run: ok in 12m',
+      rows[0].querySelector('.sched-what').textContent,
+      prompt,
+      'the details show the prompt verbatim',
     );
     assert.strictEqual(rows[1].dataset.tooltip, '$ rsync -a src dst');
     assert.strictEqual(rows[2].dataset.tooltip, '');
@@ -1483,12 +1642,9 @@ async function main() {
     const tip = win.document.getElementById('custom-tooltip');
     rows[0].dispatchEvent(new win.FocusEvent('focusin', {bubbles: true}));
     assert.ok(tip.classList.contains('visible'));
-    assert.strictEqual(tip.textContent, prompt + '\n\nLast run: ok in 12m');
+    assert.strictEqual(tip.textContent, prompt);
     rows[0].dispatchEvent(new win.FocusEvent('focusout', {bubbles: true}));
     assert.ok(!tip.classList.contains('visible'));
-    // Hovering the copy button shows its own tooltip, not the task.
-    copies[1].dispatchEvent(new win.FocusEvent('focusin', {bubbles: true}));
-    assert.strictEqual(tip.textContent, 'Copy the scheduled command');
   });
 
   await test('a tooltip that would run off the bottom or right edge stays on screen', () => {
@@ -1572,11 +1728,12 @@ async function main() {
   });
 
   // The drop-down's own behaviour is pinned by chatMachineSelect.test.js;
-  // this case keeps its code (the focus refresh and a chat's own pick
-  // included) under the sidebarPanels.coverage.js gate, which runs this
-  // file alone.
-  await test('Machines: the chat header drop-down lists every registered one, marks a remote pick, and a focus refreshes the list', () => {
-    const {win, posted} = makePage();
+  // this case keeps its code (the refresh as its list opens and a chat's
+  // own pick included) under the sidebarPanels.coverage.js gate, which
+  // runs this file alone.  The page has the lists of the strip's
+  // drop-downs (media/searchSelect.js): a press on the button opens one.
+  await test('Machines: the drop-down of the bottom strip lists every registered one, marks a remote pick, and opening its list refreshes it', () => {
+    const {win, posted} = makePage({lists: true});
     const select = el(win, 'chat-machine');
     send(win, {type: 'configData', config: {}, machine: 'laptop'});
     send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
@@ -1625,19 +1782,31 @@ async function main() {
     assert.strictEqual(select.value, '');
     send(win, {type: 'machineChanged', machine: 'gpu-box'});
     assert.strictEqual(select.value, '', 'its own pick stands');
+    // The select is never shown: its button opens the list, which asks
+    // for a fresh one as it opens.
+    const button = stripButton(win, 'chat-machine');
     posted.length = 0;
-    select.dispatchEvent(new win.Event('focus'));
+    button.click();
+    assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
     eq(
       types(posted),
       ['getMachines'],
-      'reaching for the list asks for a fresh one',
+      'opening the list asks for a fresh one',
     );
+    // A second press closes it, and asks nothing.
+    posted.length = 0;
+    button.click();
+    assert.strictEqual(button.getAttribute('aria-expanded'), 'false');
+    eq(types(posted), []);
   });
 
   await test('Machines: the drop-down marks a machine that does not answer or is gone, and says why once it is chosen', () => {
     const {win} = makePage();
     const select = el(win, 'chat-machine');
-    const usual = select.title;
+    // The tooltip is the button's: the select is never shown.
+    const button = stripButton(win, 'chat-machine');
+    const usual = button.title;
+    assert.strictEqual(usual, "The machine this chat's next task runs on");
     const texts = () => Array.from(select.options).map(o => o.textContent);
     const office = fields =>
       MACHINES.map(m => (m.name === 'office' ? {...m, ...fields} : m));
@@ -1649,16 +1818,16 @@ async function main() {
     });
     eq(texts(), ['laptop', 'office']);
     assert.ok(!select.classList.contains('down'));
-    assert.strictEqual(select.title, usual);
+    assert.strictEqual(button.title, usual);
     send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
     eq(texts(), ['laptop', 'gpu-box', 'office-pc (not reachable)']);
     assert.ok(select.classList.contains('down'));
     assert.strictEqual(
-      select.title,
+      button.title,
       'office-pc does not answer: office: ssh exited',
     );
     send(win, {type: 'machines', machines: office({error: ''}), checkedAt: 2});
-    assert.strictEqual(select.title, 'office-pc does not answer');
+    assert.strictEqual(button.title, 'office-pc does not answer');
     // Listed by the daemon before its ping: no verdict yet.
     send(win, {
       type: 'machines',
@@ -1667,7 +1836,7 @@ async function main() {
     });
     eq(texts(), ['laptop', 'gpu-box', 'office-pc']);
     assert.ok(!select.classList.contains('down'));
-    assert.strictEqual(select.title, usual);
+    assert.strictEqual(button.title, usual);
     // Removed from the registry: gone from the list, but the pick of
     // the chat on screen is kept and says what happened.
     send(win, {
@@ -1678,12 +1847,12 @@ async function main() {
     eq(texts(), ['laptop', 'gpu-box', 'office-pc (removed)']);
     assert.ok(select.classList.contains('down'));
     assert.strictEqual(
-      select.title,
+      button.title,
       'office-pc is not registered on this machine',
     );
     pickMachine(win, '');
     eq(texts(), ['laptop', 'gpu-box']);
-    assert.strictEqual(select.title, usual);
+    assert.strictEqual(button.title, usual);
   });
 
   await test('Machines: a machine that is renamed keeps the chat that was headed to it', () => {
@@ -1721,11 +1890,12 @@ async function main() {
     assert.strictEqual(select.value, 'lab');
   });
 
-  await test('Machines: the pane is mounted where the page has a place for it, is fed every list and told when the daemon is away', () => {
+  await test('Machines: the pane is mounted where the page has a place for it, is fed every list and every load and told when the daemon is away', () => {
     // A place without the pane's script stays empty, and the page
     // works as it does without one.
     const bare = makePage({pane: 'place'});
     send(bare.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+    send(bare.win, {type: 'machineLoad', samples: [], error: ''});
     send(bare.win, {type: 'daemonStatus', connected: false});
     eq(el(bare.win, 'meta-machines-pane').childElementCount, 0);
     eq(el(bare.win, 'chat-machine').options.length, 3);
@@ -1742,10 +1912,58 @@ async function main() {
     send(win, {type: 'machines', error: 'Owner only.'});
     assert.ok(add.hidden);
     eq(pane.querySelector('.machines-list-error').textContent, 'Owner only.');
+    // A guest is listed the machines that let the guest sign in: a
+    // list without the row of this machine.  The pane shows it to
+    // read, and the drop-down, which offers where a task can be sent
+    // from this page, offers none of its machines.
+    send(win, {type: 'configData', config: {}, machine: 'laptop'});
+    send(win, {
+      type: 'machines',
+      machines: [
+        {
+          name: 'gpu-box',
+          label: 'gpu-box',
+          address: 'https://gpu.example',
+          fingerprint: '',
+          local: false,
+          status: 'reachable',
+          error: '',
+        },
+      ],
+    });
+    eq(names(), ['gpu-box']);
+    eq(pane.querySelector('.machines-list-error').textContent, '');
+    eq(gpu().querySelector('.machines-address').textContent, 'https://gpu.example');
+    assert.ok(add.hidden);
+    assert.ok(gpu().querySelector('.machines-actions').hidden);
+    assert.ok(gpu().querySelector('.machines-key').hidden);
+    eq(
+      Array.from(el(win, 'chat-machine').options, o => o.textContent),
+      ['laptop'],
+    );
     send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
     eq(names(), ['laptop', 'gpu-box', 'office (office-pc)']);
     assert.ok(!add.hidden);
     assert.ok(!gpu().querySelector('.machines-actions').hidden);
+    // An unfolded row asks for the load of its machine as the page's
+    // command (jsdom lays nothing out: the pane is given a box), and
+    // the daemon's answer is drawn in that row.
+    pane.getClientRects = () => [{}];
+    gpu().querySelector('[data-act="more"]').click();
+    eq(ofType(posted, 'getMachineLoad'), [
+      {type: 'getMachineLoad', machine: 'gpu-box'},
+    ]);
+    send(win, {
+      type: 'machineLoad',
+      machine: 'gpu-box',
+      window: 300,
+      error: '',
+      samples: [[1, 10, 20, 30]],
+    });
+    eq(
+      gpu().querySelector('.machines-load-legend').textContent,
+      'CPU 10%Memory 20%I/O 30%last 5 min',
+    );
     // The registry of a registered machine is not this pane's list.
     send(win, {
       type: 'machines',
@@ -2171,6 +2389,218 @@ async function main() {
       posted.filter(m => m.type === 'appAction' || m.type === 'submit'),
       [],
     );
+  });
+
+  await test('Connectors: the search box narrows the grid to the apps whose name has its text', () => {
+    const {win} = makePage();
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    // The box is built as the Skills tab's: a search row with a text
+    // box, named for a screen reader, between the tab strip and the
+    // pane, on show while the Connectors tab is picked.
+    const box = el(win, 'meta-apps-query');
+    const row = box.parentElement;
+    const skills = el(win, 'meta-skills-query');
+    assert.strictEqual(row.className, skills.parentElement.className);
+    assert.strictEqual(row.getAttribute('role'), 'search');
+    for (const name of ['type', 'autocomplete', 'spellcheck', 'enterkeyhint'])
+      assert.strictEqual(box.getAttribute(name), skills.getAttribute(name));
+    assert.strictEqual(box.getAttribute('aria-label'), 'Search connectors');
+    assert.strictEqual(box.placeholder, 'Search connectors');
+    assert.strictEqual(row.previousElementSibling, el(win, 'meta-apps-tabs'));
+    assert.strictEqual(row.nextElementSibling, el(win, 'meta-apps-pane'));
+    el(win, 'meta-schedule-tab').click();
+    assert.ok(row.hidden);
+    el(win, 'meta-apps-tab').click();
+    assert.ok(!row.hidden);
+    // What is typed narrows the grid at once to the apps with it in
+    // their name, whatever the case, the blanks around it left out.
+    eq(shownApps(win), ['brave', 'gmail', 'matrix', 'slack']);
+    eq(searchApps(win, 'a'), ['brave', 'gmail', 'matrix', 'slack']);
+    eq(searchApps(win, 'ma'), ['gmail', 'matrix']);
+    eq(searchApps(win, 'MAT'), ['matrix']);
+    eq(searchApps(win, '  Search '), ['brave']);
+    eq(searchApps(win, 'brave search'), ['brave']);
+    eq(searchApps(win, 'bravesearch'), []);
+    // The line goes on counting every app of the machine.
+    eq(searchApps(win, 'sl'), ['slack']);
+    assert.strictEqual(appsStatus(win), '2 of 4 connected');
+  });
+
+  await test('Connectors: a search that no app answers says so on the status line', () => {
+    const {win} = makePage();
+    const line = el(win, 'meta-apps-status');
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    // A summary, read out by a screen reader, not a failure.
+    eq(searchApps(win, 'slx'), []);
+    assert.strictEqual(line.textContent, 'No connectors found');
+    assert.strictEqual(line.getAttribute('aria-live'), 'polite');
+    assert.strictEqual(line.className, 'meta-info-status skills-status');
+    // A letter less finds an app: the line counts again.
+    eq(searchApps(win, 'sl'), ['slack']);
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    // What went wrong with a reply stays on the line, before it.
+    searchApps(win, 'slx');
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 2, error: 'boom'});
+    assert.strictEqual(line.textContent, 'boom \u00b7 No connectors found');
+    assert.ok(line.classList.contains('is-error'));
+    // A grid without a tile has nothing to search: the line says why.
+    send(win, {type: 'appsStatus', apps: 'bogus', checkedAt: 3});
+    assert.strictEqual(
+      line.textContent,
+      'Could not check the connectors. Press refresh to try again.',
+    );
+  });
+
+  await test('Connectors: an emptied search box, by hand or with its ×, shows every tile again', () => {
+    const {win} = makePage();
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    const box = el(win, 'meta-apps-query');
+    const clear = el(win, 'meta-apps-query-clear');
+    const all = ['brave', 'gmail', 'matrix', 'slack'];
+    // The × is there while the box has a text to clear.
+    assert.strictEqual(clear.getAttribute('aria-label'), 'Clear search');
+    assert.strictEqual(clear.style.display, 'none');
+    eq(searchApps(win, 'sl'), ['slack']);
+    assert.strictEqual(clear.style.display, '');
+    eq(searchApps(win, ''), all);
+    assert.strictEqual(clear.style.display, 'none');
+    // Blanks ask for nothing.
+    eq(searchApps(win, '   '), all);
+    // The × empties the box and leaves the keyboard in it.
+    searchApps(win, 'slx');
+    assert.strictEqual(appsStatus(win), 'No connectors found');
+    clear.click();
+    assert.strictEqual(box.value, '');
+    eq(shownApps(win), all);
+    assert.strictEqual(appsStatus(win), '2 of 4 connected');
+    assert.strictEqual(clear.style.display, 'none');
+    assert.strictEqual(win.document.activeElement, box);
+  });
+
+  await test("Connectors: Escape empties the search box and closes nothing else; in an empty box the key is not the box's", () => {
+    // A phone: the panel is a drawer, which Escape closes.
+    const {win} = makePage({desktop: false});
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    const box = el(win, 'meta-apps-query');
+    const panel = el(win, 'meta-panel');
+    el(win, 'meta-drawer-btn').click();
+    const escape = more => {
+      const key = new win.KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+        ...more,
+      });
+      box.dispatchEvent(key);
+      return key.defaultPrevented;
+    };
+    box.focus();
+    searchApps(win, 'sl');
+    // The Escape that drops an IME candidate clears nothing.
+    for (const ime of [{isComposing: true}, {keyCode: 229}]) escape(ime);
+    assert.strictEqual(box.value, 'sl');
+    // A plain one is the box's: the text goes, every tile is back,
+    // and the keyboard and the drawer stay.
+    assert.ok(escape());
+    assert.strictEqual(box.value, '');
+    eq(shownApps(win), ['brave', 'gmail', 'matrix', 'slack']);
+    assert.strictEqual(win.document.activeElement, box);
+    assert.ok(panel.classList.contains('open'));
+    // With nothing to clear the key is the drawer's.
+    escape();
+    assert.ok(!panel.classList.contains('open'));
+  });
+
+  await test('Connectors: a reply painted while a search is on keeps to the search', () => {
+    const {win} = makePage();
+    const line = el(win, 'meta-apps-status');
+    // What is typed before the first reply narrows its tiles; until
+    // then the line waits as it did.
+    eq(searchApps(win, 'ma'), []);
+    assert.strictEqual(line.textContent, 'Checking\u2026');
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    eq(shownApps(win), ['gmail', 'matrix']);
+    // A poll's reply that changes no tile builds none ...
+    const gmail = appTile(win, 'gmail');
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 2});
+    assert.strictEqual(appTile(win, 'gmail'), gmail);
+    eq(shownApps(win), ['gmail', 'matrix']);
+    // ... and one that builds the grid anew builds it narrowed.
+    const mastodon = {name: 'mastodon', label: 'Mastodon', error: ''};
+    send(win, {type: 'appsStatus', apps: [...APPS.slice(1), mastodon]});
+    assert.notStrictEqual(appTile(win, 'gmail'), gmail);
+    eq(
+      appTiles(win).map(tile => tile.dataset.app),
+      ['brave', 'gmail', 'mastodon', 'matrix'],
+    );
+    eq(shownApps(win), ['gmail', 'mastodon', 'matrix']);
+    // A reply none of whose apps has the text leaves no tile.
+    send(win, {type: 'appsStatus', apps: [APPS[0], APPS[3]]});
+    eq(shownApps(win), []);
+    assert.strictEqual(line.textContent, 'No connectors found');
+  });
+
+  await test('Connectors: a tile the search still asks for keeps its window of accounts and the keyboard; the window of a tile it hides is closed', () => {
+    const {win} = makePage();
+    send(win, {type: 'appsStatus', apps: appsWithAccounts(['default', null])});
+    const slack = appTile(win, 'slack');
+    const box = clickApp(win, 'slack');
+    const close = inWindow(win, 'app-accounts-close');
+    assert.strictEqual(win.document.activeElement, close);
+    // The tiles are hidden, not built anew: the window is the one
+    // that was open, under its tile, and the keyboard is where it was.
+    eq(searchApps(win, 's'), ['brave', 'slack']);
+    assert.strictEqual(appTile(win, 'slack'), slack);
+    assert.strictEqual(appWindow(win), box);
+    assert.strictEqual(box.previousElementSibling, slack);
+    assert.ok(slack.classList.contains('is-open'));
+    assert.strictEqual(win.document.activeElement, close);
+    // A reply that builds the tiles anew: the window stays, and the
+    // new tile of the app whose tile had the keyboard takes it over.
+    tabTo(win, slackButton(win));
+    send(win, {
+      type: 'appsStatus',
+      apps: appsWithAccounts(['default', null], ['work', null]),
+    });
+    assert.notStrictEqual(appTile(win, 'slack'), slack);
+    assert.strictEqual(win.document.activeElement, slackButton(win));
+    assert.strictEqual(appWindow(win), box);
+    assert.strictEqual(box.previousElementSibling, appTile(win, 'slack'));
+    eq(shownApps(win), ['brave', 'slack']);
+    // A text its app has not: the tile goes, and its window with it.
+    // Emptied, the box brings the tile back as any other.
+    eq(searchApps(win, 'gm'), ['gmail']);
+    assert.strictEqual(appWindow(win), null);
+    eq(searchApps(win, ''), ['brave', 'gmail', 'slack', 'matrix']);
+    assert.strictEqual(appTile(win, 'slack').className, 'app-tile connected');
+    assert.strictEqual(slackButton(win).getAttribute('aria-expanded'), 'false');
+  });
+
+  await test('Connectors: a tile the search hides has no box, for the grid or the Tab key, and the line names it no more', () => {
+    const {win} = makePage();
+    loadMainCss(win);
+    send(win, {type: 'appsStatus', apps: APPS, checkedAt: 1});
+    const line = el(win, 'meta-apps-status');
+    const boxes = () =>
+      appTiles(win).map(tile => win.getComputedStyle(tile).display);
+    // The mouse rests on a tile the search keeps: the line names it.
+    pointAt(win, slackButton(win));
+    searchApps(win, 'sl');
+    assert.strictEqual(
+      line.textContent,
+      'Slack: not connected. Click to add an account',
+    );
+    // A hidden tile has no box: the ones left close ranks, and the
+    // Tab key, which walks the tiles' buttons (the grid has no keys of
+    // its own), finds no button to stop at in it.
+    eq(boxes(), ['none', 'none', 'none', 'list-item']);
+    // The tile under the mouse hidden, the line names none.
+    eq(searchApps(win, 'gm'), ['gmail']);
+    eq(boxes(), ['none', 'list-item', 'none', 'none']);
+    assert.strictEqual(line.textContent, '2 of 4 connected');
+    assert.strictEqual(line.className, 'meta-info-status skills-status');
+    searchApps(win, '');
+    eq(boxes(), ['list-item', 'list-item', 'list-item', 'list-item']);
   });
 
   await test('Connectors: the trash of an account asks Delete or Cancel; Delete disconnects that account, beside an action on another', () => {
@@ -3522,11 +3952,16 @@ async function main() {
       machineLabels: {},
     });
     // Page one landed: a label the page did not know refetches the
-    // rows, whose machine chips carry the labels.
+    // rows, whose machine chips carry the labels.  The registry has
+    // the row of this machine, as every list the daemon sends its
+    // owner has.
     posted.length = 0;
     send(win, {
       type: 'machines',
-      machines: [Object.assign({}, MACHINES[2], {label: 'office-mac'})],
+      machines: [
+        MACHINES[0],
+        Object.assign({}, MACHINES[2], {label: 'office-mac'}),
+      ],
       checkedAt: 2,
     });
     assert.strictEqual(requests().length, 1, 'one refetch');
@@ -3977,29 +4412,52 @@ async function main() {
     );
   });
 
-  await test('Recommendations: the section is hidden without a task; with tasks it shows their rows and nothing else', () => {
+  await test('Recommendations: hidden until the first reply; without a task the section says that there is none yet; with tasks it shows their rows and nothing else', () => {
     const {win} = makePage();
     const section = el(win, 'meta-recommendations');
+    const empty = el(win, 'meta-recommendations-empty');
+    // What the body shows between its two step buttons.
+    const shown = () =>
+      Array.from(el(win, 'meta-recommendations-body').children)
+        .filter(child => !child.dataset.step && !child.hidden)
+        .filter(child => child.textContent)
+        .map(child => child.id);
     assert.ok(section.hidden, 'hidden before the first reply');
     send(win, {type: 'recommendations', generatedAt: 0, tasks: []});
-    assert.ok(section.hidden);
+    assert.ok(!section.hidden, 'the reply brings it on show');
+    eq(shown(), ['meta-recommendations-empty']);
     assert.strictEqual(recommendationRows(win).length, 0);
+    // The line names the command that suggests tasks now: activating
+    // it puts the command in the message box.
+    const cmd = empty.querySelector('.meta-example-cmd');
+    cmd.click();
+    assert.strictEqual(el(win, 'task-input').value, '/recommendations now');
+    for (const btn of section.querySelectorAll('.recommendation-step'))
+      assert.ok(btn.disabled, 'nothing to step to');
     // A malformed reply (no list, blank entries) has no task either.
     send(win, {type: 'recommendations', tasks: 'bogus'});
-    assert.ok(section.hidden);
+    eq(shown(), ['meta-recommendations-empty']);
     send(win, {
       type: 'recommendations',
       generatedAt: 1,
       tasks: ['', '  ', null],
     });
-    assert.ok(section.hidden);
+    eq(shown(), ['meta-recommendations-empty']);
+    // A reply that failed says why, in place of that line.
+    send(win, {type: 'recommendations', tasks: FIVE_TASKS, error: 'offline'});
+    eq(shown(), ['meta-recommendations-status']);
+    assert.strictEqual(
+      el(win, 'meta-recommendations-status').textContent,
+      'offline',
+    );
+    assert.strictEqual(recommendationRows(win).length, 0);
 
     send(win, {
       type: 'recommendations',
       generatedAt: iso(-23),
       tasks: [' ' + FIVE_TASKS[0] + ' ', ...FIVE_TASKS.slice(1)],
     });
-    assert.ok(!section.hidden);
+    eq(shown(), ['meta-recommendations-list']);
     // The card is pinned to the bottom strip: the separator of the
     // section shown above it starts the bottom group (main.css gives
     // it the auto margin), whichever section that is ...
@@ -4024,8 +4482,9 @@ async function main() {
     send(win, {type: 'recommendations', tasks: FIVE_TASKS});
     eq(pinStarts(), ['meta-apps']);
     // The section holds its header (the chevron that folds it) and its
-    // body, the cards between the two step buttons: no position
-    // counter, no refresh button, no status line.
+    // body, the cards between the two step buttons, after the two
+    // lines that stand in their place while there is none: no position
+    // counter, no refresh button.
     const body = el(win, 'meta-recommendations-body');
     eq(
       Array.from(section.children, child => child.id || child.className),
@@ -4033,7 +4492,13 @@ async function main() {
     );
     eq(
       Array.from(body.children, child => child.id || child.dataset.step),
-      ['-1', 'meta-recommendations-list', '1'],
+      [
+        '-1',
+        'meta-recommendations-status',
+        'meta-recommendations-empty',
+        'meta-recommendations-list',
+        '1',
+      ],
     );
     eq(
       Array.from(
@@ -4042,7 +4507,10 @@ async function main() {
       ),
       ['Recommendations', 'Previous recommendation', 'Next recommendation'],
     );
-    assert.strictEqual(body.textContent.trim(), FIVE_TASKS.join(''));
+    assert.strictEqual(
+      el(win, 'meta-recommendations-list').textContent,
+      FIVE_TASKS.join(''),
+    );
     const rows = recommendationRows(win);
     eq(
       rows.map(r => r.textContent),
@@ -4060,13 +4528,14 @@ async function main() {
     // A reply without a time shows the rows too.
     send(win, {type: 'recommendations', tasks: FIVE_TASKS.slice(0, 2)});
     assert.strictEqual(recommendationRows(win).length, 2);
-    assert.ok(!section.hidden);
-    // A later empty reply clears the rows again and hides the section,
-    // and the strip holds the free height again.
+    eq(shown(), ['meta-recommendations-list']);
+    // A later empty reply clears the rows again: the section stays,
+    // pinned to the bottom strip, and says that there is none.
     send(win, {type: 'recommendations', generatedAt: 0, tasks: []});
     assert.strictEqual(recommendationRows(win).length, 0);
-    assert.ok(section.hidden);
-    eq(pinStarts(), []);
+    assert.ok(!section.hidden);
+    eq(shown(), ['meta-recommendations-empty']);
+    eq(pinStarts(), ['meta-apps']);
   });
 
   await test('activating a recommendation opens a new chat with the task in the composer, unsent', () => {
@@ -4252,7 +4721,10 @@ async function main() {
     const reply = tasks =>
       send(win, {type: 'recommendations', generatedAt: NOW, tasks});
     // The buttons stand left and right of the cards and say what they do.
-    assert.deepStrictEqual(Array.from(body.children), [prev, list, next]);
+    assert.strictEqual(body.firstElementChild, prev);
+    assert.strictEqual(prev.nextElementSibling.id, 'meta-recommendations-status');
+    assert.strictEqual(list.nextElementSibling, next);
+    assert.strictEqual(body.lastElementChild, next);
     for (const [btn, name] of [
       [prev, 'Previous recommendation'],
       [next, 'Next recommendation'],
@@ -4581,8 +5053,8 @@ async function main() {
     // answer.)
     send(win, {type: 'cronJobs', forwarded: true, machine: 'gpu-box', jobs: []});
     assert.ok(!held(win, 'schedule'), "gpu-box's answer is in");
-    // gpu-box suggests no task either: the card goes, and with no line
-    // to say it waits the section stays hidden for the next machine.
+    // gpu-box suggests no task either: the card goes, and the line that
+    // says so stays, in reach, while the next machine answers.
     send(win, {
       type: 'recommendations',
       forwarded: true,
@@ -4594,7 +5066,8 @@ async function main() {
     assert.ok(!held(win, 'schedule'));
     eq(waitingPanels(win), ['schedule']);
     assert.ok(!held(win, 'recommendations'));
-    assert.ok(el(win, 'meta-recommendations').hidden);
+    assert.strictEqual(recommendationRows(win).length, 0);
+    assert.ok(!el(win, 'meta-recommendations-empty').hidden);
   });
 
   await test("Machines: only the shown machine's replies are painted", () => {
@@ -4797,7 +5270,7 @@ async function main() {
     );
   });
 
-  await test('Machines: a machine that did not answer is reported on each status line; the Recommendations card goes', () => {
+  await test('Machines: a machine that did not answer is reported on each status line, in the place of the Recommendations card too', () => {
     const {win} = pageShowingThisMachine();
     pickMachine(win, 'gpu-box');
     const error = 'gpu-box did not answer';
@@ -4838,10 +5311,14 @@ async function main() {
       assert.strictEqual(el(win, id).textContent, error, id);
       assert.ok(el(win, id).classList.contains('is-error'), id + ' is red');
     }
-    // Recommendations has no line to report on: this daemon's card
-    // goes and the section is hidden.
+    // Recommendations reports it in the place of this daemon's card,
+    // which goes; the line that no task is suggested yet stays away.
     assert.strictEqual(recommendationRows(win).length, 0);
-    assert.ok(el(win, 'meta-recommendations').hidden);
+    assert.strictEqual(
+      el(win, 'meta-recommendations-status').textContent,
+      error,
+    );
+    assert.ok(el(win, 'meta-recommendations-empty').hidden);
     // Once the machine answers, the lines are plain again.
     send(win, {
       type: 'appsStatus',
@@ -4866,7 +5343,7 @@ async function main() {
       tasks: FIVE_TASKS,
     });
     assert.strictEqual(recommendationRows(win).length, FIVE_TASKS.length);
-    assert.ok(!el(win, 'meta-recommendations').hidden);
+    assert.strictEqual(el(win, 'meta-recommendations-status').textContent, '');
   });
 
   await test("Machines: an app connected from a machine's subpanel, or its recommendation, opens a chat on that machine", () => {
@@ -5063,14 +5540,15 @@ async function main() {
     // This machine suggests nothing: gpu-box's card goes with the reply.
     send(win, {type: 'recommendations', generatedAt: 0, tasks: []});
     assert.ok(!held(win, 'recommendations'));
-    assert.ok(el(win, 'meta-recommendations').hidden);
+    assert.strictEqual(recommendationRows(win).length, 0);
+    assert.ok(!el(win, 'meta-recommendations-empty').hidden);
     // A machine change in a second outage, with no card on show, finds
     // nothing of Recommendations to hold.
     send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
     pickMachine(win, 'gpu-box');
     assert.ok(held(win, 'schedule'));
     assert.ok(!held(win, 'recommendations'));
-    assert.ok(el(win, 'meta-recommendations').hidden);
+    assert.strictEqual(recommendationRows(win).length, 0);
   });
 
   await test("Machines: a tab switch and the daemon's binding move the subpanels too", () => {

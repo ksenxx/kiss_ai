@@ -21,6 +21,7 @@ Real ``AgentServer``, ``JsonPrinter``, ``SorcarAgent`` and
 from __future__ import annotations
 
 import base64
+import os
 import threading
 import time
 from collections.abc import Iterator
@@ -41,6 +42,11 @@ from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
 
 PNG = bytes([137, 80, 78, 71, 13, 10, 26, 10]) + b"\x00" * 8
 PDF = b"%PDF-1.4 steer"
+# Where an absolute path starts on the machine the tests run on: "/" or,
+# on Windows, the drive ("C:\\").  The ``path`` of a dragged file is
+# absolute on the machine its task runs on, which "/home/u/spec.pdf" is
+# not on Windows.
+ROOT = os.path.abspath(os.sep)
 
 
 def _wire(data: bytes, mime: str, name: str) -> dict[str, str]:
@@ -110,6 +116,9 @@ class TestQueueAndDrain:
         files = model.conversation[4]
         head, _, listed = files["content"].partition(" The attached files are saved at: ")
         assert head == "[files the user attached to the message(s) above]"
+        # Files sent without a ``path`` get the note as it always was.
+        assert listed.endswith(". Pass these paths to any tool that needs a file, such as "
+                               "sending an attachment.")
         # The files are on disk too, so a tool that takes a path can send them.
         saved = [Path(p) for p in listed.split(". Pass these paths")[0].split(", ")]
         assert [(p.suffix, p.read_bytes()) for p in saved] == [(".png", PNG), (".pdf", PDF)]
@@ -135,6 +144,45 @@ class TestQueueAndDrain:
         finally:
             server.printer._thread_local.task_id = None
         assert len(model.conversation) == before
+
+    def test_a_dragged_file_names_the_file_it_is_a_copy_of(self) -> None:
+        """Only a usable ``path`` is repeated; any other value is no path, the file still sent."""
+        server, _events = _server()
+        st = _live_state("task-path", "tab-path")
+        original = os.path.join(ROOT, "home", "u", "spec.pdf")
+        unusable: list[object] = [
+            "rel/spec.pdf", ROOT + "a" * 4096, ROOT + "a\nb.pdf", ROOT + "a\x07b.pdf",
+            ROOT + "a\u2028b", 12,
+        ]
+        server._cmd_append_user_message({
+            "tabId": "tab-path",
+            "prompt": "fix this file",
+            "attachments": [
+                {**_wire(PDF, "application/pdf", "spec.pdf"), "path": original},
+                *({**_wire(PDF, "application/pdf", "x"), "path": p} for p in unusable),
+            ],
+        })
+        assert [a.path for a in st.pending_user_attachments[0]] == [original] + [""] * 6
+        model = AnthropicModel("claude-steer-test", api_key="test-key")
+        model.initialize("the task")
+        agent = SorcarAgent("drain")
+        agent.printer = server.printer
+        server.printer._thread_local.task_id = "task-path"
+        try:
+            agent._drain_pending_user_messages(model)
+        finally:
+            server.printer._thread_local.task_id = None
+        note = model.conversation[-1]["content"]
+        listed, _, rest = note.partition(" The attached files are saved at: ")[2].partition(
+            ". Pass these paths"
+        )
+        first, *others = listed.split(", ")
+        assert first.endswith(f".pdf (a copy of {original})")
+        assert len(others) == 6 and not any("copy" in p for p in others)
+        assert rest.endswith(
+            " A request about a file marked as a copy is about the original"
+            " file at the path it names, not about the copy."
+        )
 
     def test_text_only_messages_add_no_file_message(self) -> None:
         server, _events = _server()
@@ -247,6 +295,7 @@ class TestQueueAndDrain:
 
 _TAB = "tab-steer-redispatch"
 _UNKNOWN_MODEL = "steer-attachments-no-such-model"
+_LATE_PATH = os.path.join(ROOT, "home", "u", "late.png")
 
 
 class _RecordingRunsServer(AgentServer):
@@ -283,7 +332,9 @@ class _LateFilePrinter(JsonPrinter):
             self.server._cmd_append_user_message({
                 "tabId": _TAB,
                 "prompt": "also look at this",
-                "attachments": [_wire(PNG, "image/png", "late.png")],
+                "attachments": [
+                    {**_wire(PNG, "image/png", "late.png"), "path": _LATE_PATH},
+                ],
             })
 
 
@@ -340,9 +391,9 @@ def test_leftover_message_files_ride_along_with_the_redispatched_run(
     followup = server.runs[1]
     assert followup["prompt"] == "also look at this"
     # The follow-up carries the late message's file, not the first run's.
-    assert [(a["mimeType"], base64.b64decode(a["data"])) for a in followup["attachments"]] == [
-        ("image/png", PNG),
-    ]
+    assert [
+        (a["mimeType"], base64.b64decode(a["data"]), a["path"]) for a in followup["attachments"]
+    ] == [("image/png", PNG, _LATE_PATH)]
     st = agent_state.find_by_tab(_TAB)
     assert st is not None
     assert st.pending_user_messages == []

@@ -46,8 +46,8 @@ const PAGE = `<!DOCTYPE html>
   </div>
   <div id="other" aria-label="Other"><input id="other-input"></div>
   <div id="meta-panel">
-    <section class="meta-section" id="info">
-      <div class="meta-section-hdr"><button class="meta-section-toggle"><span> Task Info </span></button></div>
+    <section class="meta-section" id="machines">
+      <div class="meta-section-hdr"><button class="meta-section-toggle"><span> Machines </span></button></div>
     </section>
     <section class="meta-section" id="named" aria-label="Skills">
       <div class="meta-section-hdr"><button class="meta-section-toggle"><span>Other words</span></button></div>
@@ -117,6 +117,8 @@ function assertBack(doc, el, button, why) {
 
 // A panel with a header row: the button is the row's last button, big
 // by its class, named for the panel, and a second attach changes nothing.
+// Each of its two drawings is two arrows, a head and a shaft each: the
+// one of a panel that fills the window is no cross.
 function testAttachPutsTheButtonLastInTheHeader() {
   const {doc, PE} = makePage();
   const users = doc.getElementById('users');
@@ -131,8 +133,11 @@ function testAttachPutsTheButtonLastInTheHeader() {
   assert.strictEqual(button.getAttribute('aria-label'), 'Expand Users');
   assert.strictEqual(button.dataset.tooltip, 'Expand Users');
   assert.strictEqual(button.getAttribute('aria-expanded'), 'false');
-  assert.ok(button.querySelector('svg.kiss-expand-open'));
-  assert.ok(button.querySelector('svg.kiss-expand-shut'));
+  for (const state of ['open', 'shut']) {
+    const drawing = button.querySelector('svg.kiss-expand-' + state);
+    assert.strictEqual(drawing.querySelectorAll('polyline').length, 2, state);
+    assert.strictEqual(drawing.querySelectorAll('line').length, 2, state);
+  }
   assert.strictEqual(PE.attach(users, {label: 'Again'}), button);
   assert.strictEqual(doc.querySelectorAll('#users .kiss-expand-btn').length, 1);
   assert.strictEqual(button.getAttribute('aria-label'), 'Expand Users');
@@ -333,7 +338,7 @@ function testSecondPanelTakesOver() {
   const {win, doc, PE} = makePage();
   const users = doc.getElementById('users');
   const other = doc.getElementById('other');
-  const info = doc.getElementById('info');
+  const machines = doc.getElementById('machines');
   const heard = hearEvents(doc);
   const first = PE.attach(users, {label: 'Users', header: '.hdr'});
   const second = PE.attach(other);
@@ -355,13 +360,13 @@ function testSecondPanelTakesOver() {
   // fills the window; a sub panel of that sidebar takes the window.
   const sidebar = doc.getElementById('meta-panel');
   assert.strictEqual(win.getComputedStyle(sidebar).display, 'none');
-  PE.expand(info);
-  assert.strictEqual(PE.expanded(), info);
+  PE.expand(machines);
+  assert.strictEqual(PE.expanded(), machines);
   assert.ok(!other.classList.contains('kiss-expanded'));
   assert.ok(sidebar.classList.contains('kiss-expand-path'));
   assert.deepStrictEqual(heard.slice(3), [
     ['other', false],
-    ['info', true],
+    ['machines', true],
   ]);
 
   // A panel the page does not show: the window is given back, to nobody.
@@ -372,7 +377,7 @@ function testSecondPanelTakesOver() {
     doc.querySelector('.kiss-expanded, .kiss-expand-path'),
     null,
   );
-  assert.deepStrictEqual(heard.slice(5), [['info', false]]);
+  assert.deepStrictEqual(heard.slice(5), [['machines', false]]);
 }
 
 // Nothing expands that has no button and is in no panel, is out of
@@ -647,11 +652,13 @@ async function testWatchFollowsThePage() {
 // its own header row, not in a row of that class further in.
 function testAppRulesNameTheSidebarPanels() {
   const {doc} = makePage();
-  const info = doc.querySelector('#info .meta-section-hdr').lastElementChild;
+  const machines = doc.querySelector(
+    '#machines .meta-section-hdr',
+  ).lastElementChild;
   const named = doc.querySelector(
     '#named > .meta-section-hdr',
   ).lastElementChild;
-  assert.strictEqual(info.getAttribute('aria-label'), 'Expand Task Info');
+  assert.strictEqual(machines.getAttribute('aria-label'), 'Expand Machines');
   assert.strictEqual(named.getAttribute('aria-label'), 'Expand Skills');
   assert.strictEqual(doc.getElementById('inner-row').childElementCount, 0);
   assert.strictEqual(doc.querySelectorAll('#named .kiss-expand-btn').length, 1);

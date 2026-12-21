@@ -55,10 +55,12 @@ function testRemovedTargetShowsNoTooltip() {
   console.log('  ok - a removed hover target shows no tooltip');
 }
 
-// An OPEN tooltip whose anchor is replaced by a re-render must close
-// too: a removed element fires neither focusout nor mouseout, so a
-// keyboard user who tabbed onto a Schedule row sees the row's prompt
-// stay on screen after the 30 s panel poll rebuilt the list.
+// An OPEN tooltip whose anchor a re-render removes must close too: a
+// removed element fires neither focusout nor mouseout, so a keyboard
+// user who tabbed onto a Schedule row would see the row's prompt stay
+// on screen after the 30 s panel poll rebuilt the list without it.
+// A row the poll builds again keeps the keyboard, and the tooltip
+// with it.
 const cronJob = {
   id: 'j1',
   name: 'Digest',
@@ -81,16 +83,26 @@ async function testOpenTooltipClosesWhenItsAnchorIsReRendered() {
   row.focus();
   const tip = win.document.getElementById('custom-tooltip');
   assert.ok(tip.classList.contains('visible'), 'focus opens the tooltip');
-  // The panel poll answers; renderCronJobs rebuilds every row.
+  // The panel poll answers; renderCronJobs rebuilds every row and
+  // gives the keyboard to the fresh row of the job, whose tooltip the
+  // one on screen is from then on.
   harness.send(win, {type: 'cronJobs', jobs: [cronJob]});
   assert.ok(!row.isConnected, 'the focused row was replaced');
+  const fresh = list.querySelector('.sched-row');
+  assert.strictEqual(win.document.activeElement, fresh);
   // The anchor watch is a MutationObserver: one turn for it to deliver.
+  await harness.sleep(0);
+  assert.ok(tip.classList.contains('visible'), 'the fresh row keeps it');
+  // The next reply lists the job no more: no row is left to describe.
+  harness.send(win, {type: 'cronJobs', jobs: []});
+  assert.ok(!fresh.isConnected, 'the focused row is gone');
   await harness.sleep(0);
   assert.ok(
     !tip.classList.contains('visible'),
     'the tooltip closes with the row it described',
   );
-  // A fresh row still gets its tooltip afterwards.
+  // A new row still gets its tooltip afterwards.
+  harness.send(win, {type: 'cronJobs', jobs: [cronJob]});
   list.querySelector('.sched-row').focus();
   assert.ok(tip.classList.contains('visible'), 'the new row\'s tooltip opens');
   win.close();

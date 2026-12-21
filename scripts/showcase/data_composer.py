@@ -101,7 +101,7 @@ def build() -> dict[str, Any]:
         "Write for a busy teammate: concise, specific, and ready to act on.",
     ]
     return {
-        "config": config, "machine": world.MACHINE, "user": world.USER,
+        "config": config, "machine": world.MACHINE,
         "selected": world.MODEL, "models": _models(catalogue),
         "apiKeys": {
             key: "DEMO-MASKED-NOT-A-REAL-KEY"

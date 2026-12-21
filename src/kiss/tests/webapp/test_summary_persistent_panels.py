@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 from playwright.sync_api import Page, expect, sync_playwright
 
+from kiss.tests.conftest import compact_mode_off
 from kiss.tests.webapp.test_remote_panels import (
     _load_page,
     _start_remote_server,
@@ -52,6 +53,7 @@ def chat_page(tmp_path: Path) -> Iterator[Page]:
                 headless=True, args=["--ignore-certificate-errors"]
             )
             context = browser.new_context(ignore_https_errors=True)
+            compact_mode_off(context)
             try:
                 page = context.new_page()
                 profiler = context.new_cdp_session(page)

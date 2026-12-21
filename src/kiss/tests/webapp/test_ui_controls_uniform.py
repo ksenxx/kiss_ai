@@ -328,9 +328,9 @@ def test_visualizer_uses_the_shared_neutral_palette() -> None:
             )
         finally:
             browser.close()
-    assert probe["bodyBg"] == "rgb(11, 11, 11)", probe
-    assert probe["sidebarBg"] == "rgb(21, 21, 21)", probe
-    assert probe["bodyColor"] == "rgb(240, 239, 236)", probe
+    assert probe["bodyBg"] == "rgb(11, 15, 20)", probe
+    assert probe["sidebarBg"] == "rgb(18, 24, 32)", probe
+    assert probe["bodyColor"] == "rgb(231, 237, 243)", probe
     assert probe["modelRole"] == probe["bodyColor"], probe
     assert probe["heading"] == probe["bodyColor"], probe
     assert probe["userRole"] == "rgb(77, 159, 255)", probe
@@ -338,7 +338,7 @@ def test_visualizer_uses_the_shared_neutral_palette() -> None:
     assert probe["roleBorder"] == "0px", probe
     assert probe["label"] == ["none", "normal", "500"], probe
     assert probe["row"] == ["rgba(255, 255, 255, 0.15)", "0px", "none"], probe
-    assert probe["keyword"] == "rgb(255, 141, 119)", probe
+    assert probe["keyword"] == "rgb(108, 182, 255)", probe
     assert probe["scheme"] == "dark", probe
 
 
@@ -377,10 +377,10 @@ def test_visualizer_highlights_code_in_the_chat_ui_hues() -> None:
         finally:
             browser.close()
     assert probe == {
-        "keyword": "rgb(255, 141, 119)",
-        "name": "rgb(200, 166, 255)",
-        "string": "rgb(229, 176, 126)",
-        "comment": "rgb(139, 139, 129)",
-        "code": ["rgb(240, 239, 236)", "rgba(0, 0, 0, 0)", "0px"],
-        "block": "rgb(21, 21, 21)",
+        "keyword": "rgb(108, 182, 255)",
+        "name": "rgb(169, 184, 255)",
+        "string": "rgb(95, 212, 230)",
+        "comment": "rgb(125, 138, 153)",
+        "code": ["rgb(231, 237, 243)", "rgba(0, 0, 0, 0)", "0px"],
+        "block": "rgb(18, 24, 32)",
     }

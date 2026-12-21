@@ -77,14 +77,13 @@ from kiss.agents.sorcar.projects import HISTORY_PROJECT_PAGE
 from kiss.agents.sorcar.sorcar_agent import _subagent_done_event
 from kiss.core.locked import _race_delay, locked_call
 from kiss.core.models.model_info import (
-    MODEL_INFO,
     get_default_model,
     get_model_prices,
     is_known_model,
     list_custom_models,
 )
 from kiss.core.utils import is_root_dir
-from kiss.server import access, agent_state, lazy_replay, user_store
+from kiss.server import access, agent_state, lazy_replay, machine_load, office_ai, user_store
 from kiss.server.agent_state import AgentState
 from kiss.server.autocomplete import (
     _AutocompleteMixin,
@@ -112,6 +111,7 @@ from kiss.server.task_runner import (
     _TaskRunnerMixin,
 )
 from kiss.server.task_update import (
+    TaskUpdateRunner,
     mark_legacy_updates_as_side_channels,
     start_remote_usage_sync,
 )
@@ -434,6 +434,11 @@ def _lazy_piece_events(
     deltas are merged, but only where they are neighbours in the
     transcript, so a piece shows the panels the whole replay shows.
 
+    A ``lazy_gone`` of a compact outline names the messages typed into
+    the task among the panels it stands for by the position their text
+    is read at (:meth:`lazy_replay.Plan._piece`); it is sent the
+    :data:`_STEER_FIELDS` of those events instead.
+
     Args:
         source: Where the transcript's events are read from.
         piece: The piece to send (a method of the source's ``plan``
@@ -447,7 +452,11 @@ def _lazy_piece_events(
     if upto is not None:
         handle["upto"] = upto
     plan = source.plan
-    loaded = source.load([item for item in piece if isinstance(item, int)])
+    steers = [
+        at for item in piece if isinstance(item, dict) and item["type"] == "lazy_gone"
+        for at in item["steers"]
+    ]
+    loaded = source.load(sorted({item for item in piece if isinstance(item, int)}.union(steers)))
     pictures = plan.pictures_before()
     out: list[dict[str, Any]] = []
     run: list[dict[str, Any]] = []
@@ -456,7 +465,11 @@ def _lazy_piece_events(
         if not isinstance(item, int) or item != previous + 1:
             out += _coalesce_events(run)
             run = []
-        if not isinstance(item, int):
+        if isinstance(item, dict) and item["type"] == "lazy_gone":
+            typed = [_steer_fields(loaded.get(at, {})) for at in item["steers"]]
+            out.append({**item, "steers": typed})
+            previous = -2
+        elif not isinstance(item, int):
             out.append(item)
             previous = -2
         elif item in loaded:  # not deleted since the scan
@@ -471,6 +484,11 @@ def _lazy_piece_events(
 
 #: What the page reads of a message typed into a task (``settleLostPrompt`` in main.js).
 _STEER_FIELDS = ("type", "steer", "text", "promptIds")
+
+
+def _steer_fields(ev: dict[str, Any]) -> dict[str, Any]:
+    """The :data:`_STEER_FIELDS` of *ev*, the event a typed message's text is read from."""
+    return {key: ev[key] for key in _STEER_FIELDS if key in ev}
 
 
 def _first_piece_events(task_id: str, kept: dict[str, Any]) -> list[dict[str, Any]]:
@@ -490,11 +508,7 @@ def _first_piece_events(task_id: str, kept: dict[str, Any]) -> list[dict[str, An
     by_seq = _load_task_events_by_seq(
         task_id, [(seq, seq) for seq in sorted(rows.union(kept["steers"]))],
     )
-    steers = [
-        {key: by_seq[seq][key] for key in _STEER_FIELDS if key in by_seq[seq]}
-        for seq in kept["steers"]
-        if seq in by_seq
-    ]
+    steers = [_steer_fields(by_seq[seq]) for seq in kept["steers"] if seq in by_seq]
     out: list[dict[str, Any]] = []
     for item in kept["piece"]:
         if isinstance(item, list):
@@ -510,7 +524,12 @@ def _first_piece_events(task_id: str, kept: dict[str, Any]) -> list[dict[str, An
 
 
 def _replay_events(
-    session: dict[str, Any], events: object, task_id: str, lazy: bool = False, live: bool = False,
+    session: dict[str, Any],
+    events: object,
+    task_id: str,
+    lazy: bool = False,
+    live: bool = False,
+    compact: bool = False,
 ) -> list[dict[str, Any]]:
     """The events a replay of *session* sends for its transcript *events*.
 
@@ -528,11 +547,17 @@ def _replay_events(
         task_id: The task the picture and piece handles name.
         lazy: Send the first piece only.
         live: The task is running.
+        compact: The page shows a running task in compact mode: its
+            outline leaves out the panels compact mode's Trajectory
+            line stands for, and a ``lazy_gone`` says where each
+            was made (:func:`lazy_replay.plan_transcript`).
     """
     if not (lazy and task_id):
         return with_synthesized_events(_coalesced_replay_events(events, task_id), session)
     if live:
-        source = lazy_replay.transcript(task_id, events if isinstance(events, list) else [])
+        source = lazy_replay.transcript(
+            task_id, events if isinstance(events, list) else [], compact=compact,
+        )
         shown = _lazy_piece_events(source, source.plan.outline(live=True), task_id)
     else:
         shown = _first_piece_events(task_id, lazy_replay.first_piece(task_id))
@@ -909,6 +934,7 @@ class AgentServer(
 
     def __init__(self, printer: JsonPrinter | None = None) -> None:
         self.printer: JsonPrinter = printer or JsonPrinter()
+        self.task_updates = TaskUpdateRunner(on_update=self._notify_history_changed)
         boot_ts = time.time()
         still_running: set[str] = set()
         # ``agent_states`` is process-global, so this constructor must
@@ -948,6 +974,9 @@ class AgentServer(
             name="task-machine-backfill",
             daemon=True,
         ).start()
+        # From the daemon's start on: the Machines pane's load graph then
+        # has the last minutes to show the first time it is looked at.
+        machine_load.start()
         # The daemon-wide last-resort work dir.  A GUI-launched daemon
         # (launchd/systemd, `open -a`) can inherit cwd `/`, and a
         # poisoned environment can carry a root in KISS_WORKDIR;
@@ -990,9 +1019,17 @@ class AgentServer(
         self._tabs_state_sender: threading.Thread | None = None
         # The ``ack`` tokens of the ``openTab`` / ``closeTab`` commands
         # whose snapshot is still to go, each with the generation its
-        # request drew: a snapshot covering that generation echoes the
-        # token in its ``acks`` (A18-1).
-        self._tabs_state_acks: list[tuple[int, str]] = []
+        # request drew and the user it was made for: that user's
+        # snapshot covering that generation echoes the token in its
+        # ``acks`` (A18-1).
+        self._tabs_state_acks: list[tuple[int, str, str]] = []
+        # The users a request is still to be answered for, each with
+        # the generation of their latest one: their snapshot goes out
+        # though it holds what they were sent last.
+        self._tabs_state_askers: dict[str, int] = {}
+        # What each connected user was sent last, kept by the sender:
+        # a user who made no request is sent a snapshot that differs.
+        self._tabs_state_told: dict[str, list[dict[str, str]]] = {}
         self._tab_opened_task_ids: dict[str, str] = {}
         self._autocommit_tabs: set[str] = set()
         self._pr_tabs: set[str] = set()
@@ -1158,7 +1195,9 @@ class AgentServer(
         closed one of its user's from now on
         (:meth:`TabRegistry.left <kiss.server.tab_registry.TabRegistry.left>`),
         which makes room when that user names one tab more than the
-        registry keeps for a user.
+        registry keeps for a user.  The chats its KISS Office tabs
+        asked a model are stopped
+        (:func:`kiss.server.office_ai.drop_connection`).
 
         Args:
             conn_id: The connection id that was stamped (as ``connId``)
@@ -1178,12 +1217,19 @@ class AgentServer(
             # the departed connection's entry behind forever.
             self._files_latest_request.pop(conn_id, None)
         self.tab_registry.left(conn_id)
+        office_ai.drop_connection(conn_id)
 
-    def _broadcast_tabs_state(self, ack: str = "") -> None:
-        """Send the full tab registry snapshot to EVERY connected client.
+    def _broadcast_tabs_state(self, ack: str = "", user: str | None = None) -> None:
+        """Send the full tab registry snapshot to the clients it is for.
 
         Called after every registry mutation (open, close, rebind,
-        retitle).  Each client reconciles
+        retitle).  Every client of a machine of one user gets it.
+        Where the machine has guests, each user's snapshot holds that
+        user's tabs, and goes to the clients of the user the request
+        is made for and of a user whose tabs the mutation changed
+        (:meth:`_send_tabs_state_settled`): a snapshot of one's own
+        tabs that came whenever anybody opened or closed a tab told
+        when the others are at work.  Each client reconciles
         their local tab bar against the full snapshot (idempotent and
         self-healing), so deltas are never needed.  The explicit empty
         ``tabId`` stamp routes the event through the printer's
@@ -1215,11 +1261,20 @@ class AgentServer(
                 request echoes it in its ``acks``, so the sender keeps
                 its optimistic open / close until the snapshot that
                 reflects the command, not merely the next few.
+            user: The user the request is made for, who is sent a
+                snapshot whatever it holds: a guest's address, ``""``
+                for the owner.  ``None`` for the user the calling code
+                runs for (:mod:`kiss.core.user_context`).
         """
-        locked_call(self._tabs_state_cond, self._tabs_state_request, ack)
+        if user is None:
+            from kiss.core import user_context
+
+            ctx = user_context.current()
+            user = ctx.user if ctx is not None else ""
+        locked_call(self._tabs_state_cond, self._tabs_state_request, ack, user)
         self._send_tabs_state_settled()
 
-    def _publish_tabs_state(self, ack: str = "") -> None:
+    def _publish_tabs_state(self, ack: str = "", user: str | None = None) -> None:
         """Broadcast the registry, and return only once a snapshot taken
         after the caller's mutation is on the wire.
 
@@ -1233,8 +1288,12 @@ class AgentServer(
 
         Args:
             ack: As for :meth:`_broadcast_tabs_state`.
+            user: As for :meth:`_broadcast_tabs_state`.
         """
-        self._broadcast_tabs_state(ack)
+        if user is None:
+            self._broadcast_tabs_state(ack)
+        else:
+            self._broadcast_tabs_state(ack, user)
         while not locked_call(self._tabs_state_cond, self._await_tabs_state_sent):
             self._send_tabs_state_settled()
 
@@ -1263,21 +1322,32 @@ class AgentServer(
                 claim = locked_call(self._tabs_state_cond, self._tabs_state_next)
                 if claim is None:
                     return
-                generation, acks = claim
+                generation, asked = claim
                 # One snapshot per connected user, of that user's tabs,
-                # each taken after the requests it covers.  The tokens
-                # ride every one of them: a token is a random string of
-                # the page that made it, which looks only for its own.
-                for user in self.printer.connected_users():
+                # each taken after the requests it covers.  It goes to
+                # the users a covered request was made for, with their
+                # own tokens, and to a user whose tabs somebody else
+                # changed (a share taken back unpins a tab).  Nobody
+                # else gets one: it would tell them when another user
+                # opens or closes a tab.
+                users = self.printer.connected_users()
+                for user in users:
+                    tabs = self.tab_registry.snapshot(user)
+                    if user not in asked and tabs == self._tabs_state_told.get(user, []):
+                        continue
                     self.printer.broadcast_to_user(
                         user,
                         {
                             "type": "tabs_state",
-                            "tabs": self.tab_registry.snapshot(user),
-                            "acks": acks,
+                            "tabs": tabs,
+                            "acks": asked.get(user, []),
                             "tabId": "",
                         },
                     )
+                    # After the send: one that a Stop cut is made again.
+                    self._tabs_state_told[user] = tabs
+                for gone in self._tabs_state_told.keys() - set(users):
+                    del self._tabs_state_told[gone]
                 locked_call(self._tabs_state_cond, self._tabs_state_mark_sent, generation)
         finally:
             unsent = locked_call(self._tabs_state_cond, self._tabs_state_abandon)
@@ -1289,24 +1359,29 @@ class AgentServer(
                     daemon=True,
                 ).start()
 
-    def _tabs_state_request(self, ack: str = "") -> None:
+    def _tabs_state_request(self, ack: str = "", user: str = "") -> None:
         """Under ``_tabs_state_cond``: request a snapshot taken from now on.
 
         Args:
             ack: The token the snapshot covering this request echoes
                 (``""`` for none).
+            user: The user the request is made for (``""`` for the
+                owner), whose snapshot echoes the token.
         """
         self._tabs_state_requested += 1
+        self._tabs_state_askers[user] = self._tabs_state_requested
         if ack:
-            self._tabs_state_acks.append((self._tabs_state_requested, ack))
+            self._tabs_state_acks.append((self._tabs_state_requested, ack, user))
 
-    def _tabs_state_next(self) -> tuple[int, list[str]] | None:
+    def _tabs_state_next(self) -> tuple[int, dict[str, list[str]]] | None:
         """Under ``_tabs_state_cond``: claim or keep the sender role.
 
         Returns:
-            The generation the next snapshot will cover and the tokens
-            it echoes (every token still pending was requested, after
-            its mutation, before the snapshot is taken), or ``None``
+            The generation the next snapshot will cover and, for each
+            user a request it covers was made for, the tokens that
+            user's snapshot echoes (every token still pending was
+            requested, after its mutation, before the snapshot is
+            taken), or ``None``
             when nothing is left to send (the role is handed back) or
             another live thread holds the role.
         """
@@ -1319,18 +1394,23 @@ class AgentServer(
             self._tabs_state_cond.notify_all()
             return None
         self._tabs_state_sender = me
-        return self._tabs_state_requested, [ack for _gen, ack in self._tabs_state_acks]
+        asked: dict[str, list[str]] = {user: [] for user in self._tabs_state_askers}
+        for _gen, ack, user in self._tabs_state_acks:
+            asked[user].append(ack)
+        return self._tabs_state_requested, asked
 
     def _tabs_state_mark_sent(self, generation: int) -> None:
         """Under ``_tabs_state_cond``: a snapshot covering *generation* is on the wire.
 
-        The tokens that snapshot echoed are answered; one an
-        interrupted sender never shipped stays for the resend.
+        The tokens that snapshot echoed are answered, and the users
+        it was asked for; what an interrupted sender never shipped
+        stays for the resend.
         """
         self._tabs_state_sent = max(self._tabs_state_sent, generation)
-        self._tabs_state_acks = [
-            (gen, ack) for gen, ack in self._tabs_state_acks if gen > generation
-        ]
+        self._tabs_state_acks = [entry for entry in self._tabs_state_acks if entry[0] > generation]
+        self._tabs_state_askers = {
+            user: asked for user, asked in self._tabs_state_askers.items() if asked > generation
+        }
         self._tabs_state_cond.notify_all()
 
     def _tabs_state_abandon(self) -> bool:
@@ -1488,7 +1568,8 @@ class AgentServer(
             bound = self.tab_registry.bound_tabs(user)
             for tab_id, chat_id, _task_id in bound:
                 self._tab_chat_views.setdefault(tab_id, chat_id)
-        self._publish_tabs_state()
+        # Named for a guest: this runs for the connection, not for a command of the guest's.
+        self._publish_tabs_state(user=user or None)
         return bound, adopted
 
     def tab_user(self, tab_id: str) -> str:
@@ -1805,27 +1886,31 @@ class AgentServer(
 
         Returns:
             One entry per model: its ``name``, prices and ``vendor``
-            (``"Router"`` for a SEA), and its endpoint for a custom one,
+            (``"Router"`` for a SEA), and for a custom one its endpoint
             with the endpoint's key and headers when the list is built
             for the owner.  They are the machine's: a list built for a
-            guest (:mod:`kiss.core.user_context`) names the endpoint
-            without them, as ``get_custom_model_entry`` does.
+            guest (:mod:`kiss.core.user_context`) names the model
+            without them (the address of the owner's endpoint is the
+            owner's to know, like its key).
         """
         models_list: list[dict[str, Any]] = []
         catalog_names = ranked_function_calling_models()
         cli_prices = _api_billed_cli_prices(catalog_names)
         for name in catalog_names:
-            info = MODEL_INFO[name]
+            # What a run of whoever the list is built for pays for the name
+            # (a guest kept from an endpoint of the machine's under it pays
+            # the catalog's prices).
+            input_price, output_price = get_model_prices(name)
             entry: dict[str, Any] = {
                 "name": name,
-                "inp": info.input_price_per_1M,
-                "out": info.output_price_per_1M,
+                "inp": input_price,
+                "out": output_price,
                 "vendor": model_vendor(name)[0],
             }
             entry.update(cli_prices.get(name, {}))
             models_list.append(entry)
 
-        from kiss.core import user_context
+        from kiss.core import model_access, user_context
         from kiss.core.user_config import (
             _parse_custom_headers,
             get_custom_model_entry,
@@ -1840,6 +1925,8 @@ class AgentServer(
             # (``custom/<tail>`` saved in MY_MODELS.json) when there is
             # one: the row carries those prices, else none.
             custom["inp"], custom["out"] = get_model_prices(custom["name"])
+            if not for_owner:
+                custom["endpoint"] = ""
             models_list.insert(0, custom)
 
         # Settings-panel custom models (~/.kiss/MY_MODELS.json entries
@@ -1851,9 +1938,16 @@ class AgentServer(
         # An entry is listed at the prices a run on it is billed at (its
         # own, or those of the catalog model its name resolves to): a
         # model registered at $3/$15 per 1M must not read as free.
+        # A guest of the machine is listed the ones its owner shares with
+        # them (``model_access.custom_model_usable``), as for the custom
+        # endpoint above (``get_custom_model_entry``).
         listed_names = {m["name"] for m in models_list}
         for cm in list_custom_models():
-            if not cm["endpoint"] or cm["name"] in listed_names:
+            if (
+                not cm["endpoint"]
+                or cm["name"] in listed_names
+                or not model_access.custom_model_usable(cm["name"])
+            ):
                 continue
             input_price, output_price = get_model_prices(cm["name"])
             models_list.insert(
@@ -1863,7 +1957,7 @@ class AgentServer(
                     "inp": input_price,
                     "out": output_price,
                     "vendor": "Custom",
-                    "endpoint": cm["endpoint"],
+                    "endpoint": cm["endpoint"] if for_owner else "",
                     "api_key": cm["api_key"] if for_owner else "",
                     "extra_headers": _parse_custom_headers(cm["headers"]) if for_owner else {},
                 },
@@ -1894,7 +1988,11 @@ class AgentServer(
         Each model carries how often it was picked (``uses``) and when
         last (``last``, epoch seconds, 0 for never or not known): the
         picker lists the models picked last first, then the others
-        ever picked by how often.
+        ever picked by how often.  The picks counted are the owner's
+        (a guest's are not recorded, ``_cmd_select_model``), so a list
+        built for a guest (:mod:`kiss.core.user_context`) says 0 of
+        every model: which models the owner uses, how often and when
+        last is not the guest's to read.
 
         Stamped with the requesting connection's ``conn_id`` (when
         non-empty) so the reply reaches only the window that asked —
@@ -1910,8 +2008,10 @@ class AgentServer(
             generation: The ``getModels`` command's generation, echoed
                 by the reply when non-zero.
         """
+        from kiss.core import user_context
+
         models_list, selected = self._refresh_default_model()
-        usage = _load_model_usage()
+        usage = {} if user_context.current() else _load_model_usage()
         for entry in models_list:
             entry["uses"], entry["last"] = usage.get(entry["name"], (0, 0))
 
@@ -2003,6 +2103,11 @@ class AgentServer(
         """
         from kiss.agents.sorcar.sorcar_agent import _live_agent_usage
 
+        # Read the same finish time as Task Progress, without triggering
+        # a run. Missing means pending; zero means the answer had no ETA.
+        update = self.task_updates.kept(task_id)
+        if update is not None and update.finished_at:
+            session["etaAt"] = update.payload()["etaAt"]
         with self._state_lock:
             state = agent_state.get(task_id)
             if state is None:
@@ -2070,7 +2175,7 @@ class AgentServer(
         ``work_dir`` (the panel's WORKDIR dropdown) restricts the page
         to the tasks that ran in that exact directory.  The options
         the dropdown offers travel in the page-one reply as
-        ``workDirs``: the same directories as the chat header's
+        ``workDirs``: the same directories as the bottom strip's
         working-directory drop-down, see :meth:`_work_dir_options`
         (later pages of the same view carry no such field).  A
         directory is a path on this machine, so a set
@@ -2253,7 +2358,7 @@ class AgentServer(
                 tag,
                 offset,
                 page_size,
-                late=self._history_landed_late,
+                late=self._notify_history_changed,
                 user="" if viewer is None else viewer.user,
                 scope=scope,
             )
@@ -2277,7 +2382,9 @@ class AgentServer(
             # What the CHATS panel calls each registered machine: its
             # own host name when it was registered by its address.
             "machineLabels": {m.name: machine_label(m) for m in registered},
-            "localMachine": local_machine_name(),
+            # The machine's name is its owner's to know, like the machines
+            # registered here: a guest's page calls it "this machine".
+            "localMachine": "" if guest else local_machine_name(),
         }
         if project:
             event["project"] = project
@@ -2293,14 +2400,8 @@ class AgentServer(
             start_remote_usage_sync(self.printer, registered)
         self._broadcast_to_conn(event, conn_id)
 
-    def _history_landed_late(self) -> None:
-        """Have every page refresh its CHATS rows: a machine's page landed after its reply.
-
-        A history reply waits :data:`~kiss.agents.sorcar.machines.HISTORY_FANOUT_WAIT`
-        seconds for the registered machines at most; the page one of
-        them brings after that is merged by the refresh this asks for
-        (``tasks_updated``, the nudge a task's start or end sends).
-        """
+    def _notify_history_changed(self) -> None:
+        """Refresh Chats after a task estimate or a late reply from another machine."""
         self.printer.broadcast({"type": "tasks_updated"})
 
     def _work_dir_options(
@@ -2308,7 +2409,7 @@ class AgentServer(
     ) -> list[str]:
         """Return the directories the history panel's WORKDIR filter offers.
 
-        The same list as the chat header's working-directory drop-down:
+        The same list as the bottom strip's working-directory drop-down:
         every directory adopted before (``config.json``
         ``recent_work_dirs``, :func:`kiss.core.user_config.recent_work_dirs`),
         most recently adopted first.  Directories that no longer exist
@@ -2370,9 +2471,12 @@ class AgentServer(
         of replacing it: the whole list is hundreds of kilobytes on a
         slow network and used to travel at every task start or finish.
         A delta cannot name a prompt a deleted task or chat took with
-        it, so a page whose list predates the last deletion
-        (``_input_history_cut``) gets the whole list again, and
-        ``newest`` never falls before that deletion.  The cut is read
+        it, so a page whose list predates the last deletion of a prompt
+        of the viewer's own (``_input_history_cuts``) gets the whole
+        list again, and ``newest`` never falls before that deletion.
+        The deletions of what other people typed change nothing in
+        the reply: neither that one happened nor when is the viewer's
+        to learn.  The cut is read
         once, before the database read: a deletion landing during the
         read advances it, and a reply that still lists the deleted
         prompt must not advertise that newer cut as its watermark, or
@@ -2386,7 +2490,13 @@ class AgentServer(
             viewer: Whose texts; ``None`` (a caller that is no command)
                 for everybody's.
         """
-        cut = self._input_history_cut
+        cut = max(
+            (
+                at for user, at in self._input_history_cuts
+                if viewer is None or viewer.owns(user)
+            ),
+            default=0.0,
+        )
         if since < cut:
             since = 0.0
         own = _EVERY_ROW if viewer is None else access.own_rows_sql(viewer)
@@ -3529,6 +3639,7 @@ class AgentServer(
         recovery: bool = False,
         lazy: bool = False,
         marker: dict[str, Any] | None = None,
+        compact: bool = False,
     ) -> None:
         """Replay recorded chat events for a previous chat session.
 
@@ -3610,6 +3721,11 @@ class AgentServer(
                 a finished one beside a ``trajectory`` stub, and the
                 page asks for the rest as its panels are opened
                 (:meth:`task_events_piece`).
+            compact: With *lazy*, the page shows a running task in
+                compact mode: the outline leaves out the panels compact
+                mode's Trajectory line stands for, and the page asks
+                for a full replay when the reader opens that line
+                (:func:`_replay_events`).
             marker: The ``replayDone`` the asker is sent once the replay
                 is over (``None``: none), told here as ``attached``
                 whether the tab was attached to a running task.  A
@@ -3803,7 +3919,7 @@ class AgentServer(
             # same view, judged again.
             self._replay_session(
                 shown[0], tab_id, task_id=shown[1] or None, conn_id=conn_id,
-                replay_id=replay_id, lazy=lazy, marker=marker,
+                replay_id=replay_id, lazy=lazy, marker=marker, compact=compact,
             )
             return
         _race_delay()  # test hook: widens the attach-to-commit window
@@ -4010,6 +4126,7 @@ class AgentServer(
                 replayed_events = _ending_with_row_totals(
                     _replay_events(
                         result, live_events, str(result.get("task_id") or ""), lazy, live=True,
+                        compact=compact,
                     ),
                     row_at_cut,
                 )
@@ -4067,7 +4184,7 @@ class AgentServer(
             # block follows the frames above.  A run whose row was
             # deleted meanwhile is replayed once more too, without it.)
             self._replay_session(
-                chat_id, tab_id, task_id, conn_id, replay_id, recovery, lazy, marker,
+                chat_id, tab_id, task_id, conn_id, replay_id, recovery, lazy, marker, compact,
             )
             return
         self._emit_pending_ask(tab_id)
@@ -5133,9 +5250,8 @@ class AgentServer(
 
         ``attached: true`` marks the broadcast as a viewer catching up
         on a run already going (a reload's replay, a history open) as
-        opposed to a run starting: the page opens Task Info and folds
-        the other sections of its side panel for a STARTING run
-        (``main.js`` ``showMetaSectionsForRun``) and must not do so
+        opposed to a run starting: a phone folds its textbox for a
+        STARTING run (``main.js`` ``justStarted``) and must not do so
         for a replay.
 
         Args:
@@ -5423,7 +5539,7 @@ class AgentServer(
         anyway (a machine's frames are relayed to every client of the
         forwarding daemon) drops it unless its thread ends on that task.
         Like a ``task_events`` replay it carries the row's ``extra``:
-        the span it records is the time the Task Info panel shows for
+        the span it records is the time the Task Info line shows for
         the neighbour.
 
         The history read runs outside ``_state_lock``; another surface

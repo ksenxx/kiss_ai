@@ -11,11 +11,12 @@ layout decides about that is measured here, in a REAL headless Chromium
 against REAL servers (no mocks):
 
 * The help of "Drive my Chrome", the question of "Reset Server" and the
-  folder picker of the chat header's working directory each open next to
-  the control that asked, in the flow of the page (what follows them
-  moves down), and the page beside them still takes presses.
-* The sign-in panel the daemon asks for opens under the chat header the
-  same way; and with every former dialog open at once (those four, the
+  folder picker of the strip's working directory each open in the flow
+  of the page (what follows them moves down): the first two next to the
+  control that asked, the picker at the top of the chat pane; and the
+  page beside them still takes presses.
+* The sign-in panel the daemon asks for opens at the top of the chat pane
+  the same way; and with every former dialog open at once (those four, the
   Settings and Inject panels and the tips) nothing is modal or laid over
   the window.
 * The password view of a server with a remote password is the page
@@ -57,9 +58,17 @@ from kiss.tests.webapp.test_workspace_sections import (
     browser,  # noqa: F401  (module fixture used by param name)
 )
 
-# What stays in use beside whatever opens: the transcript, the composer
-# and a button of each docked panel.
-_BESIDE = ["#output", "#task-input", "#chats-refresh-btn", "#autocommit-btn"]
+# What stays in use beside whatever opens: the transcript, the
+# composer, a row of the docked Chats panel, and of the docked task-info
+# panel the first section's toggle and the refresh button of its strip.
+_BESIDE = [
+    "#output", "#task-input", "#new-chat-row",
+    "#meta-users .meta-section-toggle", "#app-refresh-btn",
+]
+
+# The grip of the chat pane, in the row of the panes' grips along the top of
+# the window: the first row of the chat pane starts where it ends.
+_CHAT_GRIP = '.pane-grip[data-pane="chat"]'
 
 # The password view as the page: the children of #app that still have a
 # box beside it, how the view is positioned and painted, and whether a
@@ -133,14 +142,15 @@ def test_help_reset_question_and_folder_picker_open_next_to_their_controls(brows
         page.locator("#settings-panel-close").click()
         expect(page.locator("#server-reset-confirm-modal")).to_be_hidden()
 
-        # "Choose ..." of the chat header's working directory opens the folder picker
-        # as a row between the header and the transcript, which it pushes down.
+        # "Choose ..." of the strip's working directory opens the folder picker
+        # as the first row of the chat pane, under the row of the panes' grips
+        # and over the transcript, which it pushes down.
         closed_chat = _rect(page, "#output")
         _open_workdir_picker(page)
-        header, picker, chat = (
-            _rect(page, sel) for sel in ("#chat-header", "#folder-picker", "#output")
+        grips, picker, chat = (
+            _rect(page, sel) for sel in (_CHAT_GRIP, "#folder-picker", "#output")
         )
-        assert picker["top"] == pytest.approx(header["bottom"], abs=1), (header, picker)
+        assert picker["top"] == pytest.approx(grips["bottom"], abs=1), (grips, picker)
         assert picker["left"] == pytest.approx(chat["left"], abs=1), (picker, chat)
         assert picker["right"] == pytest.approx(chat["right"], abs=1), (picker, chat)
         assert chat["top"] == pytest.approx(closed_chat["top"] + picker["height"], abs=1), (
@@ -156,8 +166,8 @@ def test_help_reset_question_and_folder_picker_open_next_to_their_controls(brows
 
 
 def test_sign_in_panel_and_every_former_dialog_at_once_cover_nothing(browser, harness):
-    """The sign-in panel is a row under the chat header; with all former dialogs open the
-    page still shows nothing modal and nothing over the window."""
+    """The sign-in panel is the first row of the chat pane; with all former dialogs open
+    the page still shows nothing modal and nothing over the window."""
     context, page, _ = _open_page(browser, harness)
     try:
         closed_chat = _rect(page, "#output")
@@ -170,10 +180,10 @@ def test_sign_in_panel_and_every_former_dialog_at_once_cover_nothing(browser, ha
         expect(panel).to_have_role("region")
         expect(panel).to_have_accessible_name("Sign in")
         expect(page.locator("#signin-modal-buttons button")).to_be_focused()
-        header, box, chat = (
-            _rect(page, sel) for sel in ("#chat-header", "#signin-modal", "#output")
+        grips, box, chat = (
+            _rect(page, sel) for sel in (_CHAT_GRIP, "#signin-modal", "#output")
         )
-        assert box["top"] == pytest.approx(header["bottom"], abs=1), (header, box)
+        assert box["top"] == pytest.approx(grips["bottom"], abs=1), (grips, box)
         assert box["left"] == pytest.approx(chat["left"], abs=1), (box, chat)
         assert box["right"] == pytest.approx(chat["right"], abs=1), (box, chat)
         assert chat["top"] == pytest.approx(closed_chat["top"] + box["height"], abs=1), (

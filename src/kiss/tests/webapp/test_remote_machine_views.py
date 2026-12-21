@@ -28,6 +28,7 @@ import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
 from kiss.agents.sorcar import machines as mach
+from kiss.tests.conftest import pick_in_strip
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
@@ -144,7 +145,7 @@ def test_machine_pick_shows_the_machines_explorer_and_source_control(
     try:
         assert page.evaluate(ROOT_PATHS) == [str(harness.work_dir), str(harness.plain_dir)]
         assert "README.md" in page.evaluate(FILE_NAMES)
-        page.select_option("#chat-machine", "box")
+        pick_in_strip(page, "chat-machine", "box")
         _wait_roots(page, [str(box.work)])
         page.wait_for_function(
             "() => (" + FILE_NAMES + ")().includes('box-notes.txt')", timeout=15000,
@@ -159,7 +160,7 @@ def test_machine_pick_shows_the_machines_explorer_and_source_control(
             timeout=15000,
         )
         # Home again: this daemon's repository and folders.
-        page.select_option("#chat-machine", "")
+        pick_in_strip(page, "chat-machine", "")
         _wait_branch(page, "main")
         _show(page, "explorer")
         _wait_roots(page, [str(harness.work_dir), str(harness.plain_dir)])
@@ -175,7 +176,7 @@ def test_a_file_of_the_machine_opens_and_saves_there(
 ) -> None:
     page = _open(browser, harness)
     try:
-        page.select_option("#chat-machine", "box")
+        pick_in_strip(page, "chat-machine", "box")
         page.wait_for_function(
             "() => (" + FILE_NAMES + ")().includes('box-notes.txt')", timeout=15000,
         )

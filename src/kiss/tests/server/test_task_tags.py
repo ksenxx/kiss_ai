@@ -3,7 +3,7 @@
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
 
-"""The Task Info panel's Tags row on the daemon: ``getTaskTags`` / ``setTaskTags``.
+"""The Task Info line's Tags row on the daemon: ``getTaskTags`` / ``setTaskTags``.
 
 A task's tags are derived when it ends and stored comma-joined in
 ``task_history.tags``.  ``getTaskTags`` reads them for the page that
@@ -458,12 +458,13 @@ def test_an_edit_in_one_browser_shows_in_the_other_and_in_the_chats_list() -> No
                 _context, page, _sent = _open_page(browser, harness)
                 page.set_viewport_size({"width": 1400, "height": 900})
                 page.on("pageerror", lambda error: errors.append(str(error)))
-                # The chat's task sits folded under its header, the Task Info list under its own.
+                # The chat's task sits folded under its header, the Task Info list under the
+                # line of that name in the task's transcript, which is on screen once the
+                # task's result is.
                 page.locator(f"{group} .history-chat-header > .history-chat-collapse").click()
                 page.locator(f"{group} .sidebar-item").click()
-                page.locator(
-                    '.meta-section-toggle[aria-controls="meta-section-info-body"]'
-                ).click()
+                expect(page.locator("#output .rc-body")).to_have_text("done", timeout=30000)
+                page.locator("#task-info > .tc-h").click()
                 pages.append(page)
             one, two = pages
             _wait_for_tags(pages, ["work", "testing", "paper"])

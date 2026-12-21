@@ -6,13 +6,13 @@
 
 Bug being reproduced — the remote webapp recognized the "Hey Sorcar" wake
 word but never transcribed the speech that followed.  The daemon's
-local listener captures and translates post-wake speech on the
+local listener captures and transcribes post-wake speech on the
 daemon's own microphone; in the browser nothing did: the page's
 ``voice.js`` only flashed the mic button on a wake, captured no audio,
 and the server had no handler to transcribe it.  The fix makes the
 page capture the utterance and ship it as ``{"type":
 "voiceTranscribe", "audio": <base64 16kHz mono s16le PCM>}`` over the
-WebSocket, and adds a server-side handler that translates the audio
+WebSocket, and adds a server-side handler that transcribes the audio
 with the same KISS transcription agent the local listener uses
 (:func:`kiss.server.speech.transcribe_pcm`) and replies
 with ``{"type": "voiceSpeech", "text": ..., "speaker": ...,
@@ -293,6 +293,7 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
         api = use_speech_api(
             self,
             heard={"text": "Soccer practice is at five.", "languages": [{"code": "en"}]},
+            written="en\nSoccer practice is at five.",
             words=("Soccer", " practice"),
         )
         ws = await self._connect_ok()
@@ -331,7 +332,7 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
         (session,) = api.sessions
         self.assertEqual(len(session["audio"]), 2 * 23999, "the two pieces, at 24 kHz")
         self.assertEqual([asked["pcm"] for asked in api.transcriptions], [spoken])
-        self.assertEqual(api.chats, [], "English: gpt-audio is not asked")
+        self.assertEqual(len(api.chats), 1, "the audio model writes the words, once")
 
         # An utterance that ends without audio is typed as nothing, and
         # what was sent ahead of it is given up there and then; one that
@@ -349,7 +350,9 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
             else:
                 await ws.close()
             await _until(session["closed"].is_set, "its session is closed")
-        self.assertEqual(len(api.transcriptions), 1, "nothing more was asked for")
+        self.assertEqual(
+            (len(api.transcriptions), len(api.chats)), (1, 1), "nothing more was asked for",
+        )
 
     @pytest.mark.live_api
     @unittest.skipUnless(
@@ -364,7 +367,7 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
         Synthesizes a sentence with the macOS TTS engine — the same
         real-audio technique the wake-listener tests use — sends it
         exactly as browser-mode voice.js does after a wake, and
-        requires the real gpt-audio translation to return the words.
+        requires the real gpt-audio transcription to return the words.
         """
         ws = await self._connect_ok()
         audio_b64 = _tts_pcm_base64(

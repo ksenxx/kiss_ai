@@ -3,11 +3,12 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// End-to-end tests for the time-remaining line of the Task Progress
-// subpanel (#meta-info-eta in media/chat.html, the tasketa block of
-// media/main.js).  A `taskUpdate` reply carries the update agent's
-// estimate of when the task finishes (etaAt, etaLowAt, etaHighAt, epoch
-// ms; zeros without one, kiss.server.task_update):
+// End-to-end tests for the time-remaining line of the task's progress
+// in the Task Info line of the chat (#meta-info-eta in media/chat.html,
+// the tasketa block of media/main.js).  A `taskUpdate` reply carries
+// the update agent's estimate of when the task finishes (etaAt,
+// etaLowAt, etaHighAt, epoch ms; zeros without one,
+// kiss.server.task_update):
 //
 // * the line words it as the time left, with the plausible range and
 //   the clock time of the finish, under the status line;
@@ -33,7 +34,8 @@ const {
   readyTabId,
 } = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {lastPoll, replyToPoll} = require('./remote_drawer_helpers');
+const {polls, lastPoll, replyToPoll} = require('./remote_drawer_helpers');
+const {sendHistory, makeSession} = require('./history_helpers');
 
 // Every page a test built: the runner closes them when it has ended.
 const openWindows = [];
@@ -46,13 +48,30 @@ const TICK_MS = 15000;
 const NOON = new Date(2026, 0, 15, 12, 0, 0).getTime();
 
 /**
+ * A task starts in the visible tab as the daemon announces it: the
+ * running status, the task's text and the `clear` that opens its
+ * transcript, where its Task Info line stands folded.
+ */
+function startTask(win, text) {
+  send(win, {type: 'status', running: true});
+  send(win, {type: 'setTaskText', text});
+  send(win, {type: 'clear', chat_id: 'chat-1'});
+}
+
+/** Open the Task Info line of the task on screen: a click on its header. */
+function openTaskInfo(win) {
+  click(win, win.document.querySelector('#output > #task-info > .tc-h'));
+}
+
+/**
  * Boot a remote page whose visible tab runs a task, at NOON on the
- * page's clock.  `desktop` (default true) is the (min-width: 900px)
- * media query: false boots the phone layout with its task-info drawer
- * open and its task out of compact mode, in which a phone-sized window
- * starts one (the Live card of the transcript then tells the progress,
- * compactMode.test.js).  `page.now` is what the page's Date.now()
- * returns.
+ * page's clock, with the Task Info line of the task open in the chat:
+ * the task's progress shows there, and its update is polled.
+ * `desktop` (default true) is the (min-width: 900px) media query:
+ * false boots the phone layout with its task out of compact mode, in
+ * which a phone-sized window starts one (the Live card of the
+ * transcript then tells the progress, compactMode.test.js).
+ * `page.now` is what the page's Date.now() returns.
  */
 function runningPage(opts) {
   const {desktop = true} = opts || {};
@@ -71,11 +90,9 @@ function runningPage(opts) {
   const page = {win, posted, clock, now: NOON};
   win.Date.now = () => page.now;
   send(win, {type: 'configData', config: {work_dir: '/cfg/dir'}, apiKeys: {}});
-  if (!desktop) {
-    click(win, win.document.getElementById('compact-btn'));
-    click(win, win.document.getElementById('meta-drawer-btn'));
-  }
-  send(win, {type: 'status', running: true});
+  startTask(win, 'convert the files');
+  if (!desktop) click(win, win.document.getElementById('compact-btn'));
+  openTaskInfo(win);
   return page;
 }
 
@@ -121,6 +138,16 @@ function etaLine(page) {
   return page.win.document.getElementById('meta-info-eta').textContent;
 }
 
+/** Assert that the Chats list says *time* under the chat and under its task. */
+function assertHistoryLines(page, time) {
+  const lines = Array.from(
+    page.win.document.querySelectorAll('#history-list .sidebar-item-sub'),
+    line => line.textContent,
+  );
+  const line = time + ' \u00b7 this machine';
+  assert.deepStrictEqual(lines, [line, line]);
+}
+
 /** How many countdown timers the page keeps. */
 function etaTimers(page) {
   return page.clock.intervals.filter(iv => iv.ms === TICK_MS).length;
@@ -146,10 +173,15 @@ async function main() {
       etaLine(page),
       `About 12 min left (8 to 20 min), done around ${done}`,
     );
-    // One line of the subpanel, between the status and the report.
+    // One line of the progress block, between the status and the
+    // report.
     assert.strictEqual(line.previousElementSibling.id, 'meta-info-status');
     assert.strictEqual(line.nextElementSibling.id, 'meta-info-content');
     assert.strictEqual(line.parentElement.id, 'meta-info');
+    assert.ok(
+      page.win.document.querySelector('#output > #task-info').contains(line),
+      'the block is part of the Task Info line of the chat',
+    );
     assert.strictEqual(line.getAttribute('role'), 'timer');
     assert.strictEqual(etaTimers(page), 1);
     // 30 s on, the rounded minutes are the same; at 45 s they drop.
@@ -293,10 +325,15 @@ async function main() {
     assert.strictEqual(etaTimers(page), 0);
     advance(page, 30000);
     assert.strictEqual(etaLine(page), '', 'nothing counts on');
-    // The next task has no estimate until its own update brings one.
-    send(page.win, {type: 'status', running: true});
+    // The next task has no estimate until its own update brings one:
+    // its line comes folded, and is asked for once the reader opens it.
+    startTask(page.win, 'convert the rest');
     assert.strictEqual(etaLine(page), '');
     assert.strictEqual(etaTimers(page), 0);
+    const asked = polls(page).length;
+    openTaskInfo(page.win);
+    assert.strictEqual(polls(page).length, asked + 1, 'asked when opened');
+    assert.strictEqual(etaLine(page), '');
     estimate(page, 3, 2, 5);
     assert.strictEqual(
       etaLine(page),
@@ -328,32 +365,88 @@ async function main() {
     assert.strictEqual(etaTimers(page), 1);
   });
 
-  await test('the phone drawer counts down too, and a task that ends behind a file view stops the countdown', () => {
+  await test('the Task Info line of a phone counts down too, also behind a file view, and a task that ends there stops the countdown', () => {
     const page = runningPage({desktop: false});
     const {win} = page;
     const chat = readyTabId(page.posted);
+    const taskInfo = win.document.getElementById('task-info');
     estimate(page, 12, 8, 20);
     const done = clockLabel(page, NOON + 12 * MIN);
     assert.strictEqual(
       etaLine(page),
       `About 12 min left (8 to 20 min), done around ${done}`,
     );
-    // A file view takes the screen: the panel stays the chat's.
+    // A file view takes the screen in the chat's place, and the Task
+    // Info line leaves it with the chat.
     send(win, {
       type: 'fileContent',
       name: 'report.html',
       path: '/cfg/dir/reports/report.html',
       content: '<h1>report</h1>',
     });
-    assert.notStrictEqual(win._testApi.getActiveTabId(), chat);
+    const file = win._testApi.getActiveTabId();
+    assert.notStrictEqual(file, chat);
+    assert.notStrictEqual(taskInfo.parentNode.id, 'output');
     advance(page, 45000);
+    // Back on the chat the line stands open as it was left, and its
+    // estimate was counted down meanwhile.
+    win._testApi.switchToTab(chat);
+    assert.strictEqual(taskInfo.parentNode.id, 'output');
+    assert.ok(!taskInfo.classList.contains('collapsed'));
     assert.strictEqual(
       etaLine(page),
       `About 11 min left (7 to 19 min), done around ${done}`,
     );
+    // The task ends while the file view is shown.
+    win._testApi.switchToTab(file);
     send(win, {type: 'task_done', tabId: chat});
     assert.strictEqual(etaLine(page), '');
     assert.strictEqual(etaTimers(page), 0);
+  });
+
+  await test('a Chats row whose daemon sent no estimate counts down to the one Task Progress shows', () => {
+    const page = runningPage();
+    // A daemon of an earlier release lists its running task with no
+    // etaAt for as long as the task runs (an install leaves such a
+    // daemon running until its tasks end; an older registered machine
+    // is one too).  The row promises no estimate.
+    const row = makeSession({is_running: true});
+    sendHistory(page.win, page.posted, [row]);
+    assertHistoryLines(page, 'running');
+    // That daemon does answer Task Progress: its estimate of the task
+    // (replyToPoll names task-1, the row's) is the row's too.
+    estimate(page, 12, 8, 20);
+    assert.strictEqual(
+      etaLine(page),
+      'About 12 min left (8 to 20 min), done around ' +
+        clockLabel(page, NOON + 12 * MIN),
+    );
+    assertHistoryLines(page, '12m left');
+    // A daemon that sends its estimate with the row is believed first;
+    // rows rebuilt without one count down to the panel's again.
+    sendHistory(page.win, page.posted, [
+      Object.assign({}, row, {etaAt: page.now + 3 * MIN}),
+    ]);
+    assertHistoryLines(page, '3m left');
+    sendHistory(page.win, page.posted, [row]);
+    assertHistoryLines(page, '12m left');
+    // An update that answers without an estimate leaves the panel and
+    // the row with none.
+    update(page, {});
+    assert.strictEqual(etaLine(page), '');
+    assertHistoryLines(page, 'running');
+    // An estimate counts without a report too (the run that follows an
+    // answer of nothing but the estimate), until the daemon has no
+    // update of the task (its machine cannot be reached).
+    update(page, {content: '', running: true, etaAt: page.now + 9 * MIN});
+    assert.strictEqual(
+      etaLine(page),
+      'About 9 min left, done around ' + clockLabel(page, NOON + 9 * MIN),
+    );
+    assertHistoryLines(page, '9m left');
+    update(page, {exists: false});
+    assert.strictEqual(etaLine(page), '');
+    assertHistoryLines(page, 'running');
   });
 
   report('taskProgressEta');

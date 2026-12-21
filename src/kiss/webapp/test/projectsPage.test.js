@@ -32,9 +32,9 @@
 //   how loud, and a button that plays it) and "Notifications" show the
 //   project's own choices, else this browser's, which they follow; Save
 //   stores what differs from the browser;
-// * the chat header's project drop-down puts a chat in a project, and a
-//   chat in a project runs in the project's default working directory,
-//   whatever folder was picked for it in the header.
+// * the project drop-down of the bottom strip puts a chat in a project,
+//   and a chat in a project runs in the project's default working
+//   directory, whatever folder was picked for it in the strip.
 //
 // chatFolderRule.test.js and chatModelRule.test.js cover what a
 // project's default folder and default model mean for its chats.
@@ -56,6 +56,9 @@ const {
   typeInto,
   sleep,
   pickMachine,
+  stripButton,
+  stripLabel,
+  flushMicrotasks,
 } = require('./simplify2_harness');
 const {makeRunner, all, key} = require('./ui_antipattern_harness');
 const {currentDir, pick: pickWorkDir, CHOOSE} = require('./workdir_helpers');
@@ -1944,8 +1947,8 @@ test('the folder dialog open in a panel is no part of the panel\u2019s form: a p
   press(win, panel, 'project-save');
   assert.ok(panel.querySelector('.project-name').disabled, 'the form is locked');
   assert.strictEqual(dialog.querySelectorAll(':disabled').length, 0);
-  // The answer closes the page, and the dialog with it; the chat
-  // header then opens it under itself, in use.
+  // The answer closes the page, and the dialog with it; the strip's
+  // folder drop-down then opens it at the top of the chat, in use.
   const save = lastMsg(posted, 'saveProject');
   send(win, {type: 'projectSaved', id: 'p2', requestId: save.requestId});
   assert.deepStrictEqual([projectsTabs(win).length, dialog.hidden], [0, true]);
@@ -1976,7 +1979,7 @@ function submit(win, posted, prompt) {
   return lastMsg(posted, 'submit');
 }
 
-test('the chat header\u2019s project drop-down puts the chat in a project; the chat then runs in the project\u2019s default folder, on which the header\u2019s folder drop-down is locked: a folder picked there has no say', () => {
+test('the strip\u2019s project drop-down puts the chat in a project; the chat then runs in the project\u2019s default folder, on which the strip\u2019s folder drop-down is locked: a folder picked there has no say', () => {
   // No page script: the sidebar's row opens nothing, the rest works.
   const {win, posted, getState} = openPage([]);
   click(win, byId(win, 'projects-row'));
@@ -1984,12 +1987,15 @@ test('the chat header\u2019s project drop-down puts the chat in a project; the c
   const wrap = byId(win, 'chat-project-wrap');
   const select = byId(win, 'chat-project');
   const folders = byId(win, 'chat-workdir');
-  /** The header's folder drop-down shows `dir`, takes no pick and says why. */
+  // What the strip shows of the folder drop-down is its button: the
+  // tooltip is the button's.
+  const foldersButton = stripButton(win, 'chat-workdir');
+  /** The strip's folder drop-down shows `dir`, takes no pick and says why. */
   const locked = dir => {
     assert.strictEqual(currentDir(win), dir);
     assert.ok(folders.disabled);
     assert.strictEqual(
-      folders.title,
+      foldersButton.title,
       'This chat runs in the default working directory of its project: ' + dir,
     );
   };
@@ -2004,12 +2010,12 @@ test('the chat header\u2019s project drop-down puts the chat in a project; the c
   assert.ok(!wrap.hidden && !byId(win, 'chat-project-sep').hidden);
   assert.deepStrictEqual(optionLabels(select), ['Default', 'Paper', 'Site']);
   assert.strictEqual(select.value, '');
-  assert.strictEqual(wrap.querySelector('.chat-header-select-label').textContent, 'Default');
+  assert.strictEqual(stripLabel(win, 'chat-project'), 'Default');
   // Task Info names the budget the chat's next task runs under: the
   // Settings sheet's for a chat in no project.
   const budget = byId(win, 'meta-max-budget');
   assert.strictEqual(budget.textContent, '$25.00');
-  // In no project the chat runs in the folder picked in the header.
+  // In no project the chat runs in the folder picked in the strip.
   pickWorkDir(win, '/work/other');
   confirmWorkDir(win, posted);
   assert.strictEqual(lastMsg(posted, 'pickWorkDir').workDir, '/work/other');
@@ -2020,12 +2026,12 @@ test('the chat header\u2019s project drop-down puts the chat in a project; the c
   // sends it with the chat's first task.
   pickOption(win, select, 'p1');
   assert.strictEqual(lastMsg(posted, 'setChatProject'), null);
-  assert.strictEqual(wrap.querySelector('.chat-header-select-label').textContent, 'Paper');
+  assert.strictEqual(stripLabel(win, 'chat-project'), 'Paper');
   const tabId = win._testApi.getActiveTabId();
   assert.deepStrictEqual(plain(getState().tabProjectPicks), {[tabId]: 'p1'});
   assert.strictEqual(budget.textContent, '$7.00', 'the budget of Paper');
   // The chat runs in the project's folder from now on, whatever was
-  // picked for it in the header, whose drop-down is locked on that
+  // picked for it in the strip, whose drop-down is locked on that
   // folder.  Nothing is asked of the daemon, whose default folder
   // stays as it is; a repaint of the projects changes nothing.
   locked('/work/paper');
@@ -2071,14 +2077,15 @@ test('the chat header\u2019s project drop-down puts the chat in a project; the c
   );
   // Another page puts the chat back in Paper, then takes it out of its
   // project: its folder follows.  In no project the chat is back in
-  // the folder picked for it in the header, which takes picks again.
+  // the folder picked for it in the strip, which takes picks again.
   send(win, {type: 'chatProject', chatId: 'c9', projectId: 'p1'});
   locked('/work/paper');
   send(win, {type: 'chatProject', chatId: 'c9', projectId: ''});
   assert.strictEqual(select.value, '');
   assert.strictEqual(currentDir(win), '/work/other');
   assert.ok(!folders.disabled);
-  assert.ok(!folders.title.includes('project'));
+  assert.strictEqual(foldersButton.title, 'The next task runs in /work/other');
+  assert.strictEqual(stripLabel(win, 'chat-project'), 'Default');
   assert.strictEqual(lastMsg(posted, 'setWorkDir'), null, 'no default was written');
   // A deleted project is no pick any more.
   send(win, {type: 'chatProject', chatId: 'c9', projectId: 'p2'});
@@ -2087,6 +2094,78 @@ test('the chat header\u2019s project drop-down puts the chat in a project; the c
   assert.strictEqual(select.value, '');
   send(win, {type: 'projects', projects: []});
   assert.ok(wrap.hidden);
+});
+
+// The page with media/searchSelect.js, as chat.html loads it: the
+// select holds the projects and is never shown, its button opens the
+// list.  A list follows its select through a MutationObserver, whose
+// records a browser delivers once the code that changed the select has
+// returned: `await flushMicrotasks()` is that moment here.
+const projectListTest = test('the strip\u2019s project drop-down is its button: it reads the chat\u2019s project, a press opens the list of the projects, which a search narrows, and a pick there puts the chat in the project', async () => {
+  const {win, posted, getState} = openPage(['searchSelect.js']);
+  const paper = project('p1', 'Paper', {
+    settings: {default_work_dir: '/work/paper'},
+  });
+  send(win, {
+    type: 'projects',
+    projects: [paper, project('p2', 'Site')],
+    chatProjects: {},
+  });
+  await flushMicrotasks();
+  const select = byId(win, 'chat-project');
+  const button = stripButton(win, 'chat-project');
+  const list = button.nextElementSibling;
+  const entries = () =>
+    all(win, '#chat-project-list > .search-select-item').map(e => [
+      e.textContent,
+      e.getAttribute('aria-selected'),
+    ]);
+  assert.ok(select.hidden, 'the select is never shown');
+  assert.deepStrictEqual(
+    [button.textContent, button.title, button.disabled, select.title],
+    ['Project: Default', 'The project this chat is in', false, ''],
+  );
+
+  // The list: an entry for every project after "Default", the one the
+  // chat is in marked as such.  The daemon sends the projects by
+  // itself: nothing is asked of it as the list opens.
+  posted.length = 0;
+  click(win, button);
+  assert.ok(!list.hidden, 'the list is open');
+  assert.deepStrictEqual(plain(posted), []);
+  assert.deepStrictEqual(entries(), [
+    ['Default', 'true'],
+    ['Paper', 'false'],
+    ['Site', 'false'],
+  ]);
+  typeInto(win, list.querySelector('.search-select-search'), 'pa');
+  assert.deepStrictEqual(entries(), [['Paper', 'false']]);
+
+  // A pick in the list is a pick in the select: the chat is in Paper,
+  // and runs in its folder, on which the folder drop-down is locked.
+  click(win, list.querySelector('.search-select-item'));
+  assert.ok(list.hidden, 'a pick closes the list');
+  assert.deepStrictEqual(
+    [select.value, stripLabel(win, 'chat-project')],
+    ['p1', 'Paper'],
+  );
+  const tabId = win._testApi.getActiveTabId();
+  assert.deepStrictEqual(plain(getState().tabProjectPicks), {[tabId]: 'p1'});
+  await flushMicrotasks();
+  assert.strictEqual(currentDir(win), '/work/paper');
+  assert.ok(
+    stripButton(win, 'chat-workdir').disabled,
+    'the folder drop-down takes no pick',
+  );
+  // The list shows the pick the next time it opens.
+  click(win, button);
+  assert.deepStrictEqual(entries(), [
+    ['Default', 'false'],
+    ['Paper', 'true'],
+    ['Site', 'false'],
+  ]);
+  click(win, button);
+  assert.ok(list.hidden, 'a second press closes it');
 });
 
 test('a prompt sent right after a project is picked goes out at once, in the project\u2019s folder; a task for another machine names neither', () => {
@@ -2218,4 +2297,6 @@ test('the page names the product by its brand, and a panel is blank while the da
   assert.strictEqual(shown(modelButton(panel)), 'base');
 });
 
-folderDialogTest.then(() => report('projectsPage'));
+Promise.all([folderDialogTest, projectListTest]).then(() =>
+  report('projectsPage'),
+);

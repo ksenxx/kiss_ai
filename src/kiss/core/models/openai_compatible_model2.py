@@ -59,6 +59,7 @@ from kiss.core.models.openai_compatible_model import (
     _terminal_error,
 )
 from kiss.core.models.stream_abort import shutdown_pool_sockets
+from kiss.core.prompt_cache_keepalive import PingFailedError
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +353,55 @@ def _with_conversation_breakpoint(items: list[Any]) -> list[Any]:
 # (``evidence/OB/live_max_tokens.out``).
 _PING_TIMEOUT_SECONDS = 30.0
 _PING_MAX_OUTPUT_TOKENS = 1
+# The events a Responses stream ends with; each carries the response and its usage.
+_PING_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed"})
+
+
+def _ping_streamed(create: Callable[..., Any], **kwargs: Any) -> Any:
+    """Send a keep-alive ping as a streamed request and return the event its stream ends with.
+
+    The ping of a step that was streamed: OpenRouter keeps the thinking of
+    a Claude conversation's earlier turns only in a request sent the way
+    their replies came, so the same request sent unstreamed is a shorter
+    prompt, which reads the cache up to the first turn that thought and
+    writes the rest again.  Measured on 2026-12-19, the third step of a
+    conversation sent again under a cap of 1: streamed, ``claude-opus-5.5``
+    read 22,842 of 22,844 tokens and wrote none, ``claude-fable-5.2`` read
+    22,751 of 22,753; unstreamed, the first read 22,596 and wrote 122 and
+    the second read none and wrote 22,721
+    (``evidence/p1/stream_claude-opus-5.5-max_adf9868d9fb8.json``,
+    ``evidence/p1/stream_claude-fable-5.2-max_639c348a41f7.json``).  A
+    conversation whose steps were not streamed is the mirror image: its
+    unstreamed ping read all 22,930 tokens and a streamed one 22,593
+    (``evidence/p1/stream_claude-opus-5.5-max_44f5683d84c4.json``).  In the
+    14 days before, 2,884 of the 3,045 pings of Claude models through
+    OpenRouter, all unstreamed after streamed steps, wrote the conversation
+    again (``evidence/p1/history_baseline.txt``).
+
+    Args:
+        create: The SDK call that opens the stream (``client.responses.create``).
+        **kwargs: Its keyword arguments, without ``stream``.
+
+    Returns:
+        The event that ends the stream.  Its ``response`` has the ping's
+        usage, and its ``type`` says whether that response failed, which
+        the response's own ``status``, an optional field, need not.
+
+    Raises:
+        KISSError: The stream ended without such an event, or with a bare
+            ``error`` event, which carries the error itself and no response;
+            the peer may keep the stream open after it.
+    """
+    with create(stream=True, **kwargs) as events:
+        for event in events:
+            kind = getattr(event, "type", "")
+            if kind == "error":
+                detail = OpenAICompatibleModel2._failure_detail(event)
+                raise KISSError(f"The stream of a keep-alive ping ended with an error: {detail}")
+            if kind in _PING_TERMINAL_EVENTS:
+                return event
+    raise KISSError("The stream of a keep-alive ping ended without a response.")
+
 
 # ``claude-<tier>-<major>[.<minor>]``, or ``claude-<major>.<minor>-<tier>``
 # as the 3.x ids spell it.
@@ -513,10 +563,10 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         )
         self._pending_function_calls: list[dict[str, str]] = []
         # The request sent last, kept where a keep-alive ping may re-send it
-        # (keep_prompt_cache_warm): a copy of its kwargs and the client it
-        # went through; None once a ping showed that the cache no longer
-        # holds it.
-        self._last_request: tuple[dict[str, Any], Any] | None = None
+        # (keep_prompt_cache_warm): a copy of its kwargs, the client it
+        # went through and whether it was streamed; None once a ping showed
+        # that the cache no longer holds it.
+        self._last_request: tuple[dict[str, Any], Any, bool] | None = None
         # The client of the keep-alive pings, built with ``self.client``
         # (_ensure_client); None where no ping is sent.
         self._ping_client: Any = None
@@ -603,8 +653,9 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         The single place a turn talks to ``responses.create``; a keep-alive
         ping sends the same request again (:meth:`keep_prompt_cache_warm`),
         from a copy taken here, kept with the client the request goes
-        through: the conversation the kwargs share their items with is
-        edited and grows while the tool calls run.
+        through and with whether it is streamed: the conversation the
+        kwargs share their items with is edited and grows while the tool
+        calls run.
 
         Args:
             kwargs: The request kwargs; ``stream`` is set here when
@@ -619,7 +670,11 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             # A value of the caller's that cannot be copied (a read-only
             # mapping) raises here: the request is sent as ever, and not pinged.
             with contextlib.suppress(Exception):
-                self._last_request = (copy.deepcopy(kwargs), self.client)
+                self._last_request = (
+                    copy.deepcopy(kwargs),
+                    self.client,
+                    self.token_callback is not None,
+                )
         if self.token_callback is not None:
             return self._stream_request(self.client.responses.create, kwargs, self._consume_stream)
         # Billed already (see _consume_stream): a failed status, a parse
@@ -666,10 +721,11 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         12,424 and wrote 121 (``evidence/B/ping_240_330_arm_control.out``,
         ``evidence/B/ping_240_330_arm_ping.out``).  The ping is the request
         the last step sent, with its prompt, tools, reasoning and
-        ``cache_control``, so it reads the very entries the next request
-        looks for and writes nothing; the conversation, which by now ends
-        with the reply whose tool calls are running, is not read.  Its
-        output is capped at :data:`_PING_MAX_OUTPUT_TOKENS`, whatever cap
+        ``cache_control``, streamed if the step was
+        (:func:`_ping_streamed`), so it reads the very entries the next
+        request looks for and writes nothing; the conversation, which by
+        now ends with the reply whose tool calls are running, is not read.
+        Its output is capped at :data:`_PING_MAX_OUTPUT_TOKENS`, whatever cap
         the step's ``extra_body`` named, except where the thinking budget
         of the request as it was sent follows the cap
         (:func:`_output_cap_sets_thinking_budget`): there the request goes
@@ -714,41 +770,59 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         Raises:
             TimeoutError: No reply within :data:`_PING_TIMEOUT_SECONDS`, or
                 the task was stopped meanwhile.  The request went down
-                with the pool it was sent through, which is the ping's own.
+                with the pool it was sent through, which is the ping's own:
+                a connection still being set up fails there and is closed
+                when it arrives, so nothing is sent once this is raised.
+            PingFailedError: The reply reports a failure of its own (the
+                status ``failed``, an ``error``, or a stream that ends with
+                ``response.failed``).  What it says it read is billed, so
+                the error carries the reply.
+            KISSError: The stream of a streamed ping ended without a
+                response, or with an ``error`` event.
             Exception: What the SDK raised for a ping the gateway refused.
         """
         last_request, ping_client = self._last_request, self._ping_client
         if last_request is None or ping_client is None or not self._pings_prompt_cache():
             return None
-        request, client = last_request
+        request, client, streamed = last_request
         if client is not self.client:
             return None
+        # ``stream`` is the SDK's to set.  ``stream_options`` belong to a
+        # stream: a streamed ping keeps the step's (they are no part of the
+        # cap), an unstreamed one sends none, as OpenAI answers them without
+        # ``stream`` with HTTP 400 (_blocking_request drops the step's too).
+        dropped = ("stream",) if streamed else ("stream", "stream_options")
         # The SDK merges the extra body into the request last: what it names
         # is what was sent, and a cap set beside it would be replaced.
         extra_body = {
             key: value
             for key, value in (request.get("extra_body") or {}).items()
-            if key not in ("stream", "stream_options")
+            if key not in dropped
         }
         reasoning = {**request, **extra_body}.get("reasoning")
         if not _output_cap_sets_thinking_budget(self.model_name, reasoning):
             extra_body["max_output_tokens"] = _PING_MAX_OUTPUT_TOKENS
         kwargs = {**request, "timeout": _PING_TIMEOUT_SECONDS, "extra_body": extra_body}
-        kwargs.pop("stream", None)
-        kwargs.pop("stream_options", None)
+        for key in dropped:
+            kwargs.pop(key, None)
+        create = ping_client.responses.create
         # No SDK retries: a failed ping is just a cold cache, and the agent
         # thread waits for this request when the tool call ends.  The SDK
         # timeout bounds the silence between bytes only, so the request as
-        # a whole gets the same deadline and is torn down at once when the
-        # task is stopped (the keep-alive thread carries its stop event).
+        # a whole, a stream to its last event, gets the same deadline and
+        # is torn down at once when the task is stopped (the keep-alive
+        # thread carries its stop event).  The teardown is of the httpx
+        # client, whose pools it aborts (the SDK's client holds none): a
+        # connection still being set up fails the request there, so a ping
+        # given up is not sent when its address lookup returns at last.
         outcome: dict[str, Any] = {}
         deadline = time.monotonic() + _PING_TIMEOUT_SECONDS
         _await_call(
             outcome,
-            ping_client.responses.create,
+            partial(_ping_streamed, create) if streamed else create,
             kwargs,
             deadline,
-            partial(shutdown_pool_sockets, ping_client),
+            partial(shutdown_pool_sockets, ping_client._client),
             "openai-keepalive-ping",
         )
         if "response" not in outcome:
@@ -761,7 +835,18 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
                     "or at the task's stop"
                 )
             raise outcome["error"]
-        response = outcome["response"]
+        reply = outcome["response"]
+        # A streamed ping's reply is the event its stream ended with
+        # (_ping_streamed): ``response.failed`` says that the response
+        # failed, which the response itself need not say again.
+        response = reply.response if streamed else reply
+        if (
+            (streamed and reply.type == "response.failed")
+            or _get_attr_or_key(response, "status") == "failed"
+            or _get_attr_or_key(response, "error")
+        ):
+            detail = self._failure_detail(response) or "no error given"
+            raise PingFailedError(f"keep-alive ping answered as failed: {detail}", response)
         _, _, cache_read, *cache_writes = self.extract_input_output_token_counts_from_response(
             response
         )

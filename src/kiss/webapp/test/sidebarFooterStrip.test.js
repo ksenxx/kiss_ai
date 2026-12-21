@@ -4,24 +4,27 @@
 // add your name here
 
 // End-to-end (JSDOM) tests, driving the real chat.html + api.js +
-// terminalTab.js + main.js, for the strip under the Chats list
-// (#sidebar-footer) and the one under the task-info panel
-// (#meta-footer), the tiles of that panel's Apps tab and the rows over
+// terminalTab.js + main.js, for the strip under the sections of the
+// task-info panel (#meta-footer), the tiles of that panel's Apps tab,
+// the repository lines of the composer's "..." menu and the rows over
 // the Chats list:
-// * the Chats strip holds the user's name, the three appearance
-//   buttons and the two text size buttons; the theme button says what
-//   a press switches to, the contrast and auto buttons are pressed
-//   while on;
-// * the task-info strip holds Git commit and Create pull request, and
-//   nothing else; Terminal, Browser and Office are tiles of the Apps
-//   tab, an icon over its name each;
+// * the strip holds the button that reloads the app (the reload
+//   itself: refreshButtons.test.js), the three appearance buttons and
+//   the two text size buttons, and no name, whatever the daemon says
+//   of its user; the theme button says what a press switches to, the
+//   contrast and auto buttons are pressed while on;
+// * the strip ends the task-info panel and the Chats list ends the
+//   Chats panel, which has no strip (Git commit and Create pull
+//   request are lines of the "..." menu); Terminal, Browser and Office
+//   are tiles of the Apps tab, an icon over its name each;
 // * "+ New", Projects and Settings are the rows over the Chats list;
 //   "+ New" opens a new chat as the composer's New chat button does,
 //   Settings opens the settings sheet and closes it again;
 // * a button, tile or row leaves the drawer that would cover what it
 //   opens (Terminal, Browser and Git commit the task-info drawer,
 //   "+ New" and Settings the Chats drawer), while a docked desktop
-//   panel stays; closing the Settings sheet hands the focus to the row
+//   panel stays and the theme button, which opens nothing, leaves its
+//   drawer open; closing the Settings sheet hands the focus to the row
 //   that opened it, or to the drawer's toggle when the row went off
 //   screen with its drawer, as the Explorer's folder dialog does when
 //   it closes after the task-info drawer;
@@ -52,8 +55,7 @@ const {
 } = require('./ui_antipattern_harness');
 const {rootRows} = require('./workdir_helpers');
 const {
-  CHATS_STRIP,
-  INFO_STRIP,
+  STRIP_BUTTONS,
   APP_TILES,
   CHATS_ROWS,
   windows,
@@ -67,7 +69,7 @@ const PHONE_UA =
 
 const {test, report} = makeRunner({windows});
 
-/** The button of the Chats strip that moves the text size by `step` px. */
+/** The button of the strip that moves the text size by `step` px. */
 function fontButton(win, step) {
   return win.document.querySelector('[data-font-step="' + step + '"]');
 }
@@ -111,26 +113,31 @@ async function openFile(win, name) {
 }
 
 async function main() {
-  await test('the Chats strip: user, appearance, text size', async () => {
+  await test('the strip: refresh, appearance, text size', async () => {
     const errors = [];
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', err => errors.push(String(err)));
     const {win} = makeStripPage({virtualConsole});
     const body = win.document.body;
-    const footer = byId(win, 'sidebar-footer');
+    const footer = byId(win, 'meta-footer');
     const theme = byId(win, 'theme-btn');
     const contrast = byId(win, 'contrast-btn');
     const auto = byId(win, 'theme-auto-btn');
+    // A daemon may say who its user is: the strip shows its buttons
+    // and nothing else, the refresh button first and the appearance
+    // group, which holds the others, after it.
     send(win, {type: 'configData', config: {}, apiKeys: {}, user: 'alice'});
-    const user = footer.firstElementChild;
-    assert.strictEqual(user.id, 'sidebar-user');
-    assert.strictEqual(user.textContent, 'alice');
-    assert.strictEqual(user.title, 'alice', 'the tooltip of a cut name');
+    assert.strictEqual(footer.textContent.trim(), '');
     assert.deepStrictEqual(
-      stripButtons(win, 'sidebar-footer').map(buttonName),
-      CHATS_STRIP,
+      Array.from(footer.children, part => part.getAttribute('aria-label')),
+      ['Refresh the app', 'Appearance'],
     );
-    stripButtons(win, 'sidebar-footer').forEach(assertNamed);
+    assert.strictEqual(footer.lastElementChild.getAttribute('role'), 'group');
+    assert.deepStrictEqual(
+      stripButtons(win, 'meta-footer').map(buttonName),
+      STRIP_BUTTONS,
+    );
+    stripButtons(win, 'meta-footer').forEach(assertNamed);
 
     // The theme button names the palette a press switches to, under
     // that palette's icon (a moon while light, a sun while dark).
@@ -166,7 +173,7 @@ async function main() {
     assert.strictEqual(auto.getAttribute('aria-pressed'), 'true');
     click(win, theme);
     assert.strictEqual(auto.getAttribute('aria-pressed'), 'false');
-    stripButtons(win, 'sidebar-footer').forEach(assertNamed);
+    stripButtons(win, 'meta-footer').forEach(assertNamed);
 
     win.close();
     await settle();
@@ -177,14 +184,9 @@ async function main() {
     const {win, posted, xterm} = makeStripPage();
     const info = byId(win, 'meta-panel');
     const sheet = byId(win, 'settings-panel');
-    assert.deepStrictEqual(
-      stripButtons(win, 'meta-footer').map(buttonName),
-      INFO_STRIP,
-    );
-    stripButtons(win, 'meta-footer').forEach(assertNamed);
     // The apps are tiles of the Apps tab, the first of its section and
     // the one on show: an icon over the app's name, named for a screen
-    // reader and on hover as its strip button was.
+    // reader and on hover.
     const tiles = stripButtons(win, 'meta-launcher');
     assert.deepStrictEqual(tiles.map(buttonName), APP_TILES);
     assert.deepStrictEqual(
@@ -199,10 +201,16 @@ async function main() {
     }
     assert.ok(!byId(win, 'meta-launcher-pane').hidden, 'the Apps tab shows');
     assert.strictEqual(win.document.getElementById('settings-btn'), null);
-    // Each strip ends its panel.
-    for (const strip of ['sidebar-footer', 'meta-footer']) {
-      assert.strictEqual(byId(win, strip).nextElementSibling, null, strip);
-    }
+    // The strip ends the task-info panel.  The Chats panel has none:
+    // under its list is only the bar a dragged chat is dropped on to
+    // leave its project, hidden until such a chat is dragged.
+    assert.strictEqual(info.lastElementChild, byId(win, 'meta-footer'));
+    assert.strictEqual(
+      byId(win, 'sidebar').querySelector('.sidebar-tool-btn'),
+      null,
+    );
+    const dropBar = byId(win, 'history-list').nextElementSibling;
+    assert.ok(dropBar.hidden && !dropBar.nextElementSibling);
     /** Click the button `id` of the open task-info drawer. */
     const clickInInfoDrawer = id => {
       if (!info.classList.contains('open')) {
@@ -233,20 +241,26 @@ async function main() {
       : ['dark', 'light'];
     clickInInfoDrawer('office-btn');
     assert.ok(!info.classList.contains('open'), 'Office closed it');
-    click(win, byId(win, 'theme-btn'));
+    clickInInfoDrawer('theme-btn');
+    assert.ok(info.classList.contains('open'), 'the theme button leaves it');
     clickInInfoDrawer('office-btn');
     assert.deepStrictEqual(
       plain(ofType(posted, 'officeOpen')),
       shown.map(theme => ({type: 'officeOpen', theme})),
     );
 
-    // A commit reports in the transcript, which the drawer would cover;
-    // a pull request reports in a toast, which shows over the drawer.
+    // The "..." menu's repository lines: a commit reports in the
+    // transcript, which the drawer would cover; a pull request reports
+    // in a toast, which shows over the drawer.
     win._testApi.switchToTab('a1');
-    clickInInfoDrawer('create-pr-btn');
+    click(win, byId(win, 'meta-drawer-btn'));
+    assert.ok(info.classList.contains('open'), 'the drawer is open');
+    click(win, byId(win, 'more-btn'));
+    click(win, byId(win, 'create-pr-btn'));
     assert.ok(info.classList.contains('open'), 'Create PR leaves it open');
     assert.strictEqual(ofType(posted, 'createPrAction').length, 1);
-    clickInInfoDrawer('autocommit-btn');
+    click(win, byId(win, 'more-btn'));
+    click(win, byId(win, 'autocommit-btn'));
     assert.ok(!info.classList.contains('open'), 'Git commit closed it');
     assert.strictEqual(ofType(posted, 'autocommitAction').length, 1);
 
@@ -332,10 +346,11 @@ async function main() {
     const {win} = makeStripPage();
     const rows = Array.from(win.document.querySelectorAll('.sidebar-nav-row'));
     assert.deepStrictEqual(rows.map(row => row.id), CHATS_ROWS);
-    // One after the other, between the refresh row and the search row:
-    // the Tab key reaches them in that order.
-    const refresh = rows[0].previousElementSibling;
-    assert.ok(refresh.classList.contains('sidebar-refresh-row'));
+    // One after the other, between the row of the button that expands
+    // the panel and the search row: the Tab key reaches them in that
+    // order.
+    const expand = rows[0].previousElementSibling;
+    assert.ok(expand.classList.contains('sidebar-expand-row'));
     assert.strictEqual(rows[0].nextElementSibling, rows[1]);
     assert.strictEqual(rows[1].nextElementSibling, rows[2]);
     const search = rows[2].nextElementSibling;

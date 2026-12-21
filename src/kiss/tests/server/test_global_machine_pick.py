@@ -2,9 +2,9 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Integration tests: the chat header's machine pick is ONE global value.
+"""Integration tests: the bottom strip's machine pick is ONE global value.
 
-``setMachine`` from any connection (the chat-header machine drop-down)
+``setMachine`` from any connection (the bottom-strip machine drop-down)
 is the machine a new chat's tasks run on for every connection: the
 daemon persists it as ``config.json`` ``last_machine`` (``configData``
 carries it on load) and broadcasts ``machineChanged`` to every client.

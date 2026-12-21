@@ -12,6 +12,7 @@ with their captions.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -131,12 +132,72 @@ def delegate(film: Film) -> None:
     film.hold(300)
 
 
+# The budget the offsite task is given while it runs, in place of ``data_run.BUDGET``.
+RAISED_BUDGET = "40"
+
+
+def check_in(film: Film) -> None:
+    """A progress report asked for, then the running task's budget raised in Task Info.
+
+    Task Info is a folded line of the chat, over the Live card: it is opened for
+    its Max budget row and folded again, so the next scene finds the chat as it was.
+    """
+    app = film.app
+    report = "document.querySelector('.compact-live-report').textContent"
+    # Until a report is written the card says when the first one is due.
+    placeholder = app.evaluate(f"() => {report}")
+    film.click(app.locator(".compact-live-refresh"))
+    film.settle(f"{report} !== {json.dumps(placeholder)}")
+    film.hold(2200)
+    film.zoom(RIGHT_SIDE, 300)
+    task_info = app.locator("#task-info > .tc-h")
+    film.click(task_info)
+    film.hold(300)
+    film.click(app.locator("#meta-max-budget .meta-budget-value"))
+    film.hold(300)
+    film.type(RAISED_BUDGET)
+    film.hold(300)
+    film.press("Enter")
+    film.settle(
+        f"document.querySelector('#meta-max-budget').textContent.includes('{RAISED_BUDGET}')"
+    )
+    film.hold(1200)
+    film.click(task_info)
+    film.hold(300)
+    film.zoom(stage.home(FILM), 300)
+
+
+def unfold(film: Film, header: Locator) -> None:
+    """Press the header of a folded section of the right sidebar, which opens the section.
+
+    Under an open section the folded ones line up at the sidebar's foot, which a
+    close-up of the window's top (``RIGHT_SIDE``) leaves under the picture: the
+    camera then goes down to the foot (``RIGHT_FOOT``) for the press, and back.
+
+    Args:
+        film: The film.
+        header: The section's ``.meta-section-toggle``.
+    """
+    header.scroll_into_view_if_needed()
+    box = header.bounding_box()
+    assert box is not None, "the section's header is not on the page"
+    if box["y"] + box["height"] <= film.layout.height:
+        film.click(header)
+        return
+    close = film.camera
+    film.zoom(RIGHT_FOOT, 200)
+    film.click(header)
+    film.zoom(close, 200)
+
+
 def show_view(film: Film, name: str) -> Locator:
     """Bring the view ``name`` of the right sidebar on show and return it.
 
-    A view is a section of its own (``recommendations``: ``#meta-recommendations``)
-    or a tab of a section (``schedule``: the tab ``#meta-schedule-tab`` of
-    Connectors · Schedule · Spend, with the pane ``#meta-schedule-pane``).  The
+    A view is a section of its own (``recommendations``: ``#meta-recommendations``),
+    a tab of a section (``schedule``: the tab ``#meta-schedule-tab`` of
+    Connectors · Schedule · Spend, with the pane ``#meta-schedule-pane``), or the
+    pane of a section that has no tabs (``machines``: ``#meta-machines-pane``, a
+    tab of its section only where the private features add tabs beside it).  The
     section is opened if it is folded, and the tab picked if another one is.
 
     Args:
@@ -145,13 +206,14 @@ def show_view(film: Film, name: str) -> Locator:
     """
     app = film.app
     tab = app.locator(f"#meta-{name}-tab")
-    tabbed = tab.count() > 0
-    owner = app.locator(".meta-section", has=tab) if tabbed else app.locator(f"#meta-{name}")
-    if owner.locator(".meta-section-toggle").get_attribute("aria-expanded") == "false":
-        film.click(owner.locator(".meta-section-toggle"))
-    if tabbed and tab.get_attribute("aria-selected") == "false":
+    pane = app.locator(f"#meta-{name}-pane")
+    owner = app.locator(f".meta-section:has(#meta-{name}-pane), #meta-{name}").first
+    header = owner.locator(".meta-section-toggle")
+    if header.get_attribute("aria-expanded") == "false":
+        unfold(film, header)
+    if tab.count() and tab.get_attribute("aria-selected") == "false":
         film.click(tab)
-    return app.locator(f"#meta-{name}-pane") if tabbed else owner
+    return pane if pane.count() else owner
 
 
 def close_tabs(film: Film) -> None:
@@ -162,24 +224,61 @@ def close_tabs(film: Film) -> None:
         film.hold(100)
 
 
-# True in the chat page once the Browser tab shows a picture of its page.
-BROWSER_PAINTED = "(i => !!i && i.naturalWidth > 0)(document.querySelector('img.browser-frame'))"
+# The Browser tab's screen as its last ``browserViewport`` command reported it.
+VIEWPORT = "window.__daemon.content.viewport"
+# True once the Browser tab's picture is as wide as the tab's screen (in device pixels).
+BROWSER_FITS = (
+    "(i => !!i && i.naturalWidth === Math.round("
+    f"{VIEWPORT}.width * {VIEWPORT}.scale))(document.querySelector('img.browser-frame'))"
+)
 
 
-def browse(film: Film) -> None:
-    """The Browser tab beside the chat: the hotel search a sub-agent is on."""
+def browser_frames(film: Film, was: int = 0) -> dict[str, str]:
+    """Show the Browser tab's pages as they look at its screen's size, once that is not ``was``.
+
+    Like the real daemon, which resizes its page when the tab's screen changes,
+    the pages are photographed anew at the size the tab reports (off the film).
+
+    Args:
+        film: The film.
+        was: The screen's width before (0: the tab has not reported one yet).
+
+    Returns:
+        The frames shown, by page name (``data_content.render_browser_frames``).
+    """
     app = film.app
-    film.click(show_view(film, "launcher").locator("#browser-btn"))
-    film.settle("!!window.__daemon.content.viewport")
-    view = app.evaluate("() => window.__daemon.content.viewport")
+    film.settle(f"!!{VIEWPORT} && {VIEWPORT}.width !== {was}")
+    view = app.evaluate(f"() => {VIEWPORT}")
     browser = film.page.context.browser
     assert browser is not None, "the film's page has no browser"
     frames = data_content.render_browser_frames(
         browser, view["scale"], view["width"], view["height"]
     )
-    app.evaluate("frames => window.__daemon.content.setBrowserFrames(frames)", frames)
-    film.settle(BROWSER_PAINTED)
-    film.hold(2200)
+    show_frames(film, frames)
+    return frames
+
+
+def show_frames(film: Film, frames: dict[str, str]) -> None:
+    """Hand the Browser tab ``frames``, made at its screen's size, and wait until it shows one."""
+    film.app.evaluate("frames => window.__daemon.content.setBrowserFrames(frames)", frames)
+    film.settle(BROWSER_FITS)
+
+
+def browse(film: Film) -> None:
+    """The Browser tab beside the chat, then filling the window: the hotel search."""
+    app = film.app
+    film.click(show_view(film, "launcher").locator("#browser-btn"))
+    beside = browser_frames(film)
+    film.hold(1600)
+    # The content pane fills the window, then Escape puts it back beside the chat.
+    width = app.evaluate(f"() => {VIEWPORT}.width")
+    film.click(app.locator("#content-tab-bar .kiss-expand-btn"))
+    browser_frames(film, width)
+    film.hold(2000)
+    film.press("Escape")
+    film.settle(f"{VIEWPORT}.width === {width}")
+    show_frames(film, beside)
+    film.hold(500)
     film.click(app.locator("#content-tab-list .content-tab .chat-tab-close"))
     film.hold(400)
 
@@ -219,7 +318,14 @@ def fix(film: Film) -> None:
     film.settle("!!document.querySelector('#output .trajectory .tc')")
     film.hold(500)
     film.click(app.locator("#output .tc > .collapse-header", has_text="Edit").first)
-    film.hold(2000)
+    film.hold(1800)
+    # The composer's menu commits the chat's folder or opens a pull request of it.
+    film.click(app.locator("#more-btn"))
+    film.hold(300)
+    film.point(app.locator("#create-pr-btn"))
+    film.hold(1200)
+    film.press("Escape")
+    film.hold(300)
 
 
 # True in the chat page once the editor, or the diff editor, shows coloured code.
@@ -282,27 +388,38 @@ def code(film: Film) -> None:
     film.click(show_view(film, "launcher").locator("#terminal-btn"))
     film.settle(TERMINAL_OPEN)
     film.hold(300)
+    # The terminal fills the window, its prompt on one line, for the test run.
+    film.click(app.locator("#content-tab-bar .kiss-expand-btn"))
+    film.hold(300)
     tab = app.evaluate("() => window.__daemon.content.terminalTab")
     for chunk in app.evaluate("() => window.__daemon.data.content.terminal.chunks"):
         film.hold(chunk["ms"])
         film.emit({"type": "terminalData", "tab_id": tab, "data": chunk["data"]})
-    film.hold(800)
+    film.hold(1000)
+    film.press("Escape")
+    film.hold(300)
 
 
 YESTERDAY = (world.NOW - timedelta(days=1)).date().isoformat()
 # The views of the right sidebar the tour shows: the view, what the pointer
 # then goes to (its tooltip tells more), and the film time it rests there.
 PANELS = (
-    ("schedule", "#meta-schedule-list li:nth-child(2) .sidebar-panel-sub", 1000),
+    ("schedule", "#meta-schedule-list li:nth-child(2) .sched-last", 1000),
+    ("machines", ".machines-row:nth-child(2)", 1000),
     ("skills", "#meta-skills-list li:first-child .skill-description", 600),
-    ("apps", ".app-tile[data-app='slack']", 700),
     ("spend", f".spend-cell[data-spend-date='{YESTERDAY}']", 1100),
 )
 # The close-up they are shown in: the Chats panel leaves the picture, and the
 # chat and the right sidebar fill its width.
 RIGHT_SIDE = stage.close_up(FILM, (FILM.width - FILM.side) / (FILM.window_w - FILM.sidebar_w))
-# The chat header's drop-down of machines, once it offers a registered one after the laptop.
-MACHINES = "#chat-machine:has(option:nth-child(2))"
+# The same close-up moved down to the window's bottom edge: the foot of the right
+# sidebar, where the folded sections line up over the pinned Recommendations card.
+RIGHT_FOOT = stage.Camera(RIGHT_SIDE.x, FILM.window_h * (1 - RIGHT_SIDE.scale), RIGHT_SIDE.scale)
+# The same close-up on the window's bottom left corner, where the strip along the
+# window's bottom edge begins.
+LEFT_FOOT = stage.Camera(FILM.side, RIGHT_FOOT.y, RIGHT_SIDE.scale)
+# The strip's drop-down of machines, once it offers a registered one after the laptop.
+MACHINES = "#chat-machine-wrap:has(option:nth-child(2)) .strip-select-btn"
 
 
 def view(film: Film, name: str, detail: str, ms: int) -> None:
@@ -322,26 +439,41 @@ def view(film: Film, name: str, detail: str, ms: int) -> None:
 
 
 def machines(film: Film) -> None:
-    """Rest the pointer on the chat header's drop-down of machines.
+    """Rest the pointer on the bottom strip's drop-down of machines, which stays shut.
 
-    The drop-down stays shut.  Its list is a menu the browser draws outside the
-    page: a photograph shows it on Linux and not on macOS, where headless
-    Chromium opens none, so a film that opened it would differ from one system
-    to the next.
+    The strip begins at the window's bottom left corner, which the close-up of
+    the right sidebar leaves out of the picture: the camera goes there
+    (``LEFT_FOOT``) for the rest, and back.
     """
+    close = film.camera
+    film.zoom(LEFT_FOOT, 200)
     film.point(film.app.locator(MACHINES))
     film.hold(1000)
+    film.zoom(close, 200)
+
+
+def connector(film: Film) -> None:
+    """Open the window of the Slack accounts: one takes tasks from a channel, one could."""
+    show_view(film, "apps")
+    film.hold(400)
+    film.click(film.app.locator(".app-tile[data-app='slack']"))
+    film.settle("!!document.querySelector('.app-accounts .app-account-channel')")
+    film.hold(400)
+    film.point(film.app.locator(".app-accounts .app-account-channel").last)
+    film.hold(1600)
+    film.click(film.app.locator(".app-accounts-close"))
+    film.hold(200)
 
 
 def panels(film: Film) -> None:
-    """Jobs in the right sidebar, machines in the chat header, then skills, connectors, spend."""
+    """Jobs and Slack in one section of the right sidebar, then machines, skills, spend."""
     # Without its tabs their pane goes, and the chat has the room again.
     close_tabs(film)
     film.hold(200)
     film.zoom(RIGHT_SIDE, 200)
     schedule, *others = PANELS
     view(film, *schedule)
-    machines(film)
+    connector(film)
     for other in others:
         view(film, *other)
     film.zoom(stage.home(FILM), 200)
@@ -357,7 +489,10 @@ def outro(film: Film) -> None:
     """A new chat: the welcome page in the light theme, then dark as the tour began."""
     app = film.app
     film.click(app.locator("#new-chat-btn"))
-    film.hold(1100)
+    film.hold(800)
+    # Folded, the right sidebar is as the first frame shows it: the loop has no jump.
+    film.click(app.locator(".meta-section:has(#meta-spend-tab) .meta-section-toggle"))
+    film.hold(500)
     film.click(app.locator("#theme-btn"))
     film.hold(1200)
 
@@ -379,8 +514,13 @@ TOUR = (
         delegate,
     ),
     Scene(
+        "Check in while it works",
+        "A progress report when you ask, more budget without a restart",
+        check_in,
+    ),
+    Scene(
         "It browses the web for you",
-        "Watch the browser it drives, in a tab beside the chat",
+        "Watch the browser it drives, beside the chat or full window",
         browse,
     ),
     Scene(
@@ -399,8 +539,8 @@ TOUR = (
         code,
     ),
     Scene(
-        "Schedule it, run it anywhere, extend it",
-        "Jobs, machines, skills, connectors and what it all costs",
+        "Schedule it, run it anywhere, reach it from chat",
+        "Jobs, a Slack channel that takes tasks, machines, skills and the costs",
         panels,
     ),
     Scene(

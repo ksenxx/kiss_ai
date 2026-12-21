@@ -4,13 +4,13 @@
 # add your name here
 """Data behind the right sidebar's global subpanels.
 
-The chat page's task-info panel stacks global subpanels under the
-per-task ones.  This module answers for:
+The chat page's side panel stacks global subpanels (what is of one
+task is in the chat's Task Info line).  This module answers for:
 
 * **Schedule** lists the scheduled cron jobs
   (:mod:`kiss.agents.sorcar.cron_agent`), answered by
   :func:`cron_jobs_report` for the ``getCronJobs`` command;
-* the **machines** the chat header's drop-down offers: the local
+* the **machines** the bottom strip's drop-down offers: the local
   machine and every registered remote machine
   (:mod:`kiss.agents.sorcar.machines`) with its reachability,
   answered by :func:`machines_report` for the ``getMachines`` command;
@@ -36,7 +36,7 @@ per-task ones.  This module answers for:
 The Schedule subpanel's edit / run / pause / delete buttons send
 ``cronAction``, applied by :func:`kiss.agents.sorcar.cron_agent.apply_job_action`.
 
-Every subpanel shows the machine the chat header's drop-down has
+Every subpanel shows the machine the bottom strip's drop-down has
 picked: a command carrying ``machine`` is answered by that machine's
 daemon instead (:data:`MACHINE_FORWARDERS`).
 
@@ -69,12 +69,17 @@ from urllib.parse import urlsplit
 
 from kiss.agents.seas.recommendations.feedback import record_click
 from kiss.agents.seas.recommendations.recommendations_sea import (
-    RECOMMENDATION_COUNT,
+    MAX_RECOMMENDATIONS,
     load_recommendations,
     open_recommendations,
 )
 from kiss.agents.sorcar import cron_agent, machines, package_registry
-from kiss.agents.sorcar.persistence import _EVERY_ROW, _RowFilter, _spend_by_day_and_model
+from kiss.agents.sorcar.persistence import (
+    _EVERY_ROW,
+    _RowFilter,
+    _spend_by_day_and_model,
+    task_chat_id,
+)
 from kiss.agents.third_party_agents import channel_accounts
 from kiss.agents.third_party_agents.auth_status import (
     PROBE_PROCESS_TIMEOUT_SECONDS,
@@ -201,13 +206,27 @@ def cron_jobs_report() -> list[dict[str, Any]]:
         One dict per job: ``id``, ``name``, ``schedule``, ``kind``
         (``"prompt"`` or ``"command"``), ``what`` (the prompt or command
         text), ``enabled``, ``running``, ``nextRunAt`` / ``lastRunAt``
-        (epoch milliseconds, 0 when none), ``lastStatus`` and ``workDir``.
+        (epoch milliseconds, 0 when none), ``lastStatus`` (``"ok"`` or
+        ``"silent"`` for a run that succeeded, ``"error"`` for one that
+        failed, ``"missed"`` for a guest's run that a locked store kept
+        from starting, ``""`` before the first), ``lastEndedAt`` (when that
+        outcome was recorded, epoch milliseconds, 0 when there is none;
+        for an outcome recorded before the store kept that time, the
+        start of the last scheduled run), ``workDir`` and, for the row's link to its
+        last run, ``lastTaskId`` and ``lastChatId``: the daemon task
+        of that run and the chat it is in, both ``""`` when the run
+        had no task (a command job) or the task is no longer in the
+        history.
     """
     running = cron_agent.running_job_ids()
     rows = []
     for job in cron_agent.load_jobs():
         job_id = str(job.get("id") or "")
         is_command = bool(job.get("command"))
+        last_status = str(job.get("last_status") or "")
+        last_ended_at = job.get("last_finished_at") or job.get("last_run_at")
+        last_task_id = str(job.get("last_task_id") or "")
+        last_chat_id = task_chat_id(last_task_id) if last_task_id else ""
         rows.append({
             "id": job_id,
             "name": str(job.get("name") or job_id),
@@ -218,7 +237,10 @@ def cron_jobs_report() -> list[dict[str, Any]]:
             "running": job_id in running,
             "nextRunAt": _epoch_ms(job.get("next_run_at")),
             "lastRunAt": _epoch_ms(job.get("last_run_at")),
-            "lastStatus": str(job.get("last_status") or ""),
+            "lastStatus": last_status,
+            "lastEndedAt": _epoch_ms(last_ended_at) if last_status else 0,
+            "lastTaskId": last_task_id if last_chat_id else "",
+            "lastChatId": last_chat_id,
             "workDir": str(job.get("work_dir") or ""),
         })
     rows.sort(key=_cron_row_order)
@@ -506,8 +528,9 @@ def apps_reply(refresh: bool = False) -> dict[str, Any]:
     not) is younger than :data:`APPS_STATUS_TTL_SECONDS`; otherwise (or
     with *refresh*) runs a new probe.  Callers that ask while a probe
     runs wait for it and share its outcome, a refresh too: its request
-    is timed before the wait, and a probe that finished after it
-    answers it.  Blocks for the probe's duration, so async callers run
+    is timed before the wait, and a probe that started after it
+    answers it (one that started before may have read the sign-ins
+    before the change the refresh is for).  Blocks for the probe's duration, so async callers run
     it in a thread.  The task channels are read from the cron store on
     every call: one set up or stopped shows on the next reply.
 
@@ -544,11 +567,11 @@ def apps_reply(refresh: bool = False) -> dict[str, Any]:
         else:
             attempted_at, cached = _guest_apps.get(str(ctx.store), (-math.inf, []))
         age = time.monotonic() - attempted_at
-        # A probe that finished while this caller waited for the lock
+        # A probe that started while this caller waited for the lock
         # already answers a refresh request.
         if age >= APPS_STATUS_TTL_SECONDS or (refresh and attempted_at < requested_at):
-            apps = probe_statuses()
             attempted_at = time.monotonic()
+            apps = probe_statuses()
             if apps:
                 cached = apps
             if ctx is None:
@@ -761,12 +784,49 @@ def _lookup_ip(host: str, found: list[str]) -> None:
         pass
 
 
+class NotLetIn(machines.MachineError):
+    """A registered machine answered that it does not let in the user it was asked for."""
+
+
+def ping_for(machine: machines.Machine, user: str, owner: bool) -> dict[str, Any]:
+    """Ping the registered *machine* for *user*, a user of this daemon, and return its ``pong``.
+
+    A machine carries out the commands of its owner and of the people
+    it lets sign in.  The ``ping`` names whose it is, as every command
+    this daemon forwards does: the machine answers one of somebody it
+    lets in with a ``pong`` that names that user, and refuses any
+    other.
+
+    Args:
+        machine: The machine, as registered.
+        user: The user's address; ``""`` for the owner of a daemon
+            that is signed in nowhere.
+        owner: Whether *user* is this daemon's owner.
+
+    Raises:
+        NotLetIn: When the machine refuses *user*, with its reason.
+        MachineError: When the machine is unreachable.
+    """
+    pong = machines.link_for(machine).request(
+        {"type": "ping", "user": user, "isOwner": owner}, "pong", errors=True,
+    )
+    if "error" in pong:
+        raise NotLetIn(str(pong["error"]))
+    return pong
+
+
 def _machine_row(machine: machines.Machine) -> tuple[machines.Machine, dict[str, Any]]:
     """Ping one registered machine through its cached link and describe it.
 
     The ``pong`` names the machine's own host name
     (:func:`~kiss.agents.sorcar.machines.note_host`) and the brand
     installed on it (:func:`~kiss.server.machine_brand.brand_info`).
+    The machine is pinged for this daemon's owner (:func:`ping_for`),
+    whose list this is: a user sees the machines that let them sign
+    in, so one that answers that it does not let the owner in has the
+    status ``refused``, which no list shows
+    (:func:`machines_listing`).  It takes no task and no command from
+    here either.
 
     Returns:
         The machine and its row: ``name`` (as registered), ``address``
@@ -774,20 +834,22 @@ def _machine_row(machine: machines.Machine) -> tuple[machines.Machine, dict[str,
         port of the URL it is dialled at, 0 for an entry that has no
         URL yet), ``fingerprint`` (of the machine's key,
         :meth:`~kiss.agents.sorcar.machines.Machine.fingerprint`),
-        ``local`` (False), ``status`` (``"reachable"`` or
-        ``"unreachable"``), ``error`` (the reason when unreachable)
-        and, when the machine answered and its daemon names one,
+        ``local`` (False), ``status`` (``"reachable"``,
+        ``"unreachable"`` or ``"refused"``), ``error`` (the reason
+        when not reachable) and, when the machine answered and its
+        daemon names one,
         ``brand`` (the welcome screen of a chat whose tasks run there
         greets with it).  :func:`machines_report` adds ``label``.
     """
-    link = machines.link_for(machine)
     brand: dict[str, Any] = {}
     try:
-        pong = link.request({"type": "ping"}, "pong")
+        pong = ping_for(machine, users.owner_now(), True)
         status, error = "reachable", ""
         machines.note_host(machine, pong.get("machine"))
         if isinstance(pong.get("brand"), dict):
             brand = {"brand": pong["brand"]}
+    except NotLetIn as exc:
+        status, error = "refused", str(exc)
     except machines.MachineError as exc:
         status, error = "unreachable", str(exc)
     ip = _resolve_ip(machines.machine_host(machine))
@@ -843,7 +905,12 @@ def machines_listing(local_ip: str, local_port: int) -> list[dict[str, Any]]:
         The rows of :func:`machines_report`.  A registered machine has
         the row of the last ping while its entry is as it was pinged;
         one registered or changed since has the status ``"checking"``
-        and its host for ``ip`` (no name is looked up).
+        and its host for ``ip`` (no name is looked up).  One that
+        answered the last ping by refusing this daemon's owner
+        (:func:`_machine_row`) has no row: the owner sees the machines
+        that let the owner sign in.  It stays registered, for the
+        machines to reach each other, and ``/machine remove`` takes it
+        off.
     """
     pinged = {machine.name: (machine, row) for machine, row in _machines_cache}
     rows = []
@@ -851,6 +918,8 @@ def machines_listing(local_ip: str, local_port: int) -> list[dict[str, Any]]:
         known = pinged.get(machine.name)
         if known is not None and known[0] == machine:
             row = known[1]
+            if row["status"] == "refused":
+                continue
         else:
             row = _registered_row(machine, machines.machine_host(machine), "checking", "")
         rows.append({**row, "label": machines.machine_label(machine)})
@@ -993,7 +1062,7 @@ def machine_action(
 def machine_work_dirs(name: str, work_dir: str = "") -> dict[str, Any]:
     """Return the working directory of registered machine *name* and its recent ones.
 
-    The chat header's WORKDIR drop-down of a tab bound to a machine
+    The bottom strip's WORKDIR drop-down of a tab bound to a machine
     lists that machine's directories, not this daemon's: this asks the
     machine's daemon for its ``configData`` (``getConfig``) -- after
     making *work_dir*, when given, its global working directory
@@ -1003,7 +1072,7 @@ def machine_work_dirs(name: str, work_dir: str = "") -> dict[str, Any]:
     recently selected first.  ``maxBudget`` is the machine's configured
     default task budget (``config.max_budget``): what a task submitted
     to the machine without a budget of its own runs under, which the
-    task-info panel shows for a chat headed there before its task has
+    Task Info line shows for a chat headed there before its task has
     settings; ``None`` when the machine's config names no finite one.
 
     Args:
@@ -1023,7 +1092,9 @@ def machine_work_dirs(name: str, work_dir: str = "") -> dict[str, Any]:
     cmd: dict[str, Any] = {"type": "getConfig"}
     if work_dir:
         cmd = {"type": "setWorkDir", "workDir": work_dir, "reply": True}
-    answer = _machine_reply(name, cmd, "configData", {})
+    # With the machine's refusal for an answer (``errors``): one that
+    # does not let this daemon's owner in says so at once.
+    answer = _machine_reply(name, cmd, "configData", {}, errors=True)
     if "error" in answer:
         reply["error"] = answer["error"]
         return reply
@@ -1112,8 +1183,8 @@ MACHINE_SETTINGS_REPLIES: dict[str, str] = {
 }
 """The settings commands a registered machine answers for the settings sheet, by reply type.
 
-The remote webapp's settings sheet opens for the machine the chat
-header shows: each of these commands, when it carries ``machine``, is
+The remote webapp's settings sheet opens for the machine the bottom
+strip shows: each of these commands, when it carries ``machine``, is
 forwarded to that machine's daemon (:func:`machine_settings_reply`),
 so the form shows and saves that machine's config, API keys, custom
 models and tunnel (its "Access my machine from the Internet" subpanel)
@@ -1243,7 +1314,7 @@ MACHINE_PANEL_REPLIES: dict[str, str] = {
 """The sidebar subpanel commands a registered machine answers, by reply type.
 
 The remote webapp's Schedule, Apps, Skills, Spend and
-Recommendations subpanels show the machine the chat header's
+Recommendations subpanels show the machine the bottom strip's
 drop-down has picked: each of these commands, when it carries
 ``machine``, is forwarded to that machine's daemon
 (:func:`machine_panel_reply`), so the subpanels list (and the Schedule,
@@ -1498,9 +1569,9 @@ def machine_panel_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
 
 
 def machine_task_update_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
-    """Forward the task-info panel's ``getTaskUpdate`` *cmd* to registered machine *name*.
+    """Forward a page's ``getTaskUpdate`` *cmd* to registered machine *name*.
 
-    The panel's Task Info section polls for the update of the task
+    The chat's Task Info line polls for the update of the task
     running in the visible tab.  A tab bound to a machine
     (:mod:`kiss.server.remote_tabs`) runs its tasks there under the
     same tab id, so the machine's daemon owns the update (it runs the
@@ -1526,7 +1597,7 @@ def machine_task_update_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
 
 
 def machine_task_tags_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
-    """Forward the task-info panel's ``getTaskTags`` / ``setTaskTags`` *cmd* to machine *name*.
+    """Forward the Task Info line's ``getTaskTags`` / ``setTaskTags`` *cmd* to machine *name*.
 
     The task a tab bound to a machine shows is a row of that machine's
     history database, and so are its tags: the machine's daemon reads
@@ -1546,6 +1617,26 @@ def machine_task_tags_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     """
     refused = {"taskId": str(cmd.get("taskId") or "")}
     reply = _machine_reply(name, cmd, "taskTags", refused, errors=True, lane="panels")
+    return {**refused, **reply}
+
+
+def machine_task_budget_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+    """Forward the Task Info line's ``setTaskBudget`` *cmd* to machine *name*.
+
+    The task a tab bound to a machine shows runs on that machine: its
+    daemon gives the task's agent the new budget.  The command goes on
+    the ``panels`` link lane, as the panel's Tags row does.
+
+    Returns:
+        The machine's ``taskBudget`` stamped ``machine``.  When the
+        machine is not registered, unreachable, or answered with an
+        ``error`` frame (a daemon from before the editable budget
+        answers "Unknown command" that way), a ``taskBudget`` of the
+        command's ``taskId`` with no budget (``maxBudget`` ``None``)
+        that carries the ``error``.
+    """
+    refused = {"taskId": str(cmd.get("taskId") or ""), "maxBudget": None}
+    reply = _machine_reply(name, cmd, "taskBudget", refused, errors=True, lane="panels")
     return {**refused, **reply}
 
 
@@ -1585,6 +1676,22 @@ def machine_brand_logos_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         know the command.
     """
     return _machine_reply(name, cmd, "brandLogos", {}, errors=True, lane="panels")
+
+
+def machine_load_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+    """Forward the Machines pane's ``getMachineLoad`` *cmd* to registered machine *name*.
+
+    A machine measures its own load, so its daemon answers
+    (:func:`~kiss.server.machine_load.load_reply`).  The command goes
+    on the ``panels`` link lane, like every poll of a side panel, so a
+    submit to the machine never waits behind it.
+
+    Returns:
+        The machine's ``machineLoad`` stamped ``machine``, or one with
+        ``error`` and no sample when the machine is not registered,
+        unreachable or does not know the command.
+    """
+    return _machine_reply(name, cmd, "machineLoad", {"samples": []}, errors=True, lane="panels")
 
 
 def machine_task_events_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -1758,8 +1865,8 @@ def machine_history_write(name: str, cmd: dict[str, Any]) -> dict[str, Any] | No
 def machine_models_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any] | None:
     """Forward the model picker's ``getModels`` / ``selectModel`` *cmd* to machine *name*.
 
-    The chat input's model picker is the picker of the machine the chat
-    header's drop-down has picked: ``getModels`` brings that machine's
+    The chat input's model picker is the picker of the machine the bottom
+    strip's drop-down has picked: ``getModels`` brings that machine's
     own model list and default model, and ``selectModel`` has that
     machine's daemon count the pick (the pick itself is the tab's, kept
     in this daemon's tab registry: ``_cmd_select_model``); no daemon's
@@ -1804,8 +1911,10 @@ MACHINE_FORWARDERS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any] | N
     "getTaskUpdate": machine_task_update_reply,
     "getTaskTags": machine_task_tags_reply,
     "setTaskTags": machine_task_tags_reply,
+    "setTaskBudget": machine_task_budget_reply,
     "getReplayImage": machine_replay_image_reply,
     "getBrandLogos": machine_brand_logos_reply,
+    "getMachineLoad": machine_load_reply,
     "getTaskEvents": machine_task_events_reply,
     "getTaskTimeline": machine_task_timeline_reply,
     "shareChatTasks": machine_share_tasks_reply,
@@ -1840,7 +1949,7 @@ nothing there, so none of the sender's later commands waits for them;
 those sharing a queue are answered in the order asked, per connection
 and machine: the Explorer and the Source Control view as before, while
 a folded panel's events, a picture, the welcome screen's logos, the
-Task Info panel's tags and compact mode's timeline wait for none of
+Task Info line's tags and compact mode's timeline wait for none of
 the others."""
 
 MACHINE_COMMIT_TIMEOUT = 900.0
@@ -1931,7 +2040,11 @@ def _machine_reply(
     lists its models
     next, on the connection the save came in on
     (``_cmd_save_config``), and reads that connection's next frame
-    only when the listing has ended.
+    only when the listing has ended.  The command names whose it is
+    (``user``), for the machine to carry out only those of its owner
+    and of the people it lets sign in: a client's is stamped where it
+    is dispatched, and one this daemon makes for a panel of its owner
+    (a ``getConfig``, a ``getAppsStatus``) is this machine's owner's.
 
     Returns:
         The machine's reply, or *refused* completed with the
@@ -1940,6 +2053,8 @@ def _machine_reply(
         when *forwarded*, for the panels that show where it came from).
     """
     payload = {k: v for k, v in cmd.items() if k not in ("machine", "connId")}
+    if "user" not in payload:
+        payload["user"] = users.owner_now()
     machine = machines.find_machine(name)
     try:
         if machine is None:
@@ -1970,16 +2085,17 @@ def _machine_reply(
 def recommendations_report() -> dict[str, Any]:
     """Return the RECOMMENDATIONS subpanel's content.
 
-    The suggested tasks the last ``/recommendations`` run stored,
+    The suggested tasks the last ``/recommendations`` run stored and,
+    ahead of them, the ones added since
+    (:func:`kiss.agents.seas.recommendations.recommendations_sea.add_recommendations`),
     without those the user ran, which this call deletes from the
     stored list
     (:func:`kiss.agents.seas.recommendations.recommendations_sea.open_recommendations`).
 
     Returns:
         ``{"generatedAt": int, "tasks": list[str]}``: when the run
-        stored them (epoch milliseconds, ``0`` when none has yet) and
-        its task sentences that are still open (empty until the first
-        run).
+        stored them (epoch milliseconds, ``0`` when nothing is stored
+        yet) and the task sentences that are still open.
     """
     stored = open_recommendations()
     return {"generatedAt": _epoch_ms(stored["generatedAt"]), "tasks": stored["tasks"]}
@@ -1991,10 +2107,10 @@ def recommendation_clicked(cmd: dict[str, Any]) -> None:
     The page sends the command when the user opens a row of the
     RECOMMENDATIONS subpanel: ``task`` is the sentence, ``position``
     its place in the list on show (from 1) and ``shown`` that list's
-    length (no more than a run stores).  The click joins the record
-    the next ``/recommendations`` run learns from
+    length (no more than the stored list holds).  The click joins the
+    record the next ``/recommendations`` run learns from
     (:func:`kiss.agents.seas.recommendations.feedback.record_click`,
-    which takes no sentence but one the agent stored), with the time of
+    which takes no sentence but one that was stored), with the time of
     this call's start: the record may be waited for, and a task the
     user sends meanwhile is what became of the click.  A command whose
     fields are of another type or out of range records nothing.
@@ -2008,6 +2124,6 @@ def recommendation_clicked(cmd: dict[str, Any]) -> None:
         isinstance(task, str)
         and type(position) is int
         and type(shown) is int
-        and 1 <= position <= shown <= RECOMMENDATION_COUNT
+        and 1 <= position <= shown <= MAX_RECOMMENDATIONS
     ):
         record_click(task, position, shown, load_recommendations()["tasks"], clicked_at)

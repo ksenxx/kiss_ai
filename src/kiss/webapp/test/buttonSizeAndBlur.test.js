@@ -26,8 +26,15 @@ function installRemoteTokenCss(win) {
   win.__TIPS__ = {tips: [], show: false};
 }
 
-function makePage(beforeScripts = installTokenCss) {
-  return makeChatPage({beforeScripts, extraScripts: ['tips.js']});
+// What an iPhone's browser says it is: main.js then lays the page out
+// for a finger (body.remote-mobile).
+const UA_IPHONE =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) ' +
+  'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 ' +
+  'Mobile/15E148 Safari/604.1';
+
+function makePage(beforeScripts = installTokenCss, userAgent = '') {
+  return makeChatPage({beforeScripts, userAgent, extraScripts: ['tips.js']});
 }
 
 // The daemon opens a file in a tab and shows it: the tab bar's X button
@@ -70,20 +77,30 @@ function assertAtLeast(actual, min, what) {
   );
 }
 
-function testInputFooterButtonsAreBigger() {
+// Send and Stop have the size of the other buttons of the composer's
+// row: 28px for a mouse, 36px for a finger.
+function assertSendAndStopAre(win, size) {
+  for (const id of ['send-btn', 'stop-btn']) {
+    const button = win.getComputedStyle(win.document.getElementById(id));
+    assert.strictEqual(button.width, size + 'px', '#' + id + ' width');
+    assert.strictEqual(button.height, size + 'px', '#' + id + ' height');
+  }
+}
+
+function testInputFooterButtonsHaveTheirSizes() {
+  const phone = makePage(installRemoteTokenCss, UA_IPHONE).win;
+  assert.ok(phone.document.body.classList.contains('remote-mobile'));
+  assertSendAndStopAre(phone, 36);
+  phone.close();
+
   const {win} = makePage(installRemoteTokenCss);
   const doc = win.document;
 
-  const send = win.getComputedStyle(doc.getElementById('send-btn'));
-  assertAtLeast(send.width, 32, '#send-btn width');
-  assertAtLeast(send.height, 32, '#send-btn height');
+  assertSendAndStopAre(win, 28);
   const sendSvg = cssRule(win, '#send-btn svg');
   assert.ok(sendSvg, 'main.css must size #send-btn svg');
   assertAtLeast(sendSvg.width, 15, '#send-btn svg width');
 
-  const stop = win.getComputedStyle(doc.getElementById('stop-btn'));
-  assertAtLeast(stop.width, 32, '#stop-btn width');
-  assertAtLeast(stop.height, 32, '#stop-btn height');
   const stopSvg = cssRule(win, '#stop-btn svg');
   assert.ok(stopSvg, 'main.css must size #stop-btn svg');
   assertAtLeast(stopSvg.width, 15, '#stop-btn svg width');
@@ -104,7 +121,7 @@ function testInputFooterButtonsAreBigger() {
   const uploadSvg = win.getComputedStyle(doc.querySelector('#upload-btn svg'));
   assertAtLeast(uploadSvg.width, 16, '#upload-btn svg CSS width');
   win.close();
-  console.log('  ok - input-footer buttons are bigger');
+  console.log('  ok - input-footer buttons have their sizes');
 }
 
 function testNewChatAndMoreButtonsAreBigger() {
@@ -232,7 +249,7 @@ function testButtonsLoseFocusAfterClick() {
 
 function main() {
   console.log('buttonSizeAndBlur.test.js');
-  testInputFooterButtonsAreBigger();
+  testInputFooterButtonsHaveTheirSizes();
   testNewChatAndMoreButtonsAreBigger();
   testCloseButtonsAreBigger();
   testButtonsLoseFocusAfterClick();

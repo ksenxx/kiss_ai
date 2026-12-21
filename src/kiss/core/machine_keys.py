@@ -65,7 +65,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from kiss.core import pqc
+from kiss.core import pqc, singularity
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +264,24 @@ def _make_machine_keys(keys: Path) -> None:
         rmtree_force(staged)
 
 
+@singularity.takes_over("multiuser.user_key")
+def held_key(folder: Path) -> pqc.SealKey | None:
+    """Return the key pair of the user folder *folder* when the machine does not hold its seed.
+
+    A machine of one user holds the seed of every pair, in
+    ``store.key``, and the answer is ``None``.  Where several users are
+    served, a user may keep the seed under a key of their own; the
+    module that knows answers there, with the pair that user unlocked.
+
+    Args:
+        folder: ``users/<slug>`` of the machine home.
+
+    Raises:
+        OSError: The user holds the seed and has not unlocked the store.
+    """
+    return None
+
+
 def user_key(folder: Path, machine: MachineKeys, make: bool = True) -> pqc.SealKey:
     """Return the key pair of the user folder *folder*, which a user without one gets here.
 
@@ -271,7 +289,9 @@ def user_key(folder: Path, machine: MachineKeys, make: bool = True) -> pqc.SealK
     neither a key nor a sealed store (``store.kpq``) is a new user's, or
     one whose first opening was cut short before the keys were made: it
     gets a new pair.  A folder with a sealed store and no key gets
-    none: a new pair would not open that store.
+    none: a new pair would not open that store.  A pair whose seed its
+    user holds (:func:`held_key`) is that user's to give, and nothing
+    is read or made here.
 
     Args:
         folder: ``users/<slug>`` of the machine home.
@@ -284,9 +304,13 @@ def user_key(folder: Path, machine: MachineKeys, make: bool = True) -> pqc.SealK
         kiss.core.pqc.Tampered: ``store.key`` is not what this machine
             sealed for this user, or ``store.pub`` is not the public key
             of the seed in it.
-        OSError: A file of the pair is missing or unreadable, or a new
-            pair cannot be written.
+        OSError: A file of the pair is missing or unreadable, a new
+            pair cannot be written, or the user who holds the seed has
+            not unlocked the store.
     """
+    held = held_key(folder)
+    if held is not None:
+        return held
     context = b"kiss-store-key|" + folder.name.encode()
     if make and not any((folder / made).exists() for made in ("store.kpq", "store.key")):
         new = pqc.new_seal_key()

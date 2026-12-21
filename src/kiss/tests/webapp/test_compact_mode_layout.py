@@ -31,8 +31,14 @@ sheet does the rest.  What only a browser's layout can tell:
   and the box of a tool call's line, its title in the weight and
   colour of a tool's name and the rest in those of the argument after
   it; so do the folded steps of a finished task, on a phone too.
-* The Timeline line stands between the line of the current event and
-  the Live card and opens to the chart the daemon draws of the task's
+* The lines of the chat stand between the line of the current event
+  and the Live card, each one line until it is opened: Task Info,
+  Timeline and, once the task has made a picture, Artifacts.  Task Info
+  opens to the list of the task's figures and settings.  Artifacts
+  opens to the task's pictures, oldest first, each over the line that
+  says what made it, none wider than the window.  The lines stay in
+  the transcript, after the Trajectory panel, when the task is over.
+* The Timeline line opens to the chart the daemon draws of the task's
   sub-agents: a picture the browser decodes, as wide as the card
   allows, which a phone scrolls sideways.  It shows the answer to its
   own request, whatever else the daemon answers the page meanwhile.
@@ -49,14 +55,22 @@ from functools import partial
 import pytest
 from PIL import Image
 
+from kiss.agents.sorcar.persistence import _load_chat_events_by_task_id
+from kiss.server import lazy_replay
+from kiss.server.server import _lazy_piece_events
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.agents.seas.conftest import persist_task
-from kiss.tests.conftest import goto_retrying_network_change, mark_version_seen
+from kiss.tests.conftest import (
+    compact_mode_off,
+    goto_retrying_network_change,
+    mark_version_seen,
+)
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
+from kiss.tests.webapp.test_history_filter_menu import _after_page_timers
 from kiss.tests.webapp.test_phone_machine_dropdown import _IPHONE_UA
 from kiss.tests.webapp.test_workspace_sections import (
     browser,  # noqa: F401  (module fixture used by param name)
@@ -101,7 +115,9 @@ _LAYOUT_JS = """() => {
     el.id === 'compact-live' ? 'card'
     : el.classList.contains('task-panel') ? 'task'
     : el.classList.contains('trajectory') ? 'trajectory'
+    : el.classList.contains('task-info') ? 'info'
     : el.classList.contains('compact-timeline') ? 'timeline'
+    : el.classList.contains('compact-artifacts') ? 'artifacts'
     : el.classList.contains('ask-answer') ? 'answer'
     : el.classList.contains('llm-panel') ? 'thinking'
     : el.classList.contains('tc') ? 'call' : el.className;
@@ -144,10 +160,20 @@ _PARAGRAPHS_JS = """() => Array.from(
   p => [p.textContent.trim(), !!p.querySelector('img'), p.getClientRects().length > 0])"""
 
 
-def _picture() -> str:
-    """A 320 x 200 PNG, base64-encoded."""
+# Count the daemon's messages by their type, as the page hears them
+# from its first script on.
+_COUNT_HEARD_JS = """
+window.__heard = {};
+window.addEventListener('message', ({data}) => {
+  if (data && data.type) window.__heard[data.type] = (window.__heard[data.type] || 0) + 1;
+});
+"""
+
+
+def _picture(width: int = 320, height: int = 200) -> str:
+    """A PNG of *width* x *height* pixels, base64-encoded."""
     out = io.BytesIO()
-    Image.new("RGB", (320, 200), (40, 90, 160)).save(out, "PNG")
+    Image.new("RGB", (width, height), (40, 90, 160)).save(out, "PNG")
     return base64.b64encode(out.getvalue()).decode("ascii")
 
 
@@ -157,6 +183,8 @@ def _open(browser, harness, **context_kwargs):
     sends the daemon."""
     context = browser.new_context(ignore_https_errors=True, **context_kwargs)
     mark_version_seen(context)
+    compact_mode_off(context)
+    context.add_init_script(_COUNT_HEARD_JS)
     page = context.new_page()
     sent: list[dict] = []
 
@@ -168,6 +196,19 @@ def _open(browser, harness, **context_kwargs):
     page.wait_for_selector("#task-input", state="visible", timeout=30000)
     _dismiss_toasts(page)
     return context, page, sent
+
+
+def _composer_asks_no_more(page) -> None:
+    """Wait until the composer has stopped asking for the keyboard.
+
+    The daemon answers a page's ``ready`` with ``focusInput``, which puts
+    the keyboard into the composer at once and again 100 and 300 ms later
+    (``focusInputWithRetry`` in ``media/main.js``); the later two leave it
+    in a box that is typed into, not on a header.  So the request is
+    waited for, and after it a 350 ms timer of the page's own.
+    """
+    page.wait_for_function("() => window.__heard.focusInput > 0", timeout=30000)
+    _after_page_timers(page, 350)
 
 
 def _layout(page) -> dict:
@@ -227,8 +268,9 @@ def test_the_answer_reads_between_the_current_event_and_the_card(browser, harnes
         laid_out, block = shot["laidOut"], shot["block"]
         # The answer was given before the second call: as a block it
         # stands there; the column shows it last but the card, after
-        # the Timeline line.
-        lines = ["call", "thinking", "timeline"]
+        # the lines of the chat: Task Info, Timeline and, the task
+        # having made a picture, Artifacts.
+        lines = ["call", "thinking", "info", "timeline", "artifacts"]
         assert _parts(block) == ["task", "trajectory", "answer", *lines, "card"]
         assert _parts(laid_out) == ["task", "trajectory", *lines, "answer", "card"]
         for above, below in zip(laid_out, laid_out[1:]):
@@ -266,7 +308,7 @@ def test_the_mobile_layout_starts_a_task_in_compact_mode(browser, harness):
         # the mode, the card under the current event.
         assert shot["display"] == "block", shot
         assert _parts(shot["laidOut"]) == [
-            "task", "trajectory", "call", "thinking", "timeline", "card",
+            "task", "trajectory", "call", "thinking", "info", "timeline", "artifacts", "card",
         ]
         assert _sizes(shot["laidOut"]) == _sizes(shot["block"]), shot
         assert [p["top"] for p in shot["laidOut"]] == [p["top"] for p in shot["block"]], shot
@@ -361,8 +403,9 @@ _STATE_COLOURED = {"Committed"}
 # The rows of a transcript that fold to a line, but the user's bubbles.
 _FOLDING = ".collapsible:not(.user-msg, .task-panel)"
 
-# The lines of the compact view's own: the Trajectory line and the Timeline line.
-_OWN_LINES = ".trajectory, .compact-timeline"
+# The lines of the compact view's own: the Trajectory line and the
+# lines of the chat (Task Info, Timeline).
+_OWN_LINES = ".trajectory, .chat-line"
 
 # How lines in *root* read, by what each says (its parts a space
 # apart): the box and the font of the line (a panel's header, or the
@@ -402,7 +445,7 @@ _LINES_JS = """([root, rows]) => {
   const all = Array.from(document.querySelector(root).children);
   const picked = rows ? all.filter(el => el.matches(rows)) : all.filter(el =>
     el.getClientRects().length &&
-    !el.matches('.task-panel, .trajectory, .compact-timeline, #compact-live')).slice(-1);
+    !el.matches('.task-panel, .trajectory, .chat-line, #compact-live')).slice(-1);
   const out = {};
   for (const row of picked) {
     const hdr = row.querySelector(':scope > .collapse-header');
@@ -469,7 +512,7 @@ def test_every_step_reads_as_the_same_line(browser, harness):
             page.evaluate(_SEND_JS, ending)
         assert len(looks) == len(_STEPS), looks
         looks.update(page.evaluate(_LINES_JS, ["#output", _OWN_LINES]))
-        assert {name.split()[0] for name in looks} >= {"Trajectory", "Timeline"}, looks
+        assert {name.split()[0] for name in looks} >= {"Trajectory", "Task", "Timeline"}, looks
 
         bash = _line(looks, "Bash List the files")
         # A name at the medium weight in one colour, what follows it at
@@ -575,8 +618,8 @@ def test_the_timeline_line_opens_to_the_chart_the_daemon_draws(browser, harness)
         page.wait_for_selector("#output.compact-mode > .compact-timeline.collapsed")
         _settled(page)
         folded = page.evaluate(_TIMELINE_JS)
-        # Folded: one line between the call that runs and the Live card.
-        assert "tc" in folded["before"].split() and folded["after"] == "compact-live", folded
+        # Folded: one line between the Task Info line and the Live card.
+        assert "task-info" in folded["before"].split() and folded["after"] == "compact-live", folded
         assert folded["expanded"] == "false" and folded["chart"] is None, folded
         assert folded["line"]["height"] == folded["header"]["height"] < 30, folded
         assert not [frame for frame in sent if frame.get("type") == "getTaskTimeline"]
@@ -611,6 +654,469 @@ def test_the_timeline_line_opens_to_the_chart_the_daemon_draws(browser, harness)
         again = page.evaluate(_TIMELINE_JS)
         assert again["expanded"] == "false" and again["chart"] is None, again
         assert again["line"]["height"] == again["header"]["height"] < 30, again
+    finally:
+        context.close()
+
+
+# What stands in the transcript on screen under the task's text, top
+# to bottom: what each part is, its box and its first child's (a
+# line's header), and whether a line of the chat is open.  Then the
+# pictures the Artifacts line shows (the box of each and of its
+# picture, how wide the picture is as drawn, whether the browser
+# decoded it, whether it is at its full size, what the line under it
+# says), the rows the Task Info line shows, the time each call of the
+# transcript tells, whether the page scrolls sideways and whether the
+# transcript is at its end.
+_CHAT_LINES_JS = """() => {
+  const O = document.getElementById('output');
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return {top: r.top, bottom: r.bottom, left: r.left, right: r.right,
+            width: r.width, height: r.height};
+  };
+  const name = el =>
+    el.id === 'compact-live' ? 'card'
+    : el.classList.contains('trajectory') ? 'trajectory'
+    : el.classList.contains('task-info') ? 'info'
+    : el.classList.contains('compact-timeline') ? 'timeline'
+    : el.classList.contains('compact-artifacts') ? 'artifacts' : 'event';
+  const parts = Array.from(O.children)
+    .filter(el => el.getClientRects().length && !el.classList.contains('task-panel'))
+    .map(el => ({
+      name: name(el), box: box(el),
+      header: el.firstElementChild ? box(el.firstElementChild) : null,
+      open: el.classList.contains('chat-line') && !el.classList.contains('collapsed'),
+    }));
+  const pictures = Array.from(
+    O.querySelectorAll(':scope > .compact-artifacts figure'), figure => {
+      const img = figure.querySelector('img');
+      return {
+        box: box(figure), picture: box(img), drawn: img.naturalWidth,
+        decoded: img.complete && img.naturalWidth > 0,
+        full: img.classList.contains('tr-img-full'),
+        says: figure.querySelector('figcaption').textContent,
+      };
+    });
+  const rows = Array.from(O.querySelectorAll(':scope > .task-info .meta-item'))
+    .filter(row => row.getClientRects().length)
+    .map(row => Object.assign({says: row.textContent.trim()}, box(row)));
+  return {
+    parts, pictures, rows,
+    times: Array.from(
+      O.querySelectorAll('.tc > .panel-time > .panel-ts'), el => el.textContent),
+    pageScrolls: document.documentElement.scrollWidth > window.innerWidth,
+    atEnd: O.scrollTop + O.clientHeight >= O.scrollHeight - 1,
+  };
+}"""
+
+# Count the pictures of the Artifacts line the browser has loaded, each
+# once the page has heard of it as well: a picture's `load` comes down
+# to it through the transcript, where the page listens, and then through
+# the line, where this does.
+_COUNT_ARTIFACT_LOADS_JS = """() => {
+  window.__artifactLoads = 0;
+  document.querySelector('#output > .compact-artifacts').addEventListener(
+    'load', () => window.__artifactLoads++, true);
+}"""
+
+
+def _names(parts: list[dict]) -> list[str]:
+    return [part["name"] for part in parts]
+
+
+def _picture_call(name: str, saved: str, png: str, ts: int, **args: object) -> list[dict]:
+    """The events of a call of the tool *name*, made at *ts*, whose result shows
+    the picture *png* of the file *saved*."""
+    opening, ending = _call(name, ts=ts, **args)
+    ending[0]["images"] = [{"path": saved, "mime": "image/png", "b64": png}]
+    return [*opening, *ending]
+
+
+def _assert_one_line_each(lines: list[dict], shot: dict) -> None:
+    """The lines of the chat *lines* are folded, each as high as its header's one
+    line, and all start at the same left edge and are equally wide."""
+    for line in lines:
+        assert not line["open"], shot
+        assert line["box"]["height"] == line["header"]["height"] < 30, shot
+        assert [line["box"][side] for side in ("left", "width")] == [
+            lines[0]["box"][side] for side in ("left", "width")
+        ], shot
+
+
+def _assert_pictures_inside(shot: dict, line: dict, width: int) -> None:
+    """Each picture the open Artifacts line *line* shows is decoded and stands
+    whole in the line, under its header and inside a window *width* wide."""
+    assert shot["pictures"], shot
+    for shown in shot["pictures"]:
+        figure, picture = shown["box"], shown["picture"]
+        assert shown["decoded"], shot
+        assert line["header"]["bottom"] <= picture["top"], shot
+        assert picture["bottom"] <= figure["bottom"] <= line["box"]["bottom"], shot
+        assert max(0, line["box"]["left"]) <= picture["left"], shot
+        assert picture["right"] <= min(width, line["box"]["right"]), shot
+
+
+def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(browser, harness):
+    context, page, _ = _open(browser, harness, viewport={"width": 1200, "height": 900})
+    try:
+        page.evaluate("() => document.getElementById('compact-btn').click()")
+        opening, ending = _call("Read", path="/w/page.html")
+        page.evaluate(_SEND_JS, [
+            *_START, {"type": "prompt", "text": "Check the page"}, *opening, *ending,
+        ])
+        page.wait_for_selector("#output.compact-mode > #compact-live")
+        _settled(page)
+        plain = page.evaluate(_CHAT_LINES_JS)
+        # A task that has made no picture: the Task Info line and the
+        # Timeline line, each one line, then the card.
+        assert _names(plain["parts"])[-3:] == ["info", "timeline", "card"], plain
+        assert "artifacts" not in _names(plain["parts"]), plain
+        _assert_one_line_each(plain["parts"][-3:-1], plain)
+
+        # Its first picture stands the Artifacts line, folded, between
+        # the Timeline line and the card; a second one leaves it so.
+        now = int(time.time() * 1000)
+        page.evaluate(_SEND_JS, _picture_call(
+            "screenshot", "/w/shots/login.png", _picture(640, 400), now,
+            path="shots/login.png", description="The login form",
+        ))
+        page.wait_for_selector("#output > .compact-artifacts.collapsed")
+        page.evaluate(_SEND_JS, _picture_call(
+            "Bash", "/w/plot.png", _picture(240, 150), now + 60_000, command="python plot.py",
+        ))
+        _settled(page)
+        folded = page.evaluate(_CHAT_LINES_JS)
+        assert _names(folded["parts"])[-4:] == ["info", "timeline", "artifacts", "card"], folded
+        _assert_one_line_each(folded["parts"][-4:-1], folded)
+        assert folded["pictures"] == [] and folded["rows"] == [], folded
+
+        # Opened, it shows the task's pictures, oldest first, one under
+        # the other: each decoded, at the capped height, over the line
+        # that says what made it, the file and the time of the call.
+        # The card stands after the line, the transcript at its end:
+        # a picture has its size once it is loaded, which the page is
+        # told a moment after the click.
+        page.evaluate(_COUNT_ARTIFACT_LOADS_JS)
+        page.click("#output > .compact-artifacts > .collapse-header")
+        page.wait_for_function("() => window.__artifactLoads === 2")
+        opened = page.evaluate(_CHAT_LINES_JS)
+        login, plot = opened["pictures"]
+        first_time, second_time = opened["times"]
+        assert [login["drawn"], plot["drawn"]] == [640, 240], opened
+        assert login["says"] == f"The login form \u00b7 login.png \u00b7 {first_time}", opened
+        assert plot["says"] == f"Bash \u00b7 plot.png \u00b7 {second_time}", opened
+        artifacts, card = opened["parts"][-2:]
+        assert artifacts["name"] == "artifacts" and artifacts["open"], opened
+        assert login["box"]["bottom"] <= plot["box"]["top"], opened
+        assert 250 < login["picture"]["height"] <= 262, opened
+        _assert_pictures_inside(opened, artifacts, 1200)
+        assert card["box"]["top"] >= artifacts["box"]["bottom"], opened
+        assert not opened["pageScrolls"] and opened["atEnd"], opened
+
+        # A click on a picture shows it at its full size, the next one
+        # at the capped height again.
+        page.click("#output > .compact-artifacts figure:first-child img")
+        full = page.evaluate(_CHAT_LINES_JS)
+        assert full["pictures"][0]["full"] and full["pictures"][0]["picture"]["height"] > 390, full
+        _assert_pictures_inside(full, full["parts"][-2], 1200)
+        page.click("#output > .compact-artifacts figure:first-child img")
+        assert not page.evaluate(_CHAT_LINES_JS)["pictures"][0]["full"]
+
+        # A phone's line is narrower than the first picture: it is
+        # shown no wider than the line, and the page does not scroll
+        # sideways.
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_function("() => window.innerWidth === 390")
+        phone = page.evaluate(_CHAT_LINES_JS)
+        assert _names(phone["parts"])[-4:] == ["info", "timeline", "artifacts", "card"], phone
+        _assert_pictures_inside(phone, phone["parts"][-2], 390)
+        assert not phone["pageScrolls"], phone
+        page.set_viewport_size({"width": 1200, "height": 900})
+        page.wait_for_function("() => window.innerWidth === 1200")
+
+        # The Task Info line opens to the list of the task's figures
+        # and settings, inside the line and before the Timeline line.
+        # The task's progress is the Live card's to tell in this mode.
+        page.click("#output > #task-info > .collapse-header")
+        listed = page.evaluate(_CHAT_LINES_JS)
+        info, timeline = listed["parts"][-4:-2]
+        assert info["name"] == "info" and info["open"], listed
+        labels = [row["says"].split(":")[0] for row in listed["rows"]]
+        assert labels[:4] == ["Tokens", "Cost", "Steps", "Time"] and "Task id" in labels, listed
+        for row in listed["rows"]:
+            assert info["header"]["bottom"] <= row["top"], listed
+            assert row["bottom"] <= info["box"]["bottom"] <= timeline["box"]["top"], listed
+        assert not page.is_visible("#meta-info")
+
+        # The task ends: the view goes, and the card with it.  The
+        # lines stay after the Trajectory panel as their reader left
+        # them: the Task Info line open, the Timeline line folded, the
+        # Artifacts line open over the task's pictures, which the
+        # line stood anew loads again.
+        page.evaluate("() => { window.__artifactLoads = 0; }")
+        page.evaluate(_SEND_JS, [
+            {"type": "result", "summary": "<p>done</p>", "success": True},
+            {"type": "task_done"},
+            {"type": "status", "running": False},
+        ])
+        page.wait_for_selector("#output > .trajectory.collapsed")
+        page.wait_for_selector("#compact-live", state="detached")
+        page.wait_for_function("() => window.__artifactLoads === 2")
+        _settled(page)
+        over = page.evaluate(_CHAT_LINES_JS)
+        names = _names(over["parts"])
+        assert "card" not in names, over
+        at = names.index("trajectory")
+        assert names[at + 1:at + 4] == ["info", "timeline", "artifacts"], over
+        info, timeline, artifacts = over["parts"][at + 1:at + 4]
+        assert info["open"] and artifacts["open"], over
+        _assert_one_line_each([timeline], over)
+        assert [row["says"].split(":")[0] for row in over["rows"]][:4] == labels[:4], over
+        assert [shown["says"] for shown in over["pictures"]] == [login["says"], plot["says"]], over
+        _assert_pictures_inside(over, artifacts, 1200)
+        assert info["box"]["bottom"] <= timeline["box"]["top"], over
+        assert timeline["box"]["bottom"] <= artifacts["box"]["top"], over
+        assert not over["pageScrolls"], over
+
+        # Folded, each is its one line again.
+        page.click("#output > #task-info > .collapse-header")
+        page.click("#output > .compact-artifacts > .collapse-header")
+        again = page.evaluate(_CHAT_LINES_JS)
+        _assert_one_line_each(again["parts"][at + 1:at + 4], again)
+        assert again["rows"] == [] and again["pictures"] == [], again
+    finally:
+        context.close()
+
+
+# What the reader holds in the lines of the chat: the line whose header
+# the keyboard is on, what the Max budget row's box holds while the
+# keyboard is in it, the text that is marked and what that row says;
+# and how many steps the transcript shows before the lines.
+_READER_HOLDS_JS = """() => {
+  const el = document.activeElement;
+  const line = el.closest('.chat-line');
+  const info = document.getElementById('task-info');
+  let steps = 0;
+  for (let ev = info.previousElementSibling; ev; ev = ev.previousElementSibling)
+    if (ev.classList.contains('tc')) steps++;
+  return {
+    header: line && el === line.firstElementChild
+      ? ['task-info', 'compact-timeline'].find(name => line.classList.contains(name)) : null,
+    box: el.classList.contains('meta-budget-box') ? el.value : null,
+    marked: String(getSelection()),
+    budget: document.getElementById('meta-max-budget').textContent,
+    steps,
+    order: Array.from(document.getElementById('output').children).slice(-3).map(part => part.id
+      || ['task-info', 'compact-timeline'].find(name => part.classList.contains(name))),
+  };
+}"""
+
+
+def test_the_lines_of_the_chat_stay_as_the_reader_holds_them(browser, harness):
+    """The lines of the chat follow the task's last event, and an event
+    that arrives leaves them as their reader holds them: the keyboard
+    on a header, a text marked in a row, and the Max budget row's box
+    with the keyboard in it and what was typed so far, which is taken
+    for the amount when Enter says so and no earlier.  The box is as
+    much its reader's while the page moves the Task Info line: the
+    mode's view goes, and comes, between two digits."""
+    context, page, _ = _open(browser, harness, viewport={"width": 1200, "height": 900})
+    try:
+        page.evaluate("() => document.getElementById('compact-btn').click()")
+        step = [event for events in _call("Read", path="/w/page.html") for event in events]
+        page.evaluate(_SEND_JS, [*_START, {"type": "prompt", "text": "Check the page"}, *step])
+        page.wait_for_selector("#output.compact-mode > #compact-live")
+        _composer_asks_no_more(page)
+
+        def held_after_a_step() -> dict:
+            """What the reader holds once one more step stands before the lines."""
+            steps = page.evaluate(_READER_HOLDS_JS)["steps"]
+            page.evaluate(_SEND_JS, step)
+            held: dict = page.evaluate(_READER_HOLDS_JS)
+            assert held["steps"] == steps + 1, held
+            assert held["order"] == ["task-info", "compact-timeline", "compact-live"], held
+            return held
+
+        # The keyboard on the header of the Timeline line, then on that
+        # of the Task Info line, which Enter opens.
+        page.focus("#output > .compact-timeline > .collapse-header")
+        assert held_after_a_step()["header"] == "compact-timeline"
+        page.focus("#output > #task-info > .collapse-header")
+        page.keyboard.press("Enter")
+        assert held_after_a_step()["header"] == "task-info"
+        assert page.is_visible("#meta-task-id")
+
+        # The text of a row, marked to be copied.
+        page.evaluate(
+            "() => getSelection().selectAllChildren(document.getElementById('meta-task-id'))"
+        )
+        marked = page.evaluate(_READER_HOLDS_JS)["marked"]
+        assert marked and held_after_a_step()["marked"] == marked
+
+        # An amount typed into the Max budget row's box, a step of the
+        # task between its two digits.
+        page.click("#meta-max-budget .meta-budget-value")
+        page.keyboard.type("7")
+        typing = held_after_a_step()
+        assert [typing["box"], typing["budget"]] == ["7", ""], typing
+        # The view goes (the line moves under the task's text) and
+        # comes back (the line moves to the end) with no press of the
+        # reader's: the page's own click, as its first report makes it.
+        for view in ("detached", "attached"):
+            page.evaluate("() => document.getElementById('compact-btn').click()")
+            page.wait_for_selector("#compact-live", state=view)
+            moved = page.evaluate(_READER_HOLDS_JS)
+            assert [moved["box"], moved["budget"]] == ["7", ""], (view, moved)
+        page.keyboard.type("5")
+        page.keyboard.press("Enter")
+        taken = page.evaluate(_READER_HOLDS_JS)
+        assert [taken["box"], taken["budget"]] == [None, "$75.00"], taken
+    finally:
+        context.close()
+
+
+# Two frames on: the browser has drawn the page again, and told a box
+# that is hidden since that the keyboard left it.
+_DRAWN_AGAIN_JS = """() => new Promise(
+  done => requestAnimationFrame(() => requestAnimationFrame(done)))"""
+
+
+def _new_chat(page) -> str:
+    """Open a chat as "+ New" does; return its tab once the daemon has
+    answered for it and the composer asks for the keyboard no more."""
+    answers = page.evaluate("() => window.__heard.showWelcome || 0")
+    page.evaluate("() => { window._testApi.createNewTab(); }")
+    page.wait_for_function("answers => window.__heard.showWelcome > answers", arg=answers)
+    _after_page_timers(page, 350)
+    tab: str = page.evaluate("() => window._testApi.getActiveTabId()")
+    return tab
+
+
+def _close_chats(harness) -> None:
+    """Close the chats a test opened as "+ New" does, once its page is gone.
+
+    The daemon keeps a user's chats for the user's next page (its tab
+    registry).  The page of a later test would show one of them in the
+    place of its own chat as soon as the daemon lists them, and what
+    the test sent its own chat before that would be gone with it.
+    """
+    registry = harness.server._agent_server.tab_registry
+    for row in registry.snapshot():
+        registry.close_tab(row["tabId"])
+
+
+def test_a_welcome_page_the_page_takes_away_takes_no_budget(browser, harness):
+    """The Task Info line of a chat with no task heads the chat's
+    welcome page, which the page takes off the screen on its own: the
+    daemon's answer to a new chat lays it out anew, another chat comes
+    on screen, the text of a run is on its way, a transcript is read
+    back into the chat.  The reader of the Max budget row's box has
+    not left it then: what the box holds is not taken for the chat's
+    budget, and a welcome page that is back at once has the box as it
+    was, the keyboard in it."""
+    context, page, _ = _open(browser, harness, viewport={"width": 1200, "height": 900})
+    try:
+        page.wait_for_selector("#welcome > #task-info > .collapse-header")
+        _composer_asks_no_more(page)
+        chat = _new_chat(page)
+        page.click("#welcome > #task-info > .collapse-header")
+        at_rest = page.evaluate(_READER_HOLDS_JS)["budget"]
+        assert at_rest.startswith("$"), at_rest
+
+        # The daemon's answer to the new chat, late: 7 of 75 is typed.
+        page.click("#meta-max-budget .meta-budget-value")
+        page.keyboard.type("7")
+        page.evaluate(_SEND_JS, [{"type": "showWelcome"}])
+        held = page.evaluate(_READER_HOLDS_JS)
+        assert [held["box"], held["budget"]] == ["7", ""], held
+        assert page.is_visible("#welcome > #task-info .meta-budget-box")
+
+        # Another chat comes on screen, and this one again: its row
+        # says what it said before the box.
+        _new_chat(page)
+        page.evaluate("chat => window._testApi.switchToTab(chat)", chat)
+        page.wait_for_selector("#welcome > #task-info .meta-budget-value")
+        assert page.evaluate(_READER_HOLDS_JS)["budget"] == at_rest
+        _after_page_timers(page, 350)
+
+        # The text of a run is on its way, which hides the welcome
+        # page: the box is not told to take the 7 it holds.
+        page.click("#meta-max-budget .meta-budget-value")
+        page.keyboard.type("7")
+        page.evaluate(_SEND_JS, [{"type": "setTaskText", "text": "Convert the files"}])
+        page.evaluate(_DRAWN_AGAIN_JS)
+        assert page.evaluate(_READER_HOLDS_JS)["budget"] == ""
+        assert page.evaluate("() => document.querySelector('.meta-budget-box').value") == "7"
+
+        # A transcript read back into a chat takes the chat's welcome
+        # page out, the line still at its head: nor is the box told so.
+        _new_chat(page)
+        page.click("#welcome > #task-info > .collapse-header")
+        page.click("#meta-max-budget .meta-budget-value")
+        page.keyboard.type("7")
+        page.evaluate(_SEND_JS, [{"type": "task_events", "task_id": "no-text", "events": []}])
+        page.evaluate(_DRAWN_AGAIN_JS)
+        assert page.evaluate(_READER_HOLDS_JS)["budget"] == ""
+        assert page.evaluate("() => document.querySelector('.meta-budget-box').value") == "7"
+    finally:
+        context.close()
+        _close_chats(harness)
+
+
+def _budgets_sent(sent: list[dict]) -> list[float]:
+    """The budgets the page asked the daemon to give a task, among the frames *sent*."""
+    return [frame["maxBudget"] for frame in sent if frame.get("type") == "setTaskBudget"]
+
+
+def test_a_run_that_starts_takes_no_budget_typed_so_far(browser, harness):
+    """A run that starts in the chat on screen folds the open Task Info
+    line of the task before it: the run's transcript, where the line
+    stands folded, is yet to come.  The fold hides the Max budget row's
+    box from a reader who has not left it, and a browser tells a hidden
+    box that the keyboard left it.  What the box holds goes with the
+    box: the row says what it said, and the first budget the run is
+    sent is the one its reader types and Enter takes."""
+    context, page, sent = _open(browser, harness, viewport={"width": 1200, "height": 900})
+    try:
+        _composer_asks_no_more(page)
+        step = [event for events in _call("Read", path="/w/page.html") for event in events]
+        page.evaluate(_SEND_JS, [
+            *_START, {"type": "prompt", "text": "Check the page"}, *step,
+            {"type": "result", "summary": "<p>done</p>", "success": True},
+            {"type": "task_done"},
+            {"type": "status", "running": False},
+        ])
+        page.wait_for_selector("#output > #task-info")
+        _after_page_timers(page, 350)
+        page.click("#output > #task-info > .collapse-header")
+        at_rest = page.evaluate(_READER_HOLDS_JS)["budget"]
+        assert at_rest.startswith("$"), at_rest
+
+        # The run's start, as another window of the chat makes it, 7 of
+        # 75 typed: the daemon tells it well before the transcript.
+        page.click("#meta-max-budget .meta-budget-value")
+        page.keyboard.type("7")
+        page.evaluate(_SEND_JS, _START[:1])
+        page.evaluate(_DRAWN_AGAIN_JS)
+        folded = page.evaluate(_READER_HOLDS_JS)
+        assert [folded["box"], folded["budget"]] == [None, at_rest], folded
+        assert not page.is_visible("#meta-max-budget")
+
+        # The run's transcript comes and the run states its settings:
+        # an amount typed from here on is its budget.
+        settings = {"task_id": "run-2", "chat_id": "chat-lines", "max_budget": 50}
+        page.evaluate(_SEND_JS, [
+            *_START[1:], {"type": "task_settings", "settings": settings, "taskId": "run-2"},
+        ])
+        page.click("#output > #task-info > .collapse-header")
+        page.click("#meta-max-budget .meta-budget-value")
+        page.keyboard.type("75")
+        page.keyboard.press("Enter")
+        for _ in range(40):
+            if _budgets_sent(sent):
+                break
+            page.wait_for_timeout(250)
+        assert _budgets_sent(sent) == [75], sent
     finally:
         context.close()
 
@@ -672,5 +1178,249 @@ def test_an_answer_that_only_looks_like_the_first_requests_does_not_take_its_tur
         assert page.evaluate("() => window.__chartAnswers") == [lookalike, "timeline-1"]
         asked = [frame["token"] for frame in sent if frame.get("type") == "getTaskTimeline"]
         assert asked == [lookalike, "timeline-1"], asked
+    finally:
+        context.close()
+
+
+# What the running transcript on screen holds: the event panels with
+# something in them (the kind of each) and how many of those are marked
+# folded, how many gone panels stand for the others and whether each
+# of those is empty and out of sight, what the Trajectory line says
+# and how many panels the line's own body holds.
+_HELD_JS = """() => {
+  const O = document.getElementById('output');
+  const line = O.querySelector(':scope > .trajectory > .collapse-header');
+  const own = ':scope > :not(.task-panel):not(.trajectory):not(.chat-line)';
+  const gone = Array.from(O.querySelectorAll(':scope > [data-gone]'));
+  return {
+    panels: Array.from(
+      O.querySelectorAll(own + ':not(#compact-live):not([data-gone])'), el =>
+        el.classList.contains('tc') ? 'call'
+        : el.classList.contains('llm-panel') ? 'thinking' : el.className),
+    folded: O.querySelectorAll(':scope > .compact-folded:not([data-gone])').length,
+    gone: gone.length,
+    empty: gone.every(el => !el.firstChild && getComputedStyle(el).display === 'none'),
+    line: line ? line.textContent : null,
+    sub: O.querySelectorAll(':scope > .trajectory > .trajectory-sub > *').length,
+  };
+}"""
+
+_TRAJECTORY_LINE = "#output > .trajectory > .collapse-header"
+
+
+def _steps(count: int) -> list[dict]:
+    """*count* Bash calls, each with its result."""
+    events: list[dict] = [{"type": "prompt", "text": "Convert the files"}]
+    for n in range(count):
+        opening, ending = _call("Bash", command=f"convert f{n}.txt", description=f"step {n}")
+        events += opening + ending
+    return events
+
+
+def _resumes(sent: list[dict]) -> list[dict]:
+    """The requests for a task's transcript the page sent."""
+    return [f for f in sent if f.get("type") == "resumeSession"]
+
+
+def test_the_trajectory_line_holds_no_event_and_reads_them_from_the_daemon(browser, harness):
+    """While the Trajectory line of a running task is folded, what the
+    panels it stands for hold is not on the page: an empty element that
+    is never shown keeps the place of each, so the transcript stays
+    light however long the task runs and the line counts what it did.
+    Opening the line has the daemon send the task again in full.  What
+    the daemon sends a page in the mode that opens the task reads the
+    same, and once the task ended its Trajectory panel asks likewise."""
+    task_id = persist_task("Convert the files", _steps(12), startTs=0, endTs=0)
+    stored = _load_chat_events_by_task_id(task_id)
+    assert stored is not None
+    chat = stored["chat_id"]
+    named = [{**ev, "taskId": task_id} for ev in _steps(12)]
+    # The task starts in the tab: the tab shows the task's chat.
+    start = [*_START[:-1], {"type": "clear", "chat_id": chat}]
+    context, page, sent = _open(browser, harness, viewport={"width": 1200, "height": 900})
+    try:
+        page.evaluate("() => document.getElementById('compact-btn').click()")
+        page.evaluate(_SEND_JS, [*start, *named])
+        page.wait_for_selector("#output > .trajectory.compact-trajectory.collapsed")
+        held = page.evaluate(_HELD_JS)
+        # The line counts the prompt and the twelve calls.  The prompt
+        # and eleven calls are gone; the last call is whole behind the
+        # line (a result still to come is written into its panel), and
+        # the Thinking panel is open for the model's next words.
+        assert "13 events" in held["line"], held
+        light = {
+            "panels": ["call", "thinking"], "folded": 1, "gone": 12, "empty": True, "sub": 0,
+        }
+        assert held == {**light, "line": held["line"]}, held
+
+        # Opened while the task runs: the page asks for the whole task
+        # of this tab, for itself alone.
+        page.click(_TRAJECTORY_LINE)
+        (reload,) = _resumes(sent)
+        assert reload["taskId"] == task_id and reload["scoped"] and reload["lazy"], reload
+        assert reload["chatId"] == chat, reload
+        assert "compact" not in reload and "machine" not in reload, reload
+        line_text = "() => document.querySelector('#output > .trajectory').textContent"
+        assert "Loading" in page.evaluate(line_text)
+        # The daemon's answer (this harness's daemon runs no task in the
+        # tab: the frame is the one it sends a tab it runs the task in)
+        # lands with the line open over every panel of the task.
+        page.evaluate(_SEND_JS, [{
+            "type": "task_events", "chat_id": chat, "task_id": task_id,
+            "task": "Convert the files", "events": named,
+        }])
+        page.wait_for_selector("#output > .trajectory.compact-trajectory.user-pinned")
+        opened = page.evaluate(_HELD_JS)
+        assert opened["panels"].count("call") == 12 and opened["gone"] == 0, opened
+        assert opened["folded"] == 13 and opened["line"] == "Trajectory", opened
+        assert "Loading" not in page.evaluate(line_text), opened
+        # Folded again, what the panels hold leaves the page once more.
+        page.click(_TRAJECTORY_LINE)
+        assert page.evaluate(_HELD_JS) == held
+    finally:
+        context.close()
+
+    # What the daemon sends a page in the mode that opens the running
+    # task: a letter for each panel the line stands for, then the call
+    # the task is at.
+    source = lazy_replay.Recorded(named, compact=True)
+    outline = _lazy_piece_events(source, source.plan.outline(live=True), task_id)
+    letters = "".join(ev["kinds"] for ev in outline if ev["type"] == "lazy_gone")
+    assert letters == "p" * 12, outline
+    context, page, sent = _open(browser, harness, viewport={"width": 1200, "height": 900})
+    try:
+        page.evaluate("() => document.getElementById('compact-btn').click()")
+        page.evaluate(_SEND_JS, [*start, {
+            "type": "task_events", "chat_id": chat, "task_id": task_id,
+            "task": "Convert the files", "events": outline,
+        }])
+        page.wait_for_selector("#output > .trajectory.compact-trajectory.collapsed")
+        # The page reads as the one that saw every event of the task.
+        assert page.evaluate(_HELD_JS) == held
+        # The task ends: the line is the task's Trajectory panel, which
+        # counts the same events and holds the last call alone.
+        page.evaluate(_SEND_JS, [
+            {"type": "result", "summary": "<p>done</p>", "success": True, "taskId": task_id},
+            {"type": "task_done", "taskId": task_id},
+            {"type": "status", "running": False},
+        ])
+        page.wait_for_selector("#output > .trajectory:not(.compact-trajectory)")
+        ended = page.evaluate(_HELD_JS)
+        assert ended["sub"] == 13 and "13 events" in ended["line"], ended
+        assert page.locator("#output > .trajectory .tc").count() == 1
+        # Opened, it asks the daemon for the task, as the line of the
+        # running task did.
+        assert not _resumes(sent)
+        page.click(_TRAJECTORY_LINE)
+        (reload,) = _resumes(sent)
+        assert reload["taskId"] == task_id and reload["scoped"] and reload["lazy"], reload
+        assert "compact" not in reload, reload
+    finally:
+        context.close()
+
+
+def _pictured_steps(now: int) -> list[dict]:
+    """A prompt and six calls, the second and the fifth of which made a picture."""
+    reads = [[*opening, *ending] for opening, ending in (
+        _call("Read", path=f"/w/f{n}.txt") for n in range(4)
+    )]
+    return [
+        {"type": "prompt", "text": "Check the page"},
+        *reads[0],
+        *_picture_call(
+            "screenshot", "/w/shots/login.png", _picture(640, 400), now,
+            path="shots/login.png", description="The login form",
+        ),
+        *reads[1],
+        *reads[2],
+        *_picture_call(
+            "Bash", "/w/plot.png", _picture(240, 150), now + 60_000, command="python plot.py",
+        ),
+        *reads[3],
+    ]
+
+
+# Whether the open Artifacts line shows two pictures, both loaded.
+_TWO_PICTURES_JS = """() => {
+  const line = document.querySelector('#output > .compact-artifacts:not(.collapsed)');
+  const shown = line ? Array.from(line.querySelectorAll('figure img')) : [];
+  return shown.length === 2 && shown.every(img => img.complete && img.naturalWidth > 0);
+}"""
+
+
+def test_the_artifacts_line_shows_the_pictures_of_a_task_opened_in_the_mode(browser, harness):
+    """A page that opens a running task in the mode is sent no event of
+    what the Trajectory line stands for, but the calls that made a
+    picture: they are on the page, out of sight, and the Artifacts line
+    shows their pictures, which the daemon hands over when they come
+    into view.  The line stays as the reader left it when the daemon
+    sends the task again, whole, for the Trajectory line they opened."""
+    now = int(time.time() * 1000)
+    steps = _pictured_steps(now)
+    task_id = persist_task("Check the page", steps, startTs=0, endTs=0)
+    stored = _load_chat_events_by_task_id(task_id)
+    assert stored is not None
+    chat = stored["chat_id"]
+    named = [{**ev, "taskId": task_id} for ev in steps]
+    source = lazy_replay.Recorded(named, compact=True)
+    outline = _lazy_piece_events(source, source.plan.outline(live=True), task_id)
+    # Left out: the prompt and the calls that only read a file, but the
+    # last one.  The pictures travel as handles, not as bytes.
+    assert "".join(ev["kinds"] for ev in outline if ev["type"] == "lazy_gone") == "pppp", outline
+    handles = [im for ev in outline for im in ev.get("images", [])]
+    assert [im["lazy"] for im in handles] == [
+        {"taskId": task_id, "index": 0}, {"taskId": task_id, "index": 1},
+    ], handles
+    assert all("b64" not in im for im in handles), handles
+
+    start = [*_START[:-1], {"type": "clear", "chat_id": chat}]
+    context, page, sent = _open(browser, harness, viewport={"width": 1200, "height": 900})
+    try:
+        page.evaluate("() => document.getElementById('compact-btn').click()")
+        page.evaluate(_SEND_JS, [*start, {
+            "type": "task_events", "chat_id": chat, "task_id": task_id,
+            "task": "Check the page", "events": outline,
+        }])
+        page.wait_for_selector("#output > .compact-artifacts.collapsed")
+        held = page.evaluate(_HELD_JS)
+        # The two calls with a picture and the last call are whole,
+        # folded out of sight behind the line; the other four panels
+        # are gone.
+        assert "7 events" in held["line"], held
+        assert held == {
+            "panels": ["call", "call", "call", "thinking"], "folded": 3, "gone": 4,
+            "empty": True, "sub": 0, "line": held["line"],
+        }, held
+        assert page.locator("#output > .tc:visible").count() == 0
+
+        # Opened, the line shows both pictures, oldest first: the page
+        # asked the daemon for each, and the daemon had them.
+        page.click("#output > .compact-artifacts > .collapse-header")
+        page.wait_for_function(_TWO_PICTURES_JS)
+        asked = [frame for frame in sent if frame.get("type") == "getReplayImage"]
+        assert [(frame["taskId"], frame["index"]) for frame in asked] == [
+            (task_id, 0), (task_id, 1),
+        ], asked
+        login, plot = page.evaluate(_CHAT_LINES_JS)["pictures"]
+        assert [login["drawn"], plot["drawn"]] == [640, 240], (login, plot)
+        assert login["says"].startswith("The login form \u00b7 login.png"), login
+        assert plot["says"].startswith("Bash \u00b7 plot.png"), plot
+
+        # The reader opens the Trajectory line: the daemon sends the
+        # task again, whole, and the Artifacts line is open over the
+        # same two pictures.
+        page.click(_TRAJECTORY_LINE)
+        (reload,) = _resumes(sent)
+        assert reload["taskId"] == task_id and reload["scoped"] and reload["lazy"], reload
+        page.evaluate(_SEND_JS, [{
+            "type": "task_events", "chat_id": chat, "task_id": task_id,
+            "task": "Check the page", "events": named,
+        }])
+        page.wait_for_selector("#output > .trajectory.compact-trajectory.user-pinned")
+        page.wait_for_function(_TWO_PICTURES_JS)
+        whole = page.evaluate(_HELD_JS)
+        assert whole["panels"].count("call") == 6 and whole["gone"] == 0, whole
+        again = page.evaluate(_CHAT_LINES_JS)["pictures"]
+        assert [shown["says"] for shown in again] == [login["says"], plot["says"]], again
     finally:
         context.close()

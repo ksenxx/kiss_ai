@@ -18,8 +18,8 @@
     // The tips are a region in the flow of the page, never a window
     // over it: the host is a box of what holds it and as wide as it.
     // Under the row of the Tips button it is a block of the Settings'
-    // column; under the chat header it is a row of #chat-panels, a flex
-    // column that shrinks its children when the window is short
+    // column; at the top of the chat pane it is a row of #chat-panels,
+    // a flex column that shrinks its children when the window is short
     // (main.css), and it passes the squeeze on to the region.  It keeps
     // the distance of the button's row to what follows.  The page
     // resets the margin of its every element (main.css `*`), the host
@@ -51,8 +51,8 @@
     '  overflow: auto;' +
     '  border: 1px solid var(--border-input, #ffffff26);' +
     '  border-radius: var(--radius-lg, 8px);' +
-    '  background: var(--surface2, #1f1f1f);' +
-    '  color: var(--fg, #f0efec);' +
+    '  background: var(--surface2, #1a212b);' +
+    '  color: var(--fg, #e7edf3);' +
     '  font-family: var(--font-ui, system-ui, -apple-system, "Segoe UI",' +
     '    Roboto, Helvetica, Arial, sans-serif);' +
     '  font-size: var(--theme-font-size, 13px);' +
@@ -73,7 +73,7 @@
     '  width: 26px;' +
     '  height: 26px;' +
     '  border-radius: var(--radius-md, 6px);' +
-    '  color: var(--icon, #c3c2b7);' +
+    '  color: var(--icon, #b8c4d0);' +
     '  background: var(--hover-strong, #ffffff1a);' +
     '}' +
     '.tips-icon svg { width: 16px; height: 16px; }' +
@@ -86,7 +86,7 @@
     '  padding: 1px var(--space-1-5, 6px);' +
     '  border-radius: var(--radius-sm, 4px);' +
     '  background: var(--hover-strong, #ffffff1a);' +
-    '  color: var(--dim, #9c9a92);' +
+    '  color: var(--dim, #93a1b0);' +
     '  font-size: var(--fs-sm, 0.85em);' +
     '  font-weight: 500;' +
     '  font-variant-numeric: tabular-nums;' +
@@ -101,13 +101,13 @@
     '  border: none;' +
     '  border-radius: var(--radius-md, 6px);' +
     '  background: none;' +
-    '  color: var(--dim, #9c9a92);' +
+    '  color: var(--dim, #93a1b0);' +
     '  font-size: 26px;' +
     '  line-height: 1;' +
     '  cursor: pointer;' +
     '}' +
     '.tips-close:hover {' +
-    '  color: var(--fg, #f0efec);' +
+    '  color: var(--fg, #e7edf3);' +
     '  background: var(--hover-strong, #ffffff1a);' +
     '}' +
     // A hairline under the header doubles as the reading progress:
@@ -119,7 +119,7 @@
     '}' +
     '.tips-progress-bar {' +
     '  height: 100%;' +
-    '  background: var(--fg, #f0efec);' +
+    '  background: var(--fg, #e7edf3);' +
     '  transition: width var(--dur-slow, 0.2s) var(--ease, ease-out);' +
     '}' +
     // Three lines of the tip stay when the region is squeezed.
@@ -135,7 +135,7 @@
     '.tips-body > :last-child { margin-bottom: 0; }' +
     '.tips-body h1, .tips-body h2, .tips-body h3, .tips-body h4 {' +
     '  margin: 0 0 var(--space-2, 8px);' +
-    '  color: var(--fg, #f0efec);' +
+    '  color: var(--fg, #e7edf3);' +
     '  font-weight: 600;' +
     '  line-height: 1.3;' +
     '}' +
@@ -148,12 +148,12 @@
     '.tips-body li { margin: var(--space-0-5, 2px) 0; }' +
     '.tips-body a { color: var(--accent, #4d9fff); text-decoration: none; }' +
     '.tips-body a:hover { text-decoration: underline; }' +
-    '.tips-body strong { color: var(--fg, #f0efec); font-weight: 600; }' +
+    '.tips-body strong { color: var(--fg, #e7edf3); font-weight: 600; }' +
     '.tips-body blockquote {' +
     '  margin: var(--space-2, 8px) 0;' +
     '  padding: var(--space-1, 4px) 0 var(--space-1, 4px) var(--space-3, 12px);' +
     '  border-left: 2px solid var(--border-input, #ffffff26);' +
-    '  color: var(--dim, #9c9a92);' +
+    '  color: var(--dim, #93a1b0);' +
     '}' +
     // Code as the transcript sets it: a block on the code surface with
     // a hairline and a 10px corner, inline code a small chip in the
@@ -167,7 +167,7 @@
     '  padding: var(--space-2-5, 10px) var(--space-3, 12px);' +
     '  border: 1px solid var(--border, #ffffff1a);' +
     '  border-radius: var(--radius-xl, 10px);' +
-    '  background: var(--code-bg, #151515);' +
+    '  background: var(--code-bg, #121820);' +
     '  overflow-x: auto;' +
     '  white-space: pre-wrap;' +
     '  font-size: var(--fs-md, 0.9em);' +
@@ -178,7 +178,7 @@
     '  border: 1px solid var(--border-soft, #ffffff14);' +
     '  border-radius: var(--radius-sm, 4px);' +
     '  background: var(--hover, #ffffff13);' +
-    '  color: var(--code-inline-fg, #fa8080);' +
+    '  color: var(--code-inline-fg, #5fd4e6);' +
     '  font-size: var(--fs-inline-code, 0.9em);' +
     '}' +
     '.tips-body pre code {' +
@@ -220,8 +220,8 @@
     '  padding: 1px var(--space-2, 8px);' +
     '  border: 1px solid var(--border-input, #ffffff26);' +
     '  border-radius: var(--radius-md, 6px);' +
-    '  background: var(--surface2, #1f1f1f);' +
-    '  color: var(--dim, #9c9a92);' +
+    '  background: var(--surface2, #1a212b);' +
+    '  color: var(--dim, #93a1b0);' +
     '  font: inherit;' +
     '  font-size: var(--fs-sm, 0.85em);' +
     '  font-weight: 500;' +
@@ -230,10 +230,10 @@
     // The button floats over the code, so its fill under the pointer is
     // the hover wash pre-mixed over the opaque button surface.
     '.tips-copy:hover {' +
-    '  color: var(--fg, #f0efec);' +
-    '  border-color: var(--border-hover, #f0efec4d);' +
-    '  background: color-mix(in srgb, var(--fg, #f0efec) 7%,' +
-    '    var(--surface2, #1f1f1f));' +
+    '  color: var(--fg, #e7edf3);' +
+    '  border-color: var(--border-hover, #e7edf34d);' +
+    '  background: color-mix(in srgb, var(--fg, #e7edf3) 7%,' +
+    '    var(--surface2, #1a212b));' +
     '}' +
     '.tips-footer {' +
     '  display: flex;' +
@@ -263,21 +263,21 @@
     // outline.
     '.tips-prev {' +
     '  border-color: var(--border-input, #ffffff26);' +
-    '  background: var(--surface2, #1f1f1f);' +
-    '  color: var(--fg, #f0efec);' +
+    '  background: var(--surface2, #1a212b);' +
+    '  color: var(--fg, #e7edf3);' +
     '}' +
     '.tips-prev:hover:enabled {' +
-    '  border-color: var(--border-hover, #f0efec4d);' +
+    '  border-color: var(--border-hover, #e7edf34d);' +
     '  background: var(--hover, #ffffff13);' +
     '}' +
-    // Next is the primary button: the palette's solid neutral fill.
+    // Next is the primary button: the palette's solid blue fill.
     '.tips-next {' +
     '  margin-left: auto;' +
-    '  background: var(--primary-bg, #efefef);' +
-    '  color: var(--primary-fg, #0b0b0b);' +
+    '  background: var(--primary-bg, #4d9fff);' +
+    '  color: var(--primary-fg, #0b0f14);' +
     '}' +
     '.tips-next:hover:enabled {' +
-    '  background: var(--primary-hover-bg, #d7d7d7);' +
+    '  background: var(--primary-hover-bg, #7ab8ff);' +
     '}' +
     '.tips-prev:disabled, .tips-next:disabled {' +
     '  opacity: 0.4;' +
@@ -289,7 +289,7 @@
     '  align-items: center;' +
     '  justify-content: center;' +
     '  gap: var(--space-1-5, 6px);' +
-    '  color: var(--dim, #9c9a92);' +
+    '  color: var(--dim, #93a1b0);' +
     '  font-size: var(--fs-md, 0.9em);' +
     '  cursor: pointer;' +
     '  user-select: none;' +
@@ -682,8 +682,8 @@
   /**
    * Mount the tips in the flow of the page: right after the row of the
    * Tips button when its press opens them (`opener`), else as a row of
-   * the host under the chat header (chat.html #chat-panels; <body> on
-   * a page without it).
+   * the host at the top of the chat pane (chat.html #chat-panels;
+   * <body> on a page without it).
    */
   function showTipsPanel(tips, opener) {
     const el = document.createElement('kiss-tips-panel');

@@ -4,7 +4,7 @@
 # add your name here
 """Terminal and browser tabs of a registered remote machine.
 
-The machine drop-down of a chat header chooses where the chat's tasks
+The machine drop-down of the bottom strip chooses where a chat's tasks
 run; the Terminal and Browser buttons of such a chat open a shell, or
 a page of the browser, on that same machine: ``terminalOpen`` and
 ``browserOpen`` carry the pick as ``machine``.  :class:`RemoteViews`

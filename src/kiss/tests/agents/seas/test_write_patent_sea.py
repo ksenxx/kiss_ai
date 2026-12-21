@@ -12,6 +12,9 @@ the agent sees.
 """
 
 import os
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -23,7 +26,7 @@ import pytest
 from PIL import Image
 
 from kiss.agents.seas.write_paper import write_paper_sea
-from kiss.agents.seas.write_patent import write_patent_sea
+from kiss.agents.seas.write_patent import definiteness, write_patent_sea
 from kiss.core import file_lock
 from kiss.tests.agents.seas.conftest import gate, tex_program
 from kiss.tests.agents.seas.sea_contract import assert_appending_sea_run, assert_no_removed_getters
@@ -172,7 +175,13 @@ def test_check_patent_passes_the_clean_draft(tmp_path: Path) -> None:
     assert "FAIL" not in report, report
     assert report.endswith("summary: 0 gate(s) failed")
     assert gate(report, "sections missing") == "sections missing: 0 (limit 0) PASS; 37 CFR 1.77(b)"
-    assert gate(report, "antecedent basis").startswith("antecedent basis: 0 (limit 0) PASS")
+    for name in ("claims repeating an earlier claim", "antecedent basis problems"):
+        assert gate(report, name).startswith(f"{name}: 0 (limit 0) PASS")
+    # A candidate is listed, not failed: the scan cannot tell that the plurality of claim 1
+    # holds the first sorted run and the second.
+    assert gate(report, "antecedent basis to check").startswith(
+        "antecedent basis to check: 1 (list only) CHECK"
+    )
     assert gate(report, "figure cross-references").startswith("figure cross-references: 0 ")
     assert gate(report, "claim numbering").startswith("claim numbering: 0 ")
     assert gate(report, "excess-claim fees").startswith("excess-claim fees: 1 (list only) CHECK")
@@ -196,7 +205,7 @@ def test_check_patent_flags_every_defect_of_the_sloppy_draft(tmp_path: Path) -> 
     """Every section, claim, figure and prose gate fires on the sloppy draft."""
     path = _write(tmp_path, _SLOPPY_DRAFT)
     report = write_patent_sea.check_patent(str(path))
-    assert report.endswith("summary: 20 gate(s) failed")
+    assert report.endswith("summary: 19 gate(s) failed")
     assert "    BRIEF DESCRIPTION OF THE DRAWINGS (figures are mentioned)" in report
     assert gate(report, "sections out of order").startswith(
         "sections out of order: 1 (limit 0) FAIL"
@@ -224,9 +233,15 @@ def test_check_patent_flags_every_defect_of_the_sloppy_draft(tmp_path: Path) -> 
     assert "    claim 5 is a multiple dependent claim depending from one" in report
     assert "    4 independent claims (3 in the basic fee)" in report
     assert "    multiple dependent claims [4, 5]: 37 CFR 1.16(j) fee" in report
-    assert gate(report, "antecedent basis").startswith("antecedent basis: 3 (limit 0) FAIL")
-    assert "    claim 1 (L32): 'the gadget' has no antecedent" in report
-    assert "    claim 6 (L36): 'The widget' has no antecedent" in report
+    # No claim introduces a gadget, and claim 6 depends from no earlier claim: candidates.
+    assert gate(report, "antecedent basis problems").startswith(
+        "antecedent basis problems: 0 (limit 0) PASS"
+    )
+    assert gate(report, "antecedent basis to check").startswith(
+        "antecedent basis to check: 3 (list only) CHECK"
+    )
+    assert "    claim 1 (L32): 'the gadget' has no antecedent\n" in report
+    assert "    claim 6 (L36): 'The widget' has no antecedent\n" in report
     assert "'said spindle'" not in report  # claim 1 introduced "a spindle substantially aligned"
     assert "    claim 1: substantially" in report
     assert "    claim 3: means for" in report
@@ -313,6 +328,11 @@ def test_draft_parsing_sections_claims_and_dependencies() -> None:
     assert section_name("## Notes") is None
     assert section_name("Background") is None
     assert section_name("") is None
+    # A line indented by four spaces or a tab is text, here of a display block, not a heading.
+    assert section_name("   FIELD") == "TECHNICAL FIELD" and section_name("\tFIELD") is None
+    draft = write_patent_sea.Draft("## DETAILED DESCRIPTION\n\n    HEADER\n    FIELD\n    CLAIMS\n")
+    assert draft.order == [("DETAILED DESCRIPTION", 1)]
+    assert write_patent_sea.blocks(draft)[2:] == [("display", "HEADER\nFIELD\nCLAIMS")]
     draft = write_patent_sea.Draft(
         "## BACKGROUND\n# not a title\n\n## CLAIMS\n1. A method comprising:\n"
         "    a step; and\n\n    another step.\n2. The method of claim 1, wherein the step runs.\n"
@@ -327,6 +347,7 @@ def test_draft_parsing_sections_claims_and_dependencies() -> None:
     assert parents("The widget of claims 1 and 3, wherein") == ([(1, 1), (3, 3)], False)
     assert parents("The widget of claim 4 or 3, wherein") == ([(3, 4)], True)
     assert parents("The method of any one of claims 1 to 3,") == ([(1, 3)], True)
+    assert parents("The system according to one of claims 1 to 3,") == ([(1, 3)], True)
     assert parents("The method of claims 1-3,") == ([(1, 3)], False)
     assert parents("The method of claim 1, 2 or 3,") == ([(1, 3)], True)
     assert parents("A frame.") == ([], True)
@@ -369,32 +390,32 @@ def test_draft_parsing_sections_claims_and_dependencies() -> None:
     ]
 
 
-def test_antecedent_problems_resolve_quantifiers_modifiers_and_skips() -> None:
+def test_antecedent_scan_resolves_quantifiers_modifiers_and_skips() -> None:
     """Introductions with quantifiers and modifiers resolve later definite phrases."""
-    problems, known = write_patent_sea.antecedent_problems(
-        "A method comprising: receiving a plurality of nodes and at least one first sorted run; "
-        "merging the nodes with the run; and sending the same run to the gadget.",
-        set(),
+    draft = write_patent_sea.Draft(
+        "## CLAIMS\nWhat is claimed is:\n"
+        "1. A method comprising: receiving a plurality of nodes and at least one sorted run; "
+        "merging the nodes with the run; and sending the same run to the gadget.\n"
+        "2. The method of claim 1, wherein the gadget stores the sorted run and the "
+        "following step repeats.\n"
     )
-    assert problems == ["the gadget"]
-    assert {"node", "run", "sorted run", "first sorted run", "gadget"} <= known
-    problems, _ = write_patent_sea.antecedent_problems(
-        "The method of claim 1, wherein the spindle spins and the following step repeats.",
-        {"method", "spindle"},
-    )
-    assert problems == []
+    # "the nodes", "the run", "the same run" and "the sorted run" have their antecedents and
+    # "the following step" names none; "the gadget" is reported once, where it is first said.
+    assert write_patent_sea.claim_findings(draft) == [
+        (1, "antecedent basis", "'the gadget' has no antecedent")
+    ]
 
 
 @pytest.mark.usefixtures("tex_bin")
 def test_build_patent_writes_docx_and_pdfs(tmp_path: Path) -> None:
     """The clean draft builds a numbered DOCX, a specification PDF and a drawings PDF."""
     path = _write(tmp_path, _CLEAN_DRAFT, figures=2)
-    # Names that pdflatex's files are published under are links to another file: the build
-    # puts its files in their place and writes nothing through them (nor into the draft,
-    # had one become a link to it after the build looked).
+    # Names that the PDFs are published under are links to another file: the build puts
+    # its files in their place and writes nothing through them (nor into the draft, had
+    # one become a link to it after the build looked).  A draft.log is not the build's.
     kept = tmp_path / "kept.txt"
     kept.write_text("kept", encoding="utf-8")
-    for name in ("draft.pdf", "draft.aux", "draft.log", "draft_drawings.log"):
+    for name in ("draft.pdf", "draft_drawings.pdf", "draft.log"):
         os.link(kept, tmp_path / name)
     report = write_patent_sea.build_patent(str(path))
     assert report.splitlines() == [
@@ -407,12 +428,14 @@ def test_build_patent_writes_docx_and_pdfs(tmp_path: Path) -> None:
     ]
     assert kept.read_text(encoding="utf-8") == "kept"
     assert (tmp_path / "draft.pdf").read_bytes().startswith(b"%PDF-")
-    # Each document leaves its source and pdflatex's three files, under those names alone.
-    suffixes = (".tex", ".pdf", ".aux", ".log")
+    # Each document leaves its source and its PDF: pdflatex's .aux and .log are not kept,
+    # and the draft.log that was there is neither replaced nor deleted.
+    suffixes = (".tex", ".pdf")
     built = [f"{stem}{suffix}" for stem in ("draft", "draft_drawings") for suffix in suffixes]
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
-        ["draft.docx", "draft.md", "figures", "kept.txt", *built]
+        ["draft.docx", "draft.log", "draft.md", "figures", "kept.txt", *built]
     )
+    assert (tmp_path / "draft.log").samefile(kept)
     with zipfile.ZipFile(tmp_path / "draft.docx") as archive:
         document = archive.read("word/document.xml").decode()
     assert "[0001]" in document and "[0007]" in document and "[0008]" not in document
@@ -446,6 +469,11 @@ def test_build_patent_writes_docx_and_pdfs(tmp_path: Path) -> None:
     assert "draft_drawings.tex errors: 1 (limit 0) FAIL" in report
     assert f"pdf: {tmp_path / 'broken' / 'draft_drawings.pdf'} not written FAIL" in report
     assert "FIG. 1" in (tmp_path / "broken" / "draft_drawings.tex").read_text(encoding="utf-8")
+    # The error line of the failed run is reported from pdflatex's output; its log and the
+    # PDF it made without the image are not left in the directory.
+    assert "File `figures/missing.png'" in report
+    files = " ".join(sorted(p.name for p in (tmp_path / "broken").iterdir()))
+    assert files == "draft.docx draft.md draft.pdf draft.tex draft_drawings.tex figures"
 
 
 _TABLE_DRAFT = (
@@ -494,6 +522,10 @@ def test_build_patent_renders_markdown_tables(tmp_path: Path) -> None:
         ["-", "-"],
         ["1", ""],
     ]
+    # A paragraph whose every line is indented is a display block, whatever its pipes: a
+    # table would drop its second line as the separator.
+    indented = write_patent_sea.Draft("## SUMMARY\n\n    A | B\n    - | -\n\t5 | 3\n")
+    assert write_patent_sea.blocks(indented)[2:] == [("display", "A | B\n- | -\n5 | 3")]
     report = write_patent_sea.build_patent(str(path), tex_bin=str(tmp_path))
     assert report.endswith("paragraphs numbered: 3; claims: 1; abstract words: 2")
     with zipfile.ZipFile(tmp_path / "draft.docx") as archive:
@@ -523,6 +555,41 @@ def test_build_patent_compiles_markdown_tables(tmp_path: Path) -> None:
     """The tabularx tables of a Markdown draft compile with no LaTeX error."""
     path = _write(tmp_path, _TABLE_DRAFT)
     assert "draft.tex errors: 0 (limit 0) PASS" in write_patent_sea.build_patent(str(path))
+
+
+@pytest.mark.usefixtures("tex_bin")
+def test_build_patent_keeps_the_lines_of_an_indented_block(tmp_path: Path) -> None:
+    """An indented block (one equation per line) keeps its lines, unnumbered, in DOCX and PDF.
+
+    The PDF also shows the draft's Greek letters, mathematical signs and the sub- and
+    superscripts of digits, Latin letters and signs, which pdflatex rejects as text, and
+    ``<<`` and ``--``, which its fonts would join into one sign.  An apostrophe prints as the
+    fonts' curly one, two of them as two; a subscript schwa has no LaTeX and fails the build.
+    """
+    if not shutil.which("pdftotext"):
+        pytest.skip("pdftotext is not installed")
+    block = "    S  = 1 - w_i * c_i      (support term)\n\tP  = 1 - v_j * d_j\n    FC = S * P\n"
+    path = _write(
+        tmp_path,
+        f"# T\n\n## DETAILED DESCRIPTION\n\nThe terms are fused. Then\n\n{block}\n"
+        "where w_i is a weight.\n\n    Not a block:\nits second line is not indented.\n\n"
+        "Shift x << 2 when θ ≤ α₂ -- never for x ∈ ℝ; it's ''so'' for tₙ and 10⁻⁴ Β.\n\n"
+        + _SHORT_DRAFT.removeprefix("# T\n\n"),
+    )
+    report = write_patent_sea.build_patent(str(path))
+    assert "draft.tex errors: 0 (limit 0) PASS" in report and "paragraphs numbered: 4;" in report
+    with zipfile.ZipFile(tmp_path / "draft.docx") as archive:
+        document = archive.read("word/document.xml").decode()
+    docx = re.sub("<[^>]+>", "", document.replace("<w:br/>", "\n").replace("</w:p>", "\n"))
+    pdftotext = ["pdftotext", str(tmp_path / "draft.pdf"), "-"]
+    pdf = subprocess.run(pdftotext, capture_output=True, text=True, check=True).stdout
+    for line in ("S = 1 - w_i * c_i (support term)", "P = 1 - v_j * d_j", "FC = S * P"):
+        assert f"    {line}" in docx.splitlines() and line in pdf.splitlines()
+    assert "[0003]    Not a block: its second line is not indented." in docx.splitlines()
+    shown = "[0004] Shift x << 2 when θ ≤ α2 -- never for x ∈ R; it’s ’’so’’ for tn and 10−4 B."
+    assert shown in pdf.splitlines()
+    path.write_text(path.read_text(encoding="utf-8").replace("α₂", "αₔ"), encoding="utf-8")
+    assert "Unicode character ₔ (U+2094)" in write_patent_sea.build_patent(str(path))
 
 
 def test_build_patent_without_pdflatex_and_missing_draft(tmp_path: Path) -> None:
@@ -562,6 +629,8 @@ def test_sea_description_prompt_tools_and_settings() -> None:
         "patents.google.com",
         "Alice",
         "candor",
+        write_patent_sea.PRIOR_ART_SOURCES,
+        write_patent_sea.CLAIM_GATE_NOTE,
     ):
         assert rule in prompt, rule
     assert [tool.__name__ for tool in sea.tools([])] == ["check_patent", "build_patent"]
@@ -587,17 +656,17 @@ def test_agent_gets_the_rules_and_the_tools_and_the_real_gate_report(tmp_path: P
         f"Check {path} for US filing; do not edit.",
         [
             tool_call_body("check_patent", {"draft_path": str(path)}, prompt_tokens=500),
-            finish_body("<pre>summary: 20 gate(s) failed</pre>", prompt_tokens=600),
+            finish_body("<pre>summary: 19 gate(s) failed</pre>", prompt_tokens=600),
         ],
         tmp_path,
         tools={"check_patent", "build_patent", "Bash", "run_agent", "go_to_url", "finish"},
         system_prompt=write_patent_sea.SYSTEM_PROMPT,
         anchors=("# Patent-drafting agent", "What is claimed is:"),
-        summary="20 gate(s) failed",
+        summary="19 gate(s) failed",
     )
     assert len(results) == 1, results
-    assert "summary: 20 gate(s) failed" in results[0]
-    assert "antecedent basis: 3 (limit 0) FAIL" in results[0]
+    assert "summary: 19 gate(s) failed" in results[0]
+    assert "antecedent basis to check: 3 (list only) CHECK" in results[0]
 
 
 _CHAIN_CLAIMS = """\
@@ -624,10 +693,18 @@ def test_claim_gates_follow_chains_alternatives_and_fee_weights(tmp_path: Path) 
     assert "claim 4 is a multiple" not in report
     # "the motor" has its antecedent in the claim-1 alternative only; "the outer surface of
     # the motor" is an inherent feature and needs no introduction (MPEP 2173.05(e)).
-    assert "    claim 3 (L13): 'the motor' has no antecedent via claim 2" in report
+    assert (
+        "    claim 3 (L13): 'the motor' has no antecedent via claim 2: claim 1 introduces it\n"
+        in report
+    )
     assert "'the motor' has no antecedent via claim 1" not in report
     assert "outer surface" not in report
-    assert gate(report, "antecedent basis").startswith("antecedent basis: 1 (limit 0) FAIL")
+    assert gate(report, "antecedent basis problems").startswith(
+        "antecedent basis problems: 1 (limit 0) FAIL"
+    )
+    assert gate(report, "antecedent basis to check").startswith(
+        "antecedent basis to check: 0 (list only) PASS"
+    )
     # Fees: claims 3 and 4 count twice each, claim 5 counts 1 + 2: 1+1+2+2+3 = 9 under 20.
     assert "claims counted for fees" not in report
     many = _CHAIN_CLAIMS + "".join(
@@ -706,42 +783,164 @@ def test_claim_ranges_are_checked_against_the_claims_of_the_draft(tmp_path: Path
 def test_claim_gates_stop_at_their_limits_and_say_so(tmp_path: Path) -> None:
     """More dependencies, or more claim text per dependency, than the gates follow fails a gate."""
     # 200 claims that each name every earlier one have 19,900 dependencies; one claim more
-    # passes ``_MAX_LINKS`` and the gates that would follow them all are not run.
+    # passes ``_MAX_LINKS`` and the gates that would follow them all are not run, nor are
+    # the findings made.
     limit = "claim dependencies beyond what the gates follow"
     for count in (200, 201):
-        triangle = "1. A system.\n" + "".join(
+        triangle = "1. A system comprising the gadget.\n" + "".join(
             f"{n}. The system of any one of claims 1 to {n - 1}.\n" for n in range(2, count + 1)
         )
         report = write_patent_sea.check_patent(str(_write(tmp_path, _CLAIMS_HEAD + triangle)))
+        found = write_patent_sea.claim_findings(write_patent_sea.Draft(_CLAIMS_HEAD + triangle))
         if count == 200:
             assert limit not in report
             assert f"    {2**199} claims counted for fees (20 in the basic fee)" in report
             assert f"multiple dependent claim depending from another: {200 - 3} " in report
+            assert found == [(1, "antecedent basis", "'the gadget' has no antecedent")]
         else:
             assert gate(report, limit) == f"{limit}: 1 (limit 0) FAIL; the claim gates stop here"
             assert "    more than 20000 by claim 201: name fewer claims in each claim\n" in report
             assert "antecedent basis" not in report and "excess-claim fees" not in report
+            assert found == []
     # A long claim is read once for each of its 200 parents: past ``_MAX_ANTECEDENT_WORK``
-    # characters the antecedent gate says from where it did not look.
-    # It says so first: the 200 hits of claims that begin "The system" do not push the
-    # notice off the list of a gate.
+    # characters the antecedent gate says from where it did not look, and fails: a scan
+    # that did not run is no pass.
+    # It says so first: the 198 claims whose lid only claim 1 introduces do not push the
+    # notice off the list of the gate.
     long_claim = "wherein " + "the system has a part and " * 500 + "a base"
-    for article, hits in (("A", 1), ("The", 201)):
-        claims = "".join(f"{n}. {article} system.\n" for n in range(1, 201))
+    plain = "".join(f"{n}. A system.\n" for n in range(1, 201))
+    lids = "1. A system comprising a lid.\n2. A system.\n" + "".join(
+        f"{n}. The system of claim 2, wherein the lid is shut.\n" for n in range(3, 201)
+    )
+    problems = "antecedent basis problems"
+    for claims, hits in ((plain, 1), (lids, 199)):
         path = _write(
             tmp_path,
             f"{_CLAIMS_HEAD}{claims}201. The system of any one of claims 1 to 200, {long_claim}.\n"
             "202. The system of claim 201, wherein the lid is shut.\n",
         )
         report = write_patent_sea.check_patent(str(path))
-        assert gate(report, "antecedent basis").startswith(
-            f"antecedent basis: {hits} (limit 0) FAIL"
+        assert gate(report, problems).startswith(f"{problems}: {hits} (limit 0) FAIL")
+        assert report.split(f"\n{problems}: ")[1].splitlines()[1] == (
+            "    the scan did not run on claim 201 (L207) and the claims after it: more than "
+            "2000000 characters of claims and their parents' phrases"
         )
-        assert (
-            "    claim 201 (L207) and the claims after it not checked: more than 2000000 "
-            "characters of claims and their parents' phrases\n" in report
-        )
-        assert "the lid" not in report
+        assert "claim 202 (" not in report
+
+
+def test_claims_named_as_the_preceding_ones_are_parents(tmp_path: Path) -> None:
+    """``the preceding claim(s)`` names the claims before a claim that gives no number."""
+    claims = (
+        "1. A method comprising a step.\n"
+        "2. The method of the preceding claim, wherein the step runs.\n"
+        "3. The method according to any of the preceding claims, wherein the step repeats.\n"
+        "4. The method of the preceding claims, wherein the step ends.\n"
+    )
+    report = write_patent_sea.check_patent(str(_write(tmp_path, _CLAIMS_HEAD + claims)))
+    # Claim 2 depends from claim 1, claim 3 from claim 1 or 2, claim 4 from claims 1 to 3
+    # together: each finds "the step" there, and only claim 4 is not in the alternative.
+    assert "has no antecedent" not in report
+    assert "    multiple dependent claims [3, 4]: 37 CFR 1.16(j) fee\n" in report
+    assert gate(report, "multiple dependent claims not in the alternative").startswith(
+        "multiple dependent claims not in the alternative: 1 (limit 0) FAIL"
+    )
+    assert "    claim 4: refer to the claims in the alternative ('claim 1 or 2')\n" in report
+
+
+def test_antecedent_gaps_fail_where_a_claim_outside_the_chain_introduces_the_term(
+    tmp_path: Path,
+) -> None:
+    """A term that only a claim outside the chain introduces fails; other gaps are listed."""
+    claims = (
+        "1. A method comprising receiving a signal and keeping a stored value.\n"
+        "2. The method of claim 1, further comprising applying a filter to the signal and "
+        "writing a log.\n"
+        "3. The method of claim 1, wherein the filter is tuned and the log is kept.\n"
+        "4. A system comprising the filter and a memory.\n"
+        "5. The system of claim 4, wherein the memory holds the gadget.\n"
+        "6. The method of claim 2, wherein the stored signal is sent.\n"
+        "7. The method of claim 2, wherein the one is stored.\n"
+        "8. The method of claim 2, wherein populating the log comprises reading the stored "
+        "value.\n"
+        "9. The method of claim 2 or 3, wherein the memory is erased.\n"
+    )
+    report = write_patent_sea.check_patent(str(_write(tmp_path, _CLAIMS_HEAD + claims)))
+    sections = report.split("\nantecedent basis problems: ")[1].split("\nindefinite terms")[0]
+    assert sections.splitlines() == [
+        "3 (limit 0) FAIL; the claim does not depend from the claim that introduces the term: "
+        "change the dependency or introduce the term (MPEP 2173.05(e))",
+        # Claim 3 depends from claim 1 and takes two terms of claim 2; claim 9 depends from
+        # claims 2 and 3, which both depend from claim 1, and takes a term of claim 4.
+        "    claim 3 (L9): 'the filter' has no antecedent: claim 2 introduces it",
+        "    claim 3 (L9): 'the log' has no antecedent: claim 2 introduces it",
+        "    claim 9 (L15): 'the memory' has no antecedent: claim 4 introduces it",
+        "antecedent basis to check: 5 (list only) CHECK; introduce with 'a'/'an' first, unless "
+        "the thing is inherent in a recited one or already named in other words "
+        "(MPEP 2173.05(e))",
+        # An independent claim; a term no claim introduces; words that the chain itself
+        # introduces (claim 1); a phrase of stop words; a step that no claim recites.
+        "    claim 4 (L10): 'the filter' has no antecedent",
+        "    claim 5 (L11): 'the gadget' has no antecedent",
+        "    claim 6 (L12): 'the stored signal' has no antecedent",
+        "    claim 7 (L13): 'the one' has no antecedent",
+        "    claim 8 (L14): 'wherein populating the log' has no antecedent: no earlier claim "
+        "recites populating",
+    ]
+    # A parent that is no claim of the set (the gates resolve theirs, another caller may
+    # not) depends from nothing: the chain ends there and claim 1 stands outside it.
+    pair = [(1, 1, "A method comprising a filter."), (2, 2, "The method of claim 9.")]
+    gaps: list[tuple[int, str, list[int]]] = [(2, "'the filter' has no antecedent", [])]
+    assert definiteness.introducing_claims(pair, {1: [], 2: [9]}, gaps) == [1]
+
+
+def test_antecedent_gap_through_several_parents_is_one_line(tmp_path: Path) -> None:
+    """A gap that a multiple dependent claim has through several parents names them together."""
+    claims = (
+        "1. A device comprising a motor.\n"
+        "2. A device comprising a sensor.\n"
+        "3. A device comprising a pump and a valve.\n"
+        "4. A device comprising a heater.\n"
+        "5. The device of any one of claims 1 to 4, wherein the valve is closed.\n"
+    )
+    path = _write(tmp_path, _CLAIMS_HEAD + claims)
+    # Claim 3 has the valve: the findings hold the gap once for each of the other parents.
+    draft = write_patent_sea.Draft(path.read_text(encoding="utf-8"))
+    assert write_patent_sea.claim_findings(draft) == [
+        (5, "antecedent basis", f"'the valve' has no antecedent via claim {parent}")
+        for parent in (1, 2, 4)
+    ]
+    report = write_patent_sea.check_patent(str(path))
+    assert gate(report, "antecedent basis problems").startswith(
+        "antecedent basis problems: 1 (limit 0) FAIL"
+    )
+    assert (
+        "    claim 5 (L11): 'the valve' has no antecedent via claims 1 to 2, 4: "
+        "claim 3 introduces it\n" in report
+    )
+
+
+def test_claims_worded_as_an_earlier_claim_fail(tmp_path: Path) -> None:
+    """A claim that repeats an earlier one, whatever its case and line breaks, fails a gate."""
+    claims = (
+        "1. A device comprising a motor.\n"
+        "2. The device of claim 1, wherein the motor is electric.\n"
+        "3. The  DEVICE of claim 1,\n    wherein the motor is electric.\n"
+        "4. A device comprising a motor.\n"
+        "5. The device of claim 4, wherein the motor is electric.\n"
+        "6. A sign reading Straße.\n"
+        "7. A sign reading STRASSE.\n"
+    )
+    report = write_patent_sea.check_patent(str(_write(tmp_path, _CLAIMS_HEAD + claims)))
+    # Claim 5 says of claim 4 what claim 2 says of claim 1: it repeats neither.  The case
+    # is folded, not lowered: ``ß`` is the ``SS`` of the capitals.
+    section = report.split("\nclaims repeating an earlier claim: ")[1].split("\ndependency on")[0]
+    assert section.splitlines() == [
+        "3 (limit 0) FAIL; claims must differ substantially from each other "
+        "(37 CFR 1.75(b), MPEP 706.03(k))",
+        "    claim 3 (L9) repeats claim 2",
+        "    claim 4 (L11) repeats claim 1",
+        "    claim 7 (L14) repeats claim 6",
+    ]
 
 
 def test_figure_identifiers_empty_abstract_and_front_sections(tmp_path: Path) -> None:
@@ -882,6 +1081,28 @@ def test_gate_hits_name_their_line_of_the_draft_and_the_summary_counts_gates(
     assert report.endswith("summary: 2 gate(s) failed")
     report = write_patent_sea.check_patent(str(_write(tmp_path, quoting.format("PASS; and PASS"))))
     assert report.endswith("summary: 2 gate(s) failed")
+
+
+def test_duplicated_sentences_gate_reads_no_claims(tmp_path: Path) -> None:
+    """Mirrored independent claims repeat their limitations; a repeat in the description fails."""
+    steps = "    grouping the records of a monitored zone; and\n    issuing a zone ticket.\n"
+    summary = (
+        "## SUMMARY\n\nA method comprises\ngrouping the records of a monitored zone; and\n"
+        "a later step. The ticket names the zone. The ticket names the zone.\n\n"
+    )
+    claims = f"1. A method comprising:\n{steps}\n2. A medium storing instructions for:\n{steps}"
+    draft = _CLAIMS_HEAD.replace("## CLAIMS", summary + "## CLAIMS") + claims
+    report = write_patent_sea.check_patent(str(_write(tmp_path, draft)))
+    assert gate(report, "duplicated sentences") == "duplicated sentences: 1 (limit 0) FAIL"
+    assert "    L7, L7: the ticket names the zone." in report
+    # A bare ``WHAT IS CLAIMED IS:`` that heads the claims is theirs too, not a sentence
+    # that repeats one of the description.
+    bare = (
+        "## SUMMARY\nWhat is claimed is:\nThe system uses a laminated lens.\n\n"
+        "WHAT IS CLAIMED IS:\n1. A system comprising a laminated lens."
+    )
+    report = write_patent_sea.check_patent(str(_write(tmp_path, bare)))
+    assert gate(report, "duplicated sentences") == "duplicated sentences: 0 (limit 0) PASS"
 
 
 _SHORT_DRAFT = (

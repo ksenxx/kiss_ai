@@ -618,9 +618,9 @@ def test_clicked_recommendations_reports_what_the_user_opened_and_left_alone(
     assert not record.exists()
     assert sea.save_recommendations(FIFTY) == "Saved 50 recommendations."
     # A command with a field of another type, a place outside the list or a
-    # list longer than a run stores records nothing.
+    # list longer than the stored one can be records nothing.
     for bad in ((None, 1, 50), (FIFTY[0], "1", 50), (FIFTY[0], True, 50), (FIFTY[0], 1, 50.0),
-                (FIFTY[0], 0, 50), (FIFTY[0], 51, 50), (FIFTY[0], 51, 51)):
+                (FIFTY[0], 0, 50), (FIFTY[0], 51, 50), (FIFTY[0], 101, 101)):
         _click(*bad)
     assert feedback.load_feedback()["clicks"] == []
     assert sea.Readers().clicked_recommendations().startswith(
@@ -838,6 +838,139 @@ def test_a_list_that_cannot_be_published_is_not_recorded_as_shown(
         *([f"Earlier list {number}"] for number in range(1, feedback.MAX_LISTS - 1)), FIFTY, later
     ]
     assert [click["task"] for click in recorded["clicks"]] == [FIFTY[4], FIFTY[5]]
+
+
+def test_added_suggestions_go_first_and_none_is_stored_twice(
+    empty_history: None, recommendations_path: Path,
+) -> None:
+    """Added suggestions lead the list, each once and on one line, and a run keeps them."""
+    path = recommendations_path
+    # No list is stored yet: the added one is the list, dated now, and the record gets a
+    # list for it.
+    before = time.time()
+    assert sea.add_recommendations(
+        ["  Reply to\nAda's question ", "", " \n", "reply to ada's  QUESTION"]
+    ) == 1
+    stored = sea.load_recommendations()
+    assert stored["tasks"] == ["Reply to Ada's question"]
+    (first,) = feedback.load_feedback()["lists"]
+    assert first["tasks"] == stored["tasks"]
+    assert before <= stored["generatedAt"] <= first["at"] <= time.time()
+    # A file that cannot be read is no list either: what is added is the list then.
+    path.write_text("{not json")
+    assert sea.add_recommendations(["Send the notes"]) == 1
+    assert sidebar_panels.recommendations_report()["tasks"] == ["Send the notes"]
+    # A run stores its list ahead of the added one, which stays.  What is suggested then
+    # goes ahead of both in the order given, also a sentence the list holds (but for case
+    # and spacing): it leaves its place, in the wording the list has it in, and the list
+    # keeps the date of the run.
+    assert sea.save_recommendations(FIFTY) == "Saved 50 recommendations."
+    ran = sea.load_recommendations()["generatedAt"]
+    assert sea.load_recommendations()["tasks"] == [*FIFTY, "Send the notes"]
+    assert sea.add_recommendations(["Book the room", FIFTY[3].upper(), "send the  NOTES"]) == 1
+    again = ["Book the room", FIFTY[3], "Send the notes"]
+    tasks = [*again, *FIFTY[:3], *FIFTY[4:]]
+    assert sea.load_recommendations() == {"generatedAt": ran, "tasks": tasks}
+    assert sidebar_panels.recommendations_report() == {
+        "generatedAt": int(ran * 1000), "tasks": tasks,
+    }
+    # In the record each joined the list that was on show when it was suggested: none is a
+    # list of its own, and none is in a list twice.
+    assert feedback.load_feedback()["lists"] == [
+        {"at": first["at"], "tasks": ["Send the notes", "Reply to Ada's question"]},
+        {"at": ran, "tasks": tasks},
+    ]
+    # Nothing changes: the file is not written again.
+    written = path.stat()
+    assert sea.add_recommendations(["book  the ROOM", FIFTY[3], "", "Send the notes"]) == 0
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == (written.st_ino, written.st_mtime_ns)
+    # The next run keeps all three: the one a run made is an added one since it was
+    # suggested again.
+    later = [f"Later: tidy module {index}" for index in range(50)]
+    assert sea.save_recommendations(later) == "Saved 50 recommendations."
+    assert sea.load_recommendations()["tasks"] == later + again
+
+
+def test_added_suggestions_are_capped_and_a_click_finds_them_after_the_next_run(
+    empty_history: None, recommendations_path: Path,
+) -> None:
+    """The list holds a hundred at most, its record twice as many; a click finds an added row."""
+    assert sea.save_recommendations(FIFTY) == "Saved 50 recommendations."
+    ran = sea.load_recommendations()["generatedAt"]
+    chat = [f"Ask Ada about point {number}" for number in range(60)]
+    assert sea.add_recommendations(chat[55:]) == 5
+    assert sea.add_recommendations(chat[:55]) == 55
+    # Every added one, then the first forty of the run: the ones at the end gave way.  The
+    # record keeps them behind the list on show.
+    longest = chat + FIFTY[:40]
+    assert len(longest) == sea.MAX_RECOMMENDATIONS
+    assert sea.load_recommendations() == {"generatedAt": ran, "tasks": longest}
+    assert feedback.load_feedback()["lists"] == [{"at": ran, "tasks": chat + FIFTY}]
+    # The full list takes one more and its last row gives way, but not when that row is
+    # suggested again in the same breath: it goes to the front with the new one.
+    assert sea.add_recommendations(["Book the room", FIFTY[39].upper()]) == 1
+    full = ["Book the room", FIFTY[39], *chat, *FIFTY[:38]]
+    assert sea.load_recommendations() == {"generatedAt": ran, "tasks": full}
+    assert feedback.load_feedback()["lists"] == [
+        {"at": ran, "tasks": [*full, FIFTY[38], *FIFTY[40:]]},
+    ]
+    # A row beyond the fiftieth is opened: recorded, with its place in the list of a hundred.
+    # So is a row that gave way, in a panel that last read the list of fifty-five.
+    _click(chat[59], 62, 100)
+    _click(FIFTY[49], 55, 55)
+    # The next run stores its list in place of the run's before it and ahead of the added
+    # ones, of which it keeps the first fifty but for the one it makes itself (in other
+    # case and spacing).  A panel that still shows the list before reports a click on an
+    # added row that gave way, which the record finds in the list that it joined.
+    later = [f"Later: tidy module {index}" for index in range(49)] + ["ask ADA about  point 3"]
+    assert sea.save_recommendations(later) == "Saved 50 recommendations."
+    later[49] = "ask ADA about point 3"
+    kept = ["Book the room", FIFTY[39], *chat[:3], *chat[4:49]]
+    assert sea.load_recommendations()["tasks"] == later + kept
+    _click(chat[58], 61, 100)
+    clicks = feedback.load_feedback()["clicks"]
+    assert [(click["task"], click["position"], click["shown"]) for click in clicks] == [
+        (chat[59], 62, 100), (FIFTY[49], 55, 55), (chat[58], 61, 100),
+    ]
+    assert sea.Readers().clicked_recommendations().startswith(
+        "Lists recorded: 2. Suggestions shown: 161. Opened by the user: 3.\n"
+    )
+    # An added suggestion the user runs is deleted as any other is, and the others are
+    # still the added ones of the list: the run after that keeps them too.
+    _persist(chat[0], 60)
+    kept.remove(chat[0])
+    assert sea.open_recommendations()["tasks"] == later + kept
+    third = [f"Third: check page {index}" for index in range(50)]
+    assert sea.save_recommendations(third) == "Saved 50 recommendations."
+    assert sea.load_recommendations()["tasks"] == third + kept
+    # The list recorded last holds twice the list on show at most: the rows that gave way
+    # longest ago leave it, and a click on one of them is recorded no more.
+    earlier, more = (
+        [f"Ask Bo about item {batch}.{number}" for number in range(110)] for batch in range(2)
+    )
+    assert sea.add_recommendations(earlier) == 110
+    assert sea.add_recommendations(more) == 110
+    # Of the hundred and ten of a batch the list shows a hundred: the rest was never shown.
+    assert sea.load_recommendations()["tasks"] == more[:100]
+    recorded = feedback.load_feedback()["lists"][-1]["tasks"]
+    assert recorded[:100] == more[:100] and len(recorded) == 2 * sea.MAX_RECOMMENDATIONS
+    assert all(int(task.rpartition(".")[2]) < 100 for task in recorded)
+    _click(third[0], 1, 100)
+    assert feedback.load_feedback()["clicks"] == clicks
+
+
+def test_an_addition_that_cannot_be_stored_raises_and_is_not_recorded(
+    recommendations_path: Path,
+) -> None:
+    """A list that cannot be written is the caller's to report: nothing unshown is recorded."""
+    # A folder stands where the file goes.
+    recommendations_path.mkdir()
+    try:
+        with pytest.raises(OSError):
+            sea.add_recommendations(["Book the room"])
+    finally:
+        recommendations_path.rmdir()
+    assert feedback.load_feedback() == {"lists": [], "clicks": []}
 
 
 def test_clicks_are_kept_in_the_order_they_were_made_in(recommendations_path: Path) -> None:

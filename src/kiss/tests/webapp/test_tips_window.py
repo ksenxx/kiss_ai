@@ -16,7 +16,7 @@ tests/server.
 The last two tests drive the real page in a REAL headless Chromium
 (Playwright) against a REAL :class:`RemoteAccessServer` -- no mocks.
 The tips (``media/tips.js``) are a region in the flow of the page, not
-a window over it: a row under the chat header when the daemon opens
+a window over it: a row at the top of the chat pane when the daemon opens
 them at load, a box under the row of the Tips button inside the
 Settings when the button opens them.  Nothing is a dialog, nothing
 covers the page, and the composer takes typing meanwhile.  In a window
@@ -239,8 +239,8 @@ class TestReadTips(unittest.TestCase):
 
 
 def test_tips_open_in_the_flow_of_the_page_where_they_were_asked_for(browser, harness):
-    """The daemon's tips are a row between the chat header and the
-    transcript, the button's tips a box under its row inside the
+    """The daemon's tips are a row between the top of the chat pane and
+    the transcript, the button's tips a box under its row inside the
     Settings; neither is a dialog or covers the page, the composer takes
     typing beside both, Escape and the arrows are theirs only inside
     them, and the tips unfolded in the Settings fold with them."""
@@ -248,15 +248,16 @@ def test_tips_open_in_the_flow_of_the_page_where_they_were_asked_for(browser, ha
     assert total >= 2, "the bundled tips must page"
     context, page, _ = _open_page_once_with_tips(browser, harness)
     try:
-        # ---- Opened at load by the daemon: a row under the chat header.
+        # ---- Opened at load by the daemon: a row at the top of the chat
+        # pane, which starts under the row of the panes' grips.
         _wait_tips(page, shown=True)
         _wait_startup_focus(page)
         tips = _tips_state(page)
         box = tips["box"]
-        header = _rect(page, "#chat-header")
+        pane_top = _rect(page, '.pane-grip[data-pane="chat"]')["bottom"]
         transcript = _rect(page, "#output")
         assert tips["host"] == "chat-panels"
-        assert header["bottom"] <= box["top"] + 1, f"under the chat header: {header} vs {box}"
+        assert pane_top <= box["top"] + 1, f"under the pane's top: {pane_top} vs {box}"
         assert box["bottom"] <= transcript["top"] + 1, (
             f"above the transcript: {box} vs {transcript}"
         )
@@ -267,12 +268,13 @@ def test_tips_open_in_the_flow_of_the_page_where_they_were_asked_for(browser, ha
             f"a usable box, at most half the window: {box}"
         )
         assert transcript["height"] >= 90, f"the transcript keeps a strip of its own: {transcript}"
-        # A box of its own in the pane, clear of the header, of the
-        # pane's edges and of the transcript: the page's reset of every
-        # margin (main.css ``*``) does not flatten the row's.
+        # A box of its own in the pane, clear of the pane's edges and of
+        # the transcript: the page's reset of every margin (main.css
+        # ``*``) does not flatten the row's.  The row is the pane's first.
         pane = _rect(page, "#chat-panels")
-        assert box["top"] - header["bottom"] >= 8 and transcript["top"] - box["bottom"] >= 8, (
-            f"clear of the header and of the transcript: {header} vs {box} vs {transcript}"
+        assert pane["top"] == pytest.approx(pane_top, abs=1), f"{pane} vs {pane_top}"
+        assert box["top"] - pane_top >= 8 and transcript["top"] - box["bottom"] >= 8, (
+            f"clear of the pane's top and of the transcript: {pane_top} vs {box} vs {transcript}"
         )
         assert box["left"] - pane["left"] >= 8 and pane["right"] - box["right"] >= 8, (
             f"clear of the pane's edges: {box} vs {pane}"

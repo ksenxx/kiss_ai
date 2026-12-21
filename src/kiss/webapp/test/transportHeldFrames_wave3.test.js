@@ -5,6 +5,8 @@
 
 'use strict';
 
+/* global require */
+
 // media/transport.js re-sends the batch it flushed on a reconnect when
 // the socket dies before the server's `pong` confirms it.  A frame the
 // page posted between that flush and the `pong` (a `submit`, a `stop`,
@@ -28,7 +30,8 @@ const {
   click,
   showPane,
   toast,
-  toastButton,
+  question,
+  questionButton,
   explorerRow,
   runMenuItem,
 } = require('./ui_antipattern_harness');
@@ -227,9 +230,17 @@ async function main() {
       showPane(win, 'meta-explorer-tab');
       listFolder(sockets[0]);
       runMenuItem(win, explorerRow(win, WD + '/foo.py'), 'Delete');
+      // The question is asked in the entry's own row, not as a
+      // notification.
+      const deleteQuestion = () => {
+        const asked = question(win, 'fs-delete');
+        assert.strictEqual(asked.parentNode, explorerRow(win, WD + '/foo.py'));
+        assert.strictEqual(toast(win, 'fs-delete'), null);
+        return asked;
+      };
       // The server began the close handshake; onclose has not fired.
       sockets[0].readyState = win.WebSocket.CLOSING;
-      click(win, toastButton(toast(win, 'fs-delete'), 'Delete'));
+      click(win, questionButton(deleteQuestion(), 'Delete'));
       assert.deepStrictEqual(sent('fsAction'), [], 'it waits in the shim');
       sockets[0].fireClose();
       assert.strictEqual(
@@ -248,7 +259,7 @@ async function main() {
         'what the user was told had not been done is not done behind them',
       );
       runMenuItem(win, explorerRow(win, WD + '/foo.py'), 'Delete');
-      click(win, toastButton(toast(win, 'fs-delete'), 'Delete'));
+      click(win, questionButton(deleteQuestion(), 'Delete'));
       const retries = sent('fsAction');
       assert.strictEqual(retries.length, 1, 'the retry, once');
       const listed = sent('listDir').length;
@@ -295,7 +306,12 @@ async function main() {
           sock.fireMessage({type: 'auth_ok'});
         };
         const answer = reply =>
-          sock.fireMessage({type: 'pathsExist', tabId, machine: 'box', ...reply});
+          sock.fireMessage({
+            type: 'pathsExist',
+            tabId,
+            machine: 'box',
+            ...reply,
+          });
         mention('see reports/doc-a.txt');
         sock.fireClose(); // the answer is lost with the connection
         // A command queued during the outage makes the reconnect's

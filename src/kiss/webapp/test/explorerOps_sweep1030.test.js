@@ -44,7 +44,9 @@ const {
   explorerRow,
   showPane,
   toast,
-  toastButton,
+  question,
+  questionButton,
+  overwriteId,
 } = require('./ui_antipattern_harness');
 const {MACHINES} = require('./picked_machine_helpers');
 const {answerListing, pick: pickWorkDir, CHOOSE} = require('./workdir_helpers');
@@ -148,8 +150,47 @@ function renameEntry(win, posted, path, name) {
   return ofType(posted, 'fsAction').pop();
 }
 
-/** Answer the newest fsAction "already exists", and press Replace. */
-function pressReplace(win, posted) {
+/**
+ * The row a question about the entry at *path* is asked in: the entry's
+ * own, else that of the nearest folder above it that the tree shows (a
+ * row inside a collapsed folder is not shown).
+ */
+function questionRow(win, path) {
+  let at = path;
+  let row = explorerRow(win, at);
+  while (!row || row.closest('.explorer-kids[hidden]')) {
+    at = at.slice(0, at.lastIndexOf('/'));
+    row = explorerRow(win, at);
+  }
+  return row;
+}
+
+/** How many questions are open anywhere on the page. */
+function openQuestions(win) {
+  return win.document.querySelectorAll('.inline-question').length;
+}
+
+/** *asked*, which must be a question in the Explorer row for *path*. */
+function inRowOf(win, asked, path) {
+  assert.ok(asked, 'a question about ' + path + ' is asked');
+  assert.strictEqual(
+    asked.parentNode,
+    questionRow(win, path),
+    'in the row of ' + path + ', or of the nearest folder shown above it',
+  );
+  assert.strictEqual(
+    toast(win, asked.dataset.questionId),
+    null,
+    'and not in the notification area',
+  );
+  return asked;
+}
+
+/**
+ * Answer the newest fsAction "already exists", and press Replace on the
+ * question about the entry in its way, the one at *path*.
+ */
+function pressReplace(win, posted, path) {
   const first = ofType(posted, 'fsAction').pop();
   send(win, {
     type: 'fsResult',
@@ -157,12 +198,9 @@ function pressReplace(win, posted) {
     error: 'exists',
     exists: true,
   });
-  click(
-    win,
-    Array.from(win.document.querySelectorAll('.kiss-notification-action')).find(
-      b => b.textContent.trim() === 'Replace',
-    ),
-  );
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const id = overwriteId('', first.dest || first.path, name);
+  click(win, questionButton(inRowOf(win, question(win, id), path), 'Replace'));
 }
 
 /** Answer the newest fsAction, the replacing retry: the entry is at *path* now. */
@@ -177,16 +215,34 @@ function answerReplaced(win, posted, path) {
  * answer the retry: the entry is at *path* now.
  */
 function replaceAt(win, posted, path) {
-  pressReplace(win, posted);
+  pressReplace(win, posted, path);
   answerReplaced(win, posted, path);
 }
 
 /**
  * The question about the unsaved edits that replacing the entry really
- * at *path* would discard (null when it is not asked).
+ * at *path* would discard: asked in the row the name clash was asked in.
  */
 function unsavedQuestion(win, path) {
-  return toast(win, 'fs-overwrite-unsaved:' + JSON.stringify(['', path]));
+  const id = 'fs-overwrite-unsaved:' + JSON.stringify(['', path]);
+  return inRowOf(win, question(win, id), path);
+}
+
+/**
+ * The "unsaved changes" question of the editor of *path*, or null: it
+ * is asked in the editor's own view, under its Save bar.
+ */
+function closeQuestion(win, path) {
+  const tab = editorTabs(win).find(t => t.contentPath === path);
+  const asked = question(win, 'close-dirty-' + tab.id);
+  if (!asked) return null;
+  assert.ok(
+    asked.previousElementSibling.classList.contains('content-save-bar') &&
+      asked.parentNode.classList.contains('content-tab-view'),
+    "asked in the file's own view, under its Save bar",
+  );
+  assert.strictEqual(toast(win, asked.dataset.questionId), null);
+  return asked;
 }
 
 /**
@@ -390,7 +446,7 @@ async function main() {
     const owner = win._testApi.getActiveTabId();
     const sent = () => ofType(posted, 'fsAction').length;
     const closeQuestions = () =>
-      editorTabs(win).filter(t => toast(win, 'close-dirty-' + t.id));
+      editorTabs(win).filter(t => closeQuestion(win, t.contentPath));
     await openFile(win, owner, WD + '/a.txt', 'a text');
     await openFile(win, owner, WD + '/b.txt', 'b text');
     created[0].editor._type('a edited');
@@ -398,24 +454,23 @@ async function main() {
     // Both with unsaved edits.  Replace: b.txt's are asked about first,
     // and nothing is sent meanwhile.
     renameEntry(win, posted, WD + '/a.txt', 'b.txt');
-    pressReplace(win, posted);
+    pressReplace(win, posted, WD + '/b.txt');
     const before = sent();
     let asked = unsavedQuestion(win, WD + '/b.txt');
-    assert.ok(
-      asked.textContent.includes(
-        "'b.txt' has unsaved changes. Replacing it discards them.",
-      ),
+    assert.strictEqual(
+      asked.querySelector('.inline-question-text').textContent,
+      "'b.txt' has unsaved changes. Replacing it discards them.",
     );
     // Keep editing: nothing is replaced, each editor is its own file's.
-    click(win, toastButton(asked, 'Keep editing'));
+    click(win, questionButton(asked, 'Keep editing'));
     assert.strictEqual(sent(), before);
     assert.deepStrictEqual(editorPaths(win), [WD + '/a.txt', WD + '/b.txt']);
     assert.strictEqual(editorText(win, created, WD + '/b.txt'), 'b edited');
     // Replace: b.txt's editor goes with the file that is gone, unasked,
     // and a.txt's has the path, its edits with it.
     renameEntry(win, posted, WD + '/a.txt', 'b.txt');
-    pressReplace(win, posted);
-    click(win, toastButton(unsavedQuestion(win, WD + '/b.txt'), 'Replace'));
+    pressReplace(win, posted, WD + '/b.txt');
+    click(win, questionButton(unsavedQuestion(win, WD + '/b.txt'), 'Replace'));
     answerReplaced(win, posted, WD + '/b.txt');
     assert.deepStrictEqual(editorPaths(win), [WD + '/b.txt']);
     assert.strictEqual(editorText(win, created, WD + '/b.txt'), 'a edited');
@@ -428,12 +483,13 @@ async function main() {
     await openFile(win, owner, WD + '/src/b.txt', 'src b text');
     for (const editor of created.slice(2)) editor.editor._type('edited');
     renameEntry(win, posted, WD + '/src', 'dir');
-    pressReplace(win, posted);
+    pressReplace(win, posted, WD + '/dir');
     asked = unsavedQuestion(win, WD + '/dir');
-    assert.ok(
-      asked.textContent.includes("'dir' has unsaved changes in 2 files."),
+    assert.strictEqual(
+      asked.querySelector('.inline-question-text').textContent,
+      "'dir' has unsaved changes in 2 files. Replacing it discards them.",
     );
-    click(win, toastButton(asked, 'Replace'));
+    click(win, questionButton(asked, 'Replace'));
     answerReplaced(win, posted, WD + '/dir');
     assert.deepStrictEqual(editorPaths(win), [
       WD + '/b.txt',
@@ -458,23 +514,19 @@ async function main() {
     const {win, posted, created} = makePage();
     openExplorer(win, posted, [{name: 'a.txt'}, {name: 'b.txt'}]);
     const owner = win._testApi.getActiveTabId();
-    const question = path =>
-      toast(
-        win,
-        'close-dirty-' + editorTabs(win).find(t => t.contentPath === path).id,
-      );
     await openFile(win, owner, WD + '/a.txt', 'a text');
     await openFile(win, owner, WD + '/b.txt', 'b text');
     // Nothing unsaved when Replace is pressed, so nothing is asked then.
     renameEntry(win, posted, WD + '/a.txt', 'b.txt');
-    pressReplace(win, posted);
+    pressReplace(win, posted, WD + '/b.txt');
+    assert.strictEqual(openQuestions(win), 0);
     created[1].editor._type('b edited');
     answerReplaced(win, posted, WD + '/b.txt');
     // b.txt's editor asks before it closes, as a deleted file's does;
     // a.txt's, with nothing unsaved, closes rather than share the path.
     assert.deepStrictEqual(editorPaths(win), [WD + '/b.txt']);
     assert.strictEqual(editorText(win, created, WD + '/b.txt'), 'b edited');
-    click(win, toastButton(question(WD + '/b.txt'), "Don't save"));
+    click(win, questionButton(closeQuestion(win, WD + '/b.txt'), "Don't save"));
     assert.deepStrictEqual(editorPaths(win), []);
     // Both with unsaved edits by then: neither is dropped unasked, and
     // the renamed file's editor stays what it was rather than be a
@@ -484,11 +536,14 @@ async function main() {
     await openFile(win, owner, WD + '/c.txt', 'c text');
     created[2].editor._type('a edited');
     renameEntry(win, posted, WD + '/b.txt', 'c.txt');
-    pressReplace(win, posted);
+    pressReplace(win, posted, WD + '/c.txt');
     created[3].editor._type('c edited');
     answerReplaced(win, posted, WD + '/c.txt');
     assert.deepStrictEqual(editorPaths(win), [WD + '/b.txt', WD + '/c.txt']);
-    click(win, toastButton(question(WD + '/c.txt'), 'Keep editing'));
+    click(
+      win,
+      questionButton(closeQuestion(win, WD + '/c.txt'), 'Keep editing'),
+    );
     assert.deepStrictEqual(editorPaths(win), [WD + '/b.txt', WD + '/c.txt']);
     assert.strictEqual(editorText(win, created, WD + '/b.txt'), 'a edited');
     assert.strictEqual(editorText(win, created, WD + '/c.txt'), 'c edited');
@@ -497,8 +552,11 @@ async function main() {
     // gave up the text it asked about, so the editor asks all the same.
     const giveUpAndReplace = () => {
       renameEntry(win, posted, WD + '/b.txt', 'c.txt');
-      pressReplace(win, posted);
-      click(win, toastButton(unsavedQuestion(win, WD + '/c.txt'), 'Replace'));
+      pressReplace(win, posted, WD + '/c.txt');
+      click(
+        win,
+        questionButton(unsavedQuestion(win, WD + '/c.txt'), 'Replace'),
+      );
     };
     const version = c => c.editor.getModel().getAlternativeVersionId();
     giveUpAndReplace();
@@ -506,7 +564,10 @@ async function main() {
     answerReplaced(win, posted, WD + '/c.txt');
     assert.deepStrictEqual(editorPaths(win), [WD + '/b.txt', WD + '/c.txt']);
     assert.strictEqual(editorText(win, created, WD + '/c.txt'), 'c typed late');
-    click(win, toastButton(question(WD + '/c.txt'), 'Keep editing'));
+    click(
+      win,
+      questionButton(closeQuestion(win, WD + '/c.txt'), 'Keep editing'),
+    );
     // Nor did it give up what is typed into the editor of the file
     // reloaded since, though that editor numbers its edits from one
     // again and gets to the number the replaced one had.
@@ -519,7 +580,10 @@ async function main() {
       created[4].editor._type('c reloaded');
     answerReplaced(win, posted, WD + '/c.txt');
     assert.strictEqual(editorText(win, created, WD + '/c.txt'), 'c reloaded');
-    click(win, toastButton(question(WD + '/c.txt'), 'Keep editing'));
+    click(
+      win,
+      questionButton(closeQuestion(win, WD + '/c.txt'), 'Keep editing'),
+    );
     // Nor what is typed after it and saved before the file is replaced:
     // the file it was saved to is gone, the editor holds its only copy.
     giveUpAndReplace();
@@ -531,7 +595,7 @@ async function main() {
     send(win, {type: 'fileSaved', token: save.token, ok: true, version: 'v2'});
     answerReplaced(win, posted, WD + '/c.txt');
     assert.strictEqual(editorText(win, created, WD + '/c.txt'), 'c saved late');
-    assert.ok(question(WD + '/c.txt'));
+    assert.ok(closeQuestion(win, WD + '/c.txt'));
     // No state of that editor is on disk, whatever is undone in it.
     created[4].editor._type('more');
     created[4].editor._undo();
@@ -544,12 +608,12 @@ async function main() {
     const [x, y] = created.slice(-2);
     x.editor._type('x edited');
     renameEntry(win, posted, WD + '/dir', 'src');
-    pressReplace(win, posted);
+    pressReplace(win, posted, WD + '/src');
     y.editor._type('y edited');
-    click(win, toastButton(unsavedQuestion(win, WD + '/src'), 'Replace'));
+    click(win, questionButton(unsavedQuestion(win, WD + '/src'), 'Replace'));
     answerReplaced(win, posted, WD + '/src');
     assert.ok(!editorPaths(win).includes(WD + '/src/x.txt'));
-    assert.ok(question(WD + '/src/y.txt'));
+    assert.ok(closeQuestion(win, WD + '/src/y.txt'));
     win.close();
   });
 
@@ -572,7 +636,10 @@ async function main() {
     };
     const pressDelete = path => {
       runMenuItem(win, explorerRow(win, path), 'Delete');
-      click(win, toastButton(toast(win, 'fs-delete'), 'Delete'));
+      const asked = question(win, 'fs-delete');
+      assert.strictEqual(asked.parentNode, explorerRow(win, path));
+      assert.strictEqual(toast(win, 'fs-delete'), null);
+      click(win, questionButton(asked, 'Delete'));
       answer(path);
     };
     renameEntry(win, posted, WD + '/alias/a.txt', 'b.txt');
@@ -606,7 +673,7 @@ async function main() {
     win.close();
   });
 
-  await test('a Delete confirmed, or a Cut pasted, after the tree turned to another folder still finds the editor of a file reached through a link', async () => {
+  await test('a Delete answered, or a Cut pasted, after the tree turned to another folder still finds the editor of a file reached through a link', async () => {
     const {win, posted} = makePage();
     const REAL = '/data/real';
     openExplorer(win, posted, [{name: 'alias', isDir: true, real: REAL}]);
@@ -621,20 +688,39 @@ async function main() {
     );
     await openFile(win, owner, REAL + '/a.txt', 'a text');
     await openFile(win, owner, REAL + '/b.txt', 'b text');
-    // Asked about a.txt, and b.txt cut, while the tree lists the link.
+    // b.txt cut and a.txt's Delete confirmed while the tree lists the
+    // link; b.txt is asked about too, and that question left open.
     runMenuItem(win, explorerRow(win, WD + '/alias/b.txt'), 'Cut');
     runMenuItem(win, explorerRow(win, WD + '/alias/a.txt'), 'Delete');
-    // Another working directory: the tree no longer knows the link.
+    const aRow = explorerRow(win, WD + '/alias/a.txt');
+    assert.strictEqual(question(win, 'fs-delete').parentNode, aRow);
+    click(win, questionButton(question(win, 'fs-delete'), 'Delete'));
+    const deleted = ofType(posted, 'fsAction').pop();
+    assert.deepStrictEqual(
+      [deleted.action, deleted.path],
+      ['delete', WD + '/alias/a.txt'],
+    );
+    runMenuItem(win, explorerRow(win, WD + '/alias/b.txt'), 'Delete');
+    assert.ok(question(win, 'fs-delete'), 'b.txt is asked about');
+    // Another working directory: the tree no longer knows the link, and
+    // the question left open went with the row it was in.
     send(win, {type: 'configData', config: {work_dir: '/ws/other'}});
     win._testApi.switchToTab(owner);
     click(win, byId(win, 'explorer-refresh'));
     listFolder(win, posted, '/ws/other', [{name: 'dir', isDir: true}]);
     assert.strictEqual(explorerRow(win, WD + '/alias/a.txt'), null);
+    assert.strictEqual(openQuestions(win), 0);
+    assert.strictEqual(toast(win, 'fs-delete'), null);
+    assert.strictEqual(
+      ofType(posted, 'fsAction').pop(),
+      deleted,
+      'b.txt stays',
+    );
     const answer = path => {
       const {token} = ofType(posted, 'fsAction').pop();
       send(win, {type: 'fsResult', token, ok: true, path});
     };
-    click(win, toastButton(toast(win, 'fs-delete'), 'Delete'));
+    // The daemon's answer to a.txt's Delete comes only now.
     answer(WD + '/alias/a.txt');
     assert.deepStrictEqual(editorPaths(win), [REAL + '/b.txt']);
     runMenuItem(win, explorerRow(win, '/ws/other/dir'), 'Paste');

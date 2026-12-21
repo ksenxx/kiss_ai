@@ -24,6 +24,7 @@ from kiss.core.context_compaction import (
     COMPACTION_MIN_STEP_GAP,
     COMPACTION_START_TOKENS,
     COMPACTION_STEP_TOKENS,
+    PAYBACK_FLOOR_CAP,
     PAYBACK_STEPS,
     STUB_PREFIX,
     TURN_REMOVAL_NOTE,
@@ -128,12 +129,18 @@ def test_compacts_only_old_large_results(build) -> None:
 def test_small_and_protected_results_are_kept() -> None:
     conversation = _generic(3, name="Bash") + _generic(3, name="Write", prefix="w")[1:]
     conversation[2]["content"] = SMALL
+    # An old Edit result is stubbed like any other tool's: it shows lines of the file as
+    # that edit left them, and the stub keeps the line that says the edit was applied.
+    applied = "Successfully replaced 1 occurrence(s) in /app/a.py\nlines 1-90 after the edit:\n"
+    conversation += _generic(1, name="Edit", prefix="e")[1:]
+    conversation[-1]["content"] = applied + BIG
     conversation.append({"role": "assistant", "content": "seen everything"})
-    assert apply_compaction(plan_compaction(conversation, keep_recent=0)) == 2
+    assert apply_compaction(plan_compaction(conversation, keep_recent=0)) == 3
     texts = _texts(conversation)
     assert texts[0] == SMALL
     assert texts[1].startswith(STUB_PREFIX) and texts[2].startswith(STUB_PREFIX)
-    assert texts[3:] == [BIG, BIG, BIG]  # Write results are protected
+    assert texts[3:6] == [BIG, BIG, BIG]  # Write results are protected
+    assert texts[6].startswith(STUB_PREFIX) and "\n" + applied in texts[6]
 
 
 def test_nothing_to_do_and_unknown_messages() -> None:
@@ -869,6 +876,18 @@ def test_payback_floor_follows_the_cache_discount() -> None:
     assert get_cache_discount("claude-opus-5-5") == pytest.approx(0.05)
     assert get_cache_discount("gpt-5.6-sol-xhigh") == pytest.approx(0.1)
     assert get_cache_discount("no-such-model-2026") is None
+    # Lever ``payback``: past half the hand-off limit the floor asks for 35% at most ...
+    assert payback_floor(0.025) > PAYBACK_FLOOR_CAP > payback_floor(0.05)
+    assert should_compact(175_000, 61_250, 350_000, 150_000, 0.025) is False
+    assert should_compact(175_000, 61_250, 350_000, 150_000, 0.025, cap_payback=True) is True
+    assert should_compact(175_000, 61_249, 350_000, 150_000, 0.025, cap_payback=True) is False
+    # ... not before it, not for an unknown limit, and never more than the model's own floor;
+    assert should_compact(174_999, 70_000, 350_000, 150_000, 0.025, cap_payback=True) is False
+    assert should_compact(200_000, 70_000, None, 150_000, 0.025, cap_payback=True) is False
+    assert should_compact(200_000, 56_000, 350_000, 150_000, 0.05, cap_payback=True) is True
+    assert should_compact(200_000, 54_000, 350_000, 150_000, 0.05, cap_payback=True) is False
+    # the hand-off proximity rule stays.
+    assert should_compact(280_000, 200_000, 350_000, 150_000, 0.025, cap_payback=True) is False
 
 
 class _Recorder(Printer):
@@ -937,6 +956,39 @@ def test_agent_emits_a_compaction_event_with_the_tokens_removed(
     calls = [e for e in recorder.events if e["type"] == "llm_call"]
     assert len(calls) == len(script)
     assert all(e["stop_reason"] == "tool_use" for e in calls)
+
+
+@pytest.mark.parametrize("capped", [False, True])
+def test_agent_compacts_a_smaller_share_past_half_the_handoff_limit(
+    monkeypatch: pytest.MonkeyPatch, capped: bool
+) -> None:
+    """Lever ``payback``: at 200k of a 350k hand-off limit a drop of 39% is applied.
+
+    Claude Fable's cache discount asks for 44% of the context
+    (:func:`payback_floor`), which the 26 old outputs are not; with the
+    floor capped at 35% past half the hand-off limit they are stubbed.
+    """
+    script = [anthropic_server.tool_use_message("big_output", {}, 3000, f"toolu_{i}")
+              for i in range(32)]
+    script.append(anthropic_server.tool_use_message("big_output", {}, 200_000, "toolu_32"))
+    script.append(anthropic_server.tool_use_message(
+        "finish", {"result": "<p>done</p>"}, 60_000, "toolu_33"))
+    recorder = _Recorder()
+    with anthropic_server.serve(script) as (url, _requests):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+        monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "local")
+        monkeypatch.setattr(DEFAULT_CONFIG, "reasoning_keep_turns", 0)
+        monkeypatch.setattr(DEFAULT_CONFIG, "context_edit_trigger_tokens", 0)
+        monkeypatch.setattr(DEFAULT_CONFIG, "cache_capped_payback_floor", capped)
+        KISSAgent("payback-cap-test").run(
+            model_name=anthropic_server.MODEL, prompt_template="Call big_output repeatedly.",
+            tools=[big_output], max_steps=len(script) + 5, max_budget=50.0, printer=recorder,
+        )
+    events = [e for e in recorder.events if e["type"] == "compaction"]
+    assert [(e["context_tokens"], e["results"]) for e in events] == (
+        [(200_030, 26)] if capped else []
+    )
+    assert all(0.35 < e["dropped_tokens"] / e["context_tokens"] < 0.43 for e in events)
 
 
 # ---------------------------------------------------------------------------

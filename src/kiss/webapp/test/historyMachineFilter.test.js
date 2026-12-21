@@ -463,6 +463,8 @@ function testClickingARemoteRowResumesTheChatHere() {
     machine: 'box',
     title: 'box task',
     lazy: true,
+    // The page shows the chat without compact mode.
+    compact: false,
   });
   assert.ok(
     posted.some(m => m && m.type === 'openTab' && m.tabId === tabId),
@@ -496,6 +498,7 @@ function testClickingARemoteRowResumesTheChatHere() {
     // The tab keeps its title across the replay (the replay sets it).
     title: 'earlier box task',
     lazy: true,
+    compact: false,
   });
   assert.ok(
     !posted.some(m => m && m.type === 'openTab'),

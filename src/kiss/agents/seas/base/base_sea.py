@@ -109,8 +109,9 @@ SUMMARY_EVERY_STEPS = 10
 """A run with the ``summary`` tool must call it at every step that is a multiple of this."""
 
 SUMMARY_DUE_NOTE = (
-    "\n\nA summary is due (one is owed at every step that is a multiple of {every}): make your "
-    "next tool call summary(description=...), recapping your steps since the last summary."
+    "\n\nA summary is due (one is owed at every step that is a multiple of {every}): make "
+    "summary(description=...) the first tool call of your next reply, recapping your steps since "
+    "the last summary, and go on with the task in the same reply."
 )
 """Appended to the result of every tool call but ``summary`` and ``finish`` while a summary is due.
 
@@ -157,6 +158,25 @@ class BaseSea:
 
     summary_due = False
     """Whether a ``summary`` call is owed: a 10th step began and none has run since."""
+
+    optional_hooks: tuple[str, ...] = ()
+    """The per-step hooks this class defines (``"llm_call_hook"``, ``"tool_call_hook"``,
+    ``"llm_response_hook"``) that the run can do without.
+
+    A hook that raises is a defect of the SEA, and the launcher has to
+    choose for it.  A hook named here only adds to the run (context for
+    the prompt, a correction of the answer): when it raises, or returns
+    a value of the wrong type, it is logged once, left out for the rest
+    of the run, and the run goes on as if the class had no such hook.
+    Every other hook is taken for a guard, which must not be passed
+    over when it cannot answer: its failure fails the step (the tool
+    call it was asked about does not run, the model request it was to
+    pass is not made) and three in a row end the task.  So never name a
+    hook that refuses or rewrites what must not get through, nor one
+    that raises on purpose to stop the run.  The list is the class's
+    own: a subclass that overrides a hook named here says of its
+    override what it wants.
+    """
 
     def __init__(self) -> None:
         module = sys.modules.get(type(self).__module__)

@@ -110,7 +110,7 @@ Go to the Settings panel and open **Access my machine from the Internet**. Sign 
 
 Open the URL in a browser on the mobile device and enter your remote password. You will see the same chat interface as on your desktop.
 
-On a phone the four desktop panes are four screens: swipe left or right to move between your chats, the chat, the open file, and the Task Info panel. The file screen is skipped while no file is open.
+On a phone the four desktop panes are four screens: swipe left or right to move between your chats, the chat, the open file, and the Side panel. The file screen is skipped while no file is open.
 
 # Tip
 

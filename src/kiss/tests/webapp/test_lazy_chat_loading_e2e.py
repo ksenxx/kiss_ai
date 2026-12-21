@@ -40,6 +40,8 @@ from kiss.tests.server.test_content_tab_file_links import _ServerHarness
 from kiss.tests.webapp.test_content_tab_file_links import _open_page
 
 _CHAT = "chat-lazy-e2e"
+# Whether the "Compact mode" line of the "..." menu is checked.
+_COMPACT_CHECKED_JS = "() => document.getElementById('compact-btn').getAttribute('aria-checked')"
 _PROMPT = "count the files"
 _RESULT = "Two files."
 _TIMEOUT = 30000
@@ -194,13 +196,33 @@ class TestLazyChatLoading:
         task_id = _seed(harness)
         context, page, sent, errors = _open(browser, harness)
         with closing(context):
+            # A fresh profile is in compact mode (``storedCompactMode`` in main.js): the
+            # page says so (``compact``), which leaves out of a running task the panels
+            # the mode folds; a finished task arrives as its stub all the same.
+            assert page.evaluate(_COMPACT_CHECKED_JS) == "true"
             _open_task(page)
             _expect_stub(page)
             resumes = _frames(sent, "resumeSession")
-            assert [(f["chatId"], f["taskId"], f["lazy"]) for f in resumes] == [
-                (_CHAT, task_id, True)
+            assert [(f["chatId"], f["taskId"], f["lazy"], f.get("compact")) for f in resumes] == [
+                (_CHAT, task_id, True, True)
             ]
             assert _frames(sent, "getTaskEvents") == []
+        assert errors == []
+
+    def test_a_page_out_of_compact_mode_asks_for_the_whole_task(self, browser, harness) -> None:
+        """The reader turned compact mode off with the menu line: the page asks for the
+        task with ``compact`` off, so a running one comes with every panel."""
+        task_id = _seed(harness)
+        context, page, sent, errors = _open(browser, harness)
+        with closing(context):
+            page.evaluate("() => document.getElementById('compact-btn').click()")
+            assert page.evaluate(_COMPACT_CHECKED_JS) == "false"
+            _open_task(page)
+            _expect_stub(page)
+            resumes = _frames(sent, "resumeSession")
+            assert [(f["taskId"], f["lazy"], f.get("compact")) for f in resumes] == [
+                (task_id, True, False)
+            ]
         assert errors == []
 
     def test_opening_the_trajectory_loads_its_outline(self, browser, harness) -> None:

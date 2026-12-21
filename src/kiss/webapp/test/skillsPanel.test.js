@@ -87,7 +87,7 @@ const test = withTeardown(runTest, closeWindows);
 /**
  * Boot a remote chat page whose daemon is up.  `desktop` (default
  * true) is the (min-width: 900px) media query: false boots the phone
- * layout, where the task-info panel is a drawer.
+ * layout, where the side panel is a drawer.
  */
 function makePage(opts) {
   const {desktop = true} = opts || {};
@@ -482,10 +482,12 @@ async function main() {
       s => s.id,
     );
     assert.strictEqual(ids[ids.indexOf('meta-skills') + 1], 'meta-apps');
-    // Users stands under Task Info, so the workspace's section is the
-    // one before this.
+    // #meta-users opens the panel (Task Info, which stood over it, is
+    // a line of the transcript now), so the workspace's section is
+    // the one before this.
     assert.strictEqual(ids[ids.indexOf('meta-skills') - 1], 'meta-explorer');
-    assert.strictEqual(ids[ids.indexOf('meta-users') - 1], 'meta-section-info');
+    assert.strictEqual(ids[0], 'meta-users');
+    assert.strictEqual(el(win, 'meta-section-info'), null);
     assert.strictEqual(
       section.querySelector('.meta-section-toggle').textContent,
       'Skills · Extensions · Plugins',

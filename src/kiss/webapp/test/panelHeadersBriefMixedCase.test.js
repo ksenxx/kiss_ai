@@ -14,7 +14,8 @@
 //     no "description:" label;
 //   - a collapsed Read or Write panel's header reads "<Tool> <path>",
 //     with no "path:" label;
-//   - no collapsible panel header is rendered in uppercase.
+//   - no collapsible panel header is rendered in uppercase, nor is the
+//     header of the Task Info line that stands in the transcript.
 // The transcript is rendered by the real media/main.js with
 // media/main.css injected; share.js's collapsePreview is checked on the
 // serialized DOM the way a shared page toggles it.
@@ -431,13 +432,16 @@ function testHeadersAreMixedCase() {
       );
     }
   }
+  // The Task Info line of the running task stands after the task's
+  // text, before its event panels, under a header set as a tool
+  // call's is: the loop above checked it with theirs.
   const names = Array.from(output(win).querySelectorAll('.tc-h')).map(h =>
     h.firstChild.textContent.trim(),
   );
   assert.deepStrictEqual(
     names,
-    ['Bash', 'Bash', 'Question'],
-    'tool names keep their own case',
+    ['Task Info', 'Bash', 'Bash', 'Question'],
+    'the Task Info line and the tool names keep their own case',
   );
   assert.strictEqual(
     output(win).querySelector('.llm-panel-hdr').firstChild.textContent,

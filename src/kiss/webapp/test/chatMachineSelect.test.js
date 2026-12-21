@@ -3,19 +3,25 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// The machine drop-down at the top of the chat pane (#chat-machine):
+// The machine drop-down of the strip along the bottom of the window
+// (#chat-machine: the select holds the entries and the pick and is
+// never shown; the page shows its button, whose label reads the entry
+// in use and whose press opens the list of media/searchSelect.js):
 //
 // * hidden until a name is known; configData.machine is its first
 //   entry, every registered machine of a `machines` reply follows, in
 //   the registry's order: one that does not answer is listed too,
 //   marked "(not reachable)", and one the daemon has not pinged yet
 //   (`checking`) is listed as it is;
-// * the list follows every `machines` event at once, with no focus
+// * the list follows every `machines` event at once, with no press
 //   and no reload: a machine that was added is listed, one that was
 //   removed is gone, and a chat headed to a removed machine keeps its
 //   pick, marked "(removed)" and painted down;
-// * choosing a machine that does not answer says so: the header reads
-//   its marked entry and the tooltip gives the daemon's reason;
+// * choosing a machine that does not answer says so: the button reads
+//   its marked entry and its tooltip gives the daemon's reason;
+// * opening the list asks the daemon for the machines again; a reply
+//   that changes nothing leaves the options and the open list alone,
+//   one that changes an entry repaints the open list;
 // * a pick is ONE global setting: it is sent to the daemon
 //   (`setMachine`), which persists it (configData's `last_machine`)
 //   and broadcasts it (`machineChanged`) to every surface; a new chat
@@ -50,10 +56,16 @@
 
 const assert = require('assert');
 const {
+  makePage: makeAnyPage,
   makeRemoteChatPage: makePage,
   persistedPicks,
   send,
+  click,
+  flushMicrotasks,
+  loadMainCss,
   pickMachine: pick,
+  stripButton,
+  stripLabel,
 } = require('./simplify2_harness');
 const {lastGetHistory, makeRow} = require('./history_helpers');
 
@@ -85,9 +97,16 @@ function options(win) {
   return Array.from(select(win).options).map(o => [o.value, o.textContent]);
 }
 
-// The name the header shows: the label the transparent select lies over.
+// The name the strip shows: the label of the drop-down's button.
 function shown(win) {
-  return select(win).previousElementSibling.textContent;
+  return stripLabel(win, 'chat-machine');
+}
+
+// What the drop-down says of itself: the tooltip of its button (the
+// select, never shown, has none).
+function tooltip(win) {
+  assert.strictEqual(select(win).title, '', 'the select has no tooltip');
+  return stripButton(win, 'chat-machine').title;
 }
 
 function submit(win, text) {
@@ -222,7 +241,7 @@ function testTheListFollowsEveryMachinesEventAtOnce() {
   assert.ok(select(win).classList.contains('down'));
   assert.strictEqual(shown(win), 'gpu-box (removed)');
   assert.strictEqual(
-    select(win).title,
+    tooltip(win),
     'gpu-box is not registered on this machine',
   );
   win.close();
@@ -230,11 +249,11 @@ function testTheListFollowsEveryMachinesEventAtOnce() {
 }
 
 // A machine that does not answer can be chosen, and the choice says
-// that it does not: the header reads the marked entry, in red, and
-// the tooltip gives the reason of the failed ping.
+// that it does not: the button reads the marked entry, in red, and
+// its tooltip gives the reason of the failed ping.
 function testChoosingAMachineThatDoesNotAnswerSaysSo() {
   const {win, posted} = readyPage();
-  const usual = select(win).title;
+  const usual = tooltip(win);
   assert.strictEqual(usual, "The machine this chat's next task runs on");
   pick(win, 'office');
   assert.deepStrictEqual(setMachines(posted), ['office']);
@@ -242,13 +261,13 @@ function testChoosingAMachineThatDoesNotAnswerSaysSo() {
   assert.strictEqual(shown(win), 'office (not reachable)');
   assert.ok(select(win).classList.contains('remote'));
   assert.ok(select(win).classList.contains('down'));
-  assert.strictEqual(select(win).title, 'office does not answer: ssh exited');
+  assert.strictEqual(tooltip(win), 'office does not answer: ssh exited');
   // A failed ping that names no reason.
   const silent = MACHINES.map(m =>
     m.name === 'office' ? Object.assign({}, m, {error: ''}) : m,
   );
   send(win, {type: 'machines', machines: silent, checkedAt: 2});
-  assert.strictEqual(select(win).title, 'office does not answer');
+  assert.strictEqual(tooltip(win), 'office does not answer');
   // It answers again: nothing is left of the warning.
   const back = MACHINES.map(m =>
     m.name === 'office' ? Object.assign({}, m, {status: 'reachable'}) : m,
@@ -256,9 +275,9 @@ function testChoosingAMachineThatDoesNotAnswerSaysSo() {
   send(win, {type: 'machines', machines: back, checkedAt: 3});
   assert.strictEqual(shown(win), 'office');
   assert.ok(!select(win).classList.contains('down'));
-  assert.strictEqual(select(win).title, usual);
+  assert.strictEqual(tooltip(win), usual);
   pick(win, '');
-  assert.strictEqual(select(win).title, usual);
+  assert.strictEqual(tooltip(win), usual);
   win.close();
   console.log('  ok - choosing a machine that does not answer says so');
 }
@@ -427,20 +446,39 @@ function testTheDaemonsBindingIsTheChatsMachine() {
   console.log("  ok - the daemon's binding is the machine the chat shows");
 }
 
+// How the strip paints the pick (media/main.css, loaded as written,
+// so a token reads back as `var(--x)`): the colour of the button,
+// in which the stylesheet draws its status dot, and the colour of the
+// name, which stays the strip's own.
+function painted(win) {
+  const button = stripButton(win, 'chat-machine');
+  const name = button.querySelector('.strip-select-label');
+  return [
+    win.getComputedStyle(button).color,
+    win.getComputedStyle(name).color,
+  ];
+}
+
 // A remote pick is painted with a status dot: `remote`
 // alone (green) while its machine answers the daemon's pings, `down`
 // too (red) once a `machines` reply has shown it unreachable, and
 // never `down` before any reply (the global pick restored from the
 // daemon's config at load is not presumed dead).  The pick itself stays
-// listed and selected while its machine is down.
+// listed and selected while its machine is down.  The marks are the
+// select's, which is never shown: the stylesheet paints the button
+// that stands for it after them.
 function testARemotePickIsGreenUntilTheDaemonReportsItDown() {
   const {win} = readyPage();
+  loadMainCss(win);
+  assert.deepStrictEqual(painted(win), ['var(--fg)', 'var(--fg)'], 'no dot');
   pick(win, 'gpu-box');
   assert.ok(select(win).classList.contains('remote'));
   assert.ok(!select(win).classList.contains('down'), 'reachable: not down');
+  assert.deepStrictEqual(painted(win), ['var(--status-ok)', 'var(--fg)']);
   send(win, {type: 'machines', machines: GPU_BOX_DOWN, checkedAt: 2});
   assert.ok(select(win).classList.contains('remote'));
   assert.ok(select(win).classList.contains('down'), 'reported down');
+  assert.deepStrictEqual(painted(win), ['var(--status-fail)', 'var(--fg)']);
   assert.deepStrictEqual(options(win), [
     ['', 'laptop'],
     ['gpu-box', 'gpu-box (not reachable)'],
@@ -451,11 +489,20 @@ function testARemotePickIsGreenUntilTheDaemonReportsItDown() {
     'gpu-box',
     'the pick is kept while the machine is down',
   );
+  assert.strictEqual(
+    shown(win),
+    'gpu-box (not reachable)',
+    'the button reads the pick as the list words it',
+  );
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 3});
   assert.ok(!select(win).classList.contains('down'), 'back up');
+  assert.deepStrictEqual(painted(win), ['var(--status-ok)', 'var(--fg)']);
+  assert.strictEqual(shown(win), 'gpu-box');
   pick(win, '');
   assert.ok(!select(win).classList.contains('remote'));
   assert.ok(!select(win).classList.contains('down'));
+  assert.deepStrictEqual(painted(win), ['var(--fg)', 'var(--fg)'], 'no dot');
+  assert.strictEqual(shown(win), 'laptop');
   win.close();
 
   const again = makePage();
@@ -610,27 +657,88 @@ function testAClosedTabForgetsAndAReloadRestores() {
   );
 }
 
-// A phone opens the native picker on that focus, and iOS dismisses (or
-// leaves stale) a picker whose options are replaced under it: the
-// reply must leave the option nodes alone when it changes nothing, and
+// A readyPage whose drop-downs have their lists (media/searchSelect.js,
+// which chat.html loads before main.js): a press on the button opens
+// the list.  A list follows its select through a MutationObserver,
+// whose records the browser delivers once the task that changed the
+// select is over: `await flushMicrotasks()` is that moment here.
+async function listPage() {
+  const page = makeAnyPage({
+    bodyClass: 'remote-chat',
+    extraScripts: ['searchSelect.js'],
+  });
+  send(page.win, {type: 'configData', config: {}, machine: 'laptop'});
+  send(page.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  await flushMicrotasks();
+  return page;
+}
+
+// The entries of the open machine list, as nodes.
+function listItems(win) {
+  return Array.from(
+    win.document.querySelectorAll('#chat-machine-list > .search-select-item'),
+  );
+}
+
+// The list is as fresh as the daemon's last ping: opening it asks the
+// daemon for the machines again.  The reply must leave the option
+// nodes -- and with them the entries of the open list, the one the
+// keyboard is on included -- alone when it changes nothing, and
 // repaint only what a changed list (a machine down, relabelled, new)
-// needs.
-function testReachingForTheDropDownAsksForAFreshList() {
-  const {win, posted} = readyPage();
+// needs.  A page that lost its daemon opens the list it has and asks
+// nothing.
+async function testOpeningTheListAsksForAFreshList() {
+  const {win, posted} = await listPage();
+  const button = stripButton(win, 'chat-machine');
+  assert.ok(select(win).hidden, 'the select is never shown');
+  assert.deepStrictEqual(
+    [
+      button.getAttribute('aria-haspopup'),
+      button.getAttribute('aria-expanded'),
+      button.getAttribute('aria-controls'),
+      button.disabled,
+    ],
+    ['listbox', 'false', 'chat-machine-list', false],
+    'the button stands for the select: it opens a list',
+  );
   posted.length = 0;
-  select(win).dispatchEvent(new win.Event('focus'));
+  click(win, button);
   assert.deepStrictEqual(
     posted.map(m => m.type),
     ['getMachines'],
-    'a focus asks the daemon for the machines again',
+    'opening the list asks the daemon for the machines again',
+  );
+  assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
+  const search = win.document.querySelector(
+    '#chat-machine-wrap .search-select-search',
+  );
+  assert.strictEqual(win.document.activeElement, search);
+  assert.deepStrictEqual(
+    listItems(win).map(item => [
+      item.textContent,
+      item.getAttribute('aria-selected'),
+    ]),
+    [
+      ['laptop', 'true'],
+      ['gpu-box', 'false'],
+      ['office (not reachable)', 'false'],
+    ],
+    'the list has an entry for every option, the one in use marked so',
   );
   const before = Array.from(select(win).options);
+  const entries = listItems(win);
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 2});
   send(win, {type: 'configData', config: {}, machine: 'laptop'});
+  await flushMicrotasks();
   const after = Array.from(select(win).options);
   assert.ok(
     after.length === before.length && after.every((o, i) => o === before[i]),
-    'an unchanged list keeps the option nodes (the open picker) as they are',
+    'an unchanged list keeps the option nodes as they are',
+  );
+  const kept = listItems(win);
+  assert.ok(
+    kept.length === entries.length && kept.every((e, i) => e === entries[i]),
+    'and the entries of the open list with them',
   );
   assert.deepStrictEqual(options(win), LISTED);
   const relabelled = MACHINES.map(m =>
@@ -646,6 +754,12 @@ function testReachingForTheDropDownAsksForAFreshList() {
     ],
     'a relabelled machine is repainted',
   );
+  await flushMicrotasks();
+  assert.deepStrictEqual(
+    listItems(win).map(item => item.textContent),
+    ['laptop', 'gpu-host', 'office (not reachable)'],
+    'in the open list too',
+  );
   send(win, {type: 'machines', machines: GPU_BOX_DOWN, checkedAt: 4});
   assert.deepStrictEqual(
     options(win),
@@ -656,10 +770,28 @@ function testReachingForTheDropDownAsksForAFreshList() {
     ],
     'a machine that went down (not picked) stays listed, marked',
   );
+  await flushMicrotasks();
+  assert.deepStrictEqual(
+    listItems(win).map(item => item.textContent),
+    ['laptop', 'gpu-host (not reachable)', 'office (not reachable)'],
+  );
+  // A press on the button closes the list; nothing is asked then.
+  posted.length = 0;
+  click(win, button);
+  assert.strictEqual(button.getAttribute('aria-expanded'), 'false');
+  assert.deepStrictEqual(posted, []);
+  // Without its daemon the page opens the list it has and asks nothing.
+  send(win, {type: 'daemonStatus', connected: false});
+  posted.length = 0;
+  click(win, button);
+  assert.strictEqual(button.getAttribute('aria-expanded'), 'true');
+  assert.deepStrictEqual(posted, [], 'no daemon to ask');
+  click(win, button);
+  await flushMicrotasks();
   win.close();
   console.log(
-    '  ok - reaching for the drop-down asks for a fresh list without ' +
-      'repainting an unchanged one',
+    '  ok - opening the list asks for a fresh list without repainting ' +
+      'an unchanged one',
   );
 }
 
@@ -1111,7 +1243,9 @@ function testPlusOpensItsChatOnTheMachineTheDropDownShows() {
   console.log('  ok - "+" opens its chat on the machine the drop-down shows');
 }
 
-try {
+// The tests in order; the ones that open a list wait for it to follow
+// its select (listPage), the others run to their end at once.
+async function main() {
   testListsThisMachineThenEveryRegisteredOne();
   testTheListFollowsEveryMachinesEventAtOnce();
   testChoosingAMachineThatDoesNotAnswerSaysSo();
@@ -1126,11 +1260,13 @@ try {
   testARemotePickIsGreenUntilTheDaemonReportsItDown();
   testAnAddressNamedMachineIsListedByItsHostName();
   testAClosedTabForgetsAndAReloadRestores();
-  testReachingForTheDropDownAsksForAFreshList();
+  await testOpeningTheListAsksForAFreshList();
   testTheGlobalPickFollowsTheDaemon();
   testAPickMadeWhileTheChatRunsOpensANewChatAndLeavesTheRun();
   console.log('chatMachineSelect: all tests passed');
-} catch (err) {
+}
+
+main().catch(err => {
   console.error('FAIL:', err && err.stack ? err.stack : err);
   process.exit(1);
-}
+});

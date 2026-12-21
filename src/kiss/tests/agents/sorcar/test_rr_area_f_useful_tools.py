@@ -90,6 +90,15 @@ class TestBashUniformErrorContract:
         assert "out-line" in out_a and "err-line" in out_a
         assert any("out-line" in chunk for chunk in streamed)
 
+    def test_a_long_command_runs_whole(self, tmp_path: Path) -> None:
+        """A command past 8,186 characters runs to its end: on Windows Git bash cut such an
+        argument and ran what was left, here the `echo` without its pipe and last line."""
+        tools = UsefulTools(work_dir=str(tmp_path))
+        out = tools.Bash(
+            "echo " + "x" * 20000 + " | wc -c\necho \"$KISS_BASH_COMMAND\" end", "long",
+        )
+        assert out.split() == ["20001", "end"], out[:200]
+
     def test_launch_failure_is_the_same_error_result_with_a_stream_callback(
         self, tmp_path: Path,
     ) -> None:

@@ -24,17 +24,120 @@ a ``locked`` key) the call is refused before anything runs
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 PROVENANCE_EXPLICIT = "explicit"
 PROVENANCE_INHERITED = "inherited"
-"""The two values of a ``run`` command's ``provenance`` wire field (``{setting key: value}``).
+PROVENANCE_USER = "user"
+"""The values of a ``run`` command's ``provenance`` wire field (``{setting key: value}``).
 
 The keys are the ``run()`` keyword / SEA setting names (``model``,
 ``chat_id``, ``add_to_prompt``, ...).  A key with no entry carries a
-persisted setting or the daemon's default.
+persisted setting or the daemon's default.  ``user`` marks the one
+value the user set by hand for the task: the ``max_budget`` of the
+Task Info line, which no SEA setting, lock or dispatch cap replaces
+(:func:`user_budget`).
 """
+
+
+def valid_budget(raw: object) -> float | None:
+    """Return *raw*, a budget as the user's page sent it, in USD.
+
+    Returns:
+        The budget, a finite number above zero, or ``None`` for
+        anything else (a bool, a text, zero, ``NaN``, an infinity).
+    """
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    try:
+        value = float(raw)
+    except OverflowError:  # an integer too large for a float
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def user_budget(cmd: Mapping[str, Any]) -> float | None:
+    """Return the budget (USD) the user set by hand for the task of the ``run`` command *cmd*.
+
+    Args:
+        cmd: The command: its ``maxBudget``, when its ``provenance``
+            marks ``max_budget`` as the user's (:data:`PROVENANCE_USER`).
+
+    Returns:
+        The budget (:func:`valid_budget`), or ``None`` when the command
+        has no such budget or its budget is not the user's own.
+    """
+    provenance = cmd.get("provenance")
+    marked = isinstance(provenance, Mapping) and provenance.get("max_budget") == PROVENANCE_USER
+    return valid_budget(cmd.get("maxBudget")) if marked else None
+
+
+def set_user_budget(cmd: dict[str, Any], budget: float) -> None:
+    """Make *budget* (USD) what the user set by hand for the task of the ``run`` command *cmd*.
+
+    The command's other ``provenance`` marks stay.
+
+    Args:
+        cmd: The command, changed in place.
+        budget: The budget (:func:`valid_budget`).
+    """
+    provenance = cmd.get("provenance")
+    marks = provenance if isinstance(provenance, Mapping) else {}
+    cmd["maxBudget"] = budget
+    cmd["provenance"] = {**marks, "max_budget": PROVENANCE_USER}
+
+
+def clear_user_budget(cmd: dict[str, Any]) -> None:
+    """Take the budget the user set by hand off the ``run`` command *cmd*, with its mark.
+
+    A budget written on the command later (a SEA's) is then not taken
+    for the user's.  A command whose budget is not the user's own
+    (:func:`user_budget`) is left as it is.
+
+    Args:
+        cmd: The command, changed in place.
+    """
+    if user_budget(cmd) is None:
+        return
+    del cmd["maxBudget"]
+    cmd["provenance"] = {k: v for k, v in cmd["provenance"].items() if k != "max_budget"}
+
+
+def without_budget_marks(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the run record *record* for a task whose budget its user set by hand.
+
+    Such a budget is neither the calling agent's, nor a SEA's, nor a
+    default: ``max_budget`` leaves the ``inherited``, ``pinned`` and
+    ``defaulted`` marks.
+
+    Args:
+        record: A ``task_settings`` payload, or the keys a run's
+            configuration adds to one.  Marks of another shape stay.
+    """
+    cleared = dict(record)
+    for key in ("inherited", "pinned", "defaulted"):
+        marks = record.get(key)
+        if isinstance(marks, Mapping):
+            cleared[key] = {k: v for k, v in marks.items() if k != "max_budget"}
+        elif isinstance(marks, list):
+            cleared[key] = [k for k in marks if k != "max_budget"]
+    return cleared
+
+
+def with_default_budget(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the run record *record* for a task that runs under the default budget.
+
+    ``max_budget`` is among its ``defaulted`` keys and under no other
+    mark (:func:`without_budget_marks`).
+
+    Args:
+        record: The keys a run's configuration adds to a ``task_settings`` payload.
+    """
+    marked = without_budget_marks(record)
+    marked["defaulted"] = sorted({*marked.get("defaulted", ()), "max_budget"})
+    return marked
 
 
 def note_pinned(pinned: dict[str, list[Any]], key: str, before: Any, value: Any) -> None:

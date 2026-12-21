@@ -6,11 +6,13 @@
 
 The remote webapp's Explorer view offers the VS Code Explorer context
 menu (New File..., New Folder..., Rename..., Delete, Cut / Copy /
-Paste, Find in Folder..., Compare Selected).  Each entry becomes one
-``fsAction`` command that the daemon (``web_server.py``) runs through
-:func:`fs_action` on a worker thread.  Every function here is a plain
-synchronous operation on absolute paths the daemon already resolved;
-it returns a reply dict and never raises.
+Paste, Find in Folder..., Compare Selected), and a file of the
+viewer's computer dropped on one of its folders is uploaded there.
+Each becomes one ``fsAction`` command that the daemon
+(``web_server.py``) runs through :func:`fs_action` on a worker
+thread.  Every function here is a plain synchronous operation on
+absolute paths the daemon already resolved; it returns a reply dict
+and never raises.
 
 Like VS Code's own Explorer, a paste that would overwrite an existing
 entry is refused unless the client confirmed the replacement
@@ -45,6 +47,7 @@ from typing import Any, NamedTuple
 from kiss.core import guest
 from kiss.core.locked import locked
 from kiss.core.processes import run_capped
+from kiss.server import drive_home
 
 FS_ACTIONS: frozenset[str] = frozenset(
     {
@@ -56,6 +59,7 @@ FS_ACTIONS: frozenset[str] = frozenset(
         "move",
         "findInFolder",
         "compare",
+        "upload",
     }
 )
 """Every action :func:`fs_action` accepts."""
@@ -91,21 +95,23 @@ def fs_action(
     query: str = "",
     overwrite: bool = False,
     root: str = "",
+    data: bytes = b"",
 ) -> dict[str, Any]:
     """Run one Explorer context-menu action.
 
     Args:
         action: One of :data:`FS_ACTIONS`.
         path: The absolute path the menu was opened on (for ``newFile``
-            / ``newFolder`` the parent folder; for ``compare`` the first
-            file; for ``findInFolder`` the folder searched).
+            / ``newFolder`` / ``upload`` the parent folder; for
+            ``compare`` the first file; for ``findInFolder`` the folder
+            searched).
         dest: ``rename``: the new absolute path; ``copy`` / ``move``: the
             destination FOLDER; ``compare``: the second file.
-        name: ``newFile`` / ``newFolder``: the entry name (may contain
-            ``/`` to create intermediate folders, like VS Code).
+        name: ``newFile`` / ``newFolder`` / ``upload``: the entry name
+            (may contain ``/`` to create intermediate folders, like VS Code).
         query: ``findInFolder``: the text searched for (literal).
-        overwrite: ``copy`` / ``move`` / ``rename``: replace an existing
-            destination instead of refusing.
+        overwrite: ``copy`` / ``move`` / ``rename`` / ``upload``: replace
+            an existing destination instead of refusing.
         root: The workspace: the folder a new entry goes into, the
             folder of the entry renamed, deleted, copied or moved and
             the destination folder must lie in it on disk, and the
@@ -113,16 +119,19 @@ def fs_action(
             :func:`_pinned`).  Empty: no such limit.  A guest's is the
             folder that name leads to when the action begins, whatever
             it leads to later (:func:`_workspace`).
+        data: ``upload``: the bytes of the file.
 
     Returns:
         ``{"ok": True, "path": <resulting path>}`` (plus ``"text"`` for
         ``findInFolder`` / ``compare``, ``"exists": True`` when a paste
-        was refused because the destination exists) or
+        or an upload was refused because the destination exists) or
         ``{"error": <message>}``; the latter for a guest of the machine
         whose *root* is not a folder the guest may work in
-        (:func:`_guest_refusal`).
+        (:func:`_guest_refusal`), and for the owner of a machine with
+        several users where the action would touch what belongs to
+        another user (:func:`_others_refusal`).
     """
-    refusal = _guest_refusal(path, dest, root)
+    refusal = _guest_refusal(path, dest, root) or _others_refusal(action, path, dest, name)
     if refusal:
         return {"error": refusal}
     try:
@@ -130,7 +139,7 @@ def fs_action(
             return find_in_folder(path, query)
         if action == "compare":
             return compare_files(path, dest)
-        with _workspace(root) as root:
+        with _workspace(root) as root, drive_home.syncing(path, dest):
             if action == "newFile":
                 return _new_entry(path, name, False, root)
             if action == "newFolder":
@@ -143,6 +152,8 @@ def fs_action(
                 return _paste(path, dest, False, overwrite, root)
             if action == "move":
                 return _paste(path, dest, True, overwrite, root)
+            if action == "upload":
+                return _upload(path, name, data, overwrite, root)
     except FileExistsError as exc:
         return {
             "error": f"A file or folder {Path(exc.filename or dest).name} already exists",
@@ -216,9 +227,21 @@ def _safe_name(name: str) -> str:
     return "/".join(parts)
 
 
-@locked(MUTATION_LOCK)
-def _new_entry(parent: str, name: str, is_dir: bool, root: str) -> dict[str, Any]:
-    """Create a file or folder named *name* under *parent*, a folder of the workspace *root*."""
+class _NewTarget(NamedTuple):
+    """Where :func:`_new_target` lets a new entry go."""
+
+    target: Path  # the entry: the folder / the name
+    rel: str  # the name as validated (:func:`_safe_name`), as a reply spells it
+    real_parent: str  # the real path of the folder, in the workspace
+
+
+def _new_target(parent: str, name: str, root: str) -> _NewTarget | dict[str, Any]:
+    """Return where the new entry *name* under *parent*, a folder of the workspace *root*, goes.
+
+    Or the reply that refuses it: *parent* is no folder, *name* is no
+    valid name, or a nested *name* leaves *parent*.  Whether the entry
+    exists is the caller's question.
+    """
     if not os.path.isdir(parent):
         return {"error": f"Not a folder: {parent}"}
     try:
@@ -232,8 +255,110 @@ def _new_entry(parent: str, name: str, is_dir: bool, root: str) -> dict[str, Any
     real_parent = _resolved(parent, root)
     if os.path.commonpath([os.path.realpath(target.parent), real_parent]) != real_parent:
         return {"error": f"Not inside the folder: {rel}"}
+    return _NewTarget(target, rel, real_parent)
+
+
+@locked(MUTATION_LOCK)
+def _new_entry(parent: str, name: str, is_dir: bool, root: str) -> dict[str, Any]:
+    """Create a file or folder named *name* under *parent*, a folder of the workspace *root*."""
+    checked = _new_target(parent, name, root)
+    if isinstance(checked, dict):
+        return checked
+    target, rel, real_parent = checked
     if target.exists() or target.is_symlink():
         return {"error": f"A file or folder {rel} already exists", "exists": True}
+    _make_entry(real_parent, target, is_dir)
+    return {"ok": True, "path": str(target)}
+
+
+@locked(MUTATION_LOCK)
+def _upload(parent: str, name: str, data: bytes, overwrite: bool, root: str) -> dict[str, Any]:
+    """Write *data* to the file *name* under *parent*, a folder of the workspace *root*.
+
+    The name is checked and its missing folders are created as for
+    :func:`_new_entry`, and a file or a link of that name is in the
+    way (``exists``) unless *overwrite*.  A folder of that name is
+    never replaced by a file, nor a file in the way of one of the
+    folders by a folder: those are refused without ``exists``, which
+    is what asks the user whether to replace; so is a folder made at
+    the name while the file is written.  The file is written in
+    its folder as that folder was resolved (:func:`_pinned`), so a
+    folder swapped for a link meanwhile leads the write nowhere else,
+    and gets its name in one step: a new one, and one in a link's
+    place, by :func:`_write_new`, which replaces the link itself and
+    writes nothing through it; a file's replacement by
+    :func:`kiss.core.guest.write_bytes`, which keeps the permission
+    bits of the file it replaces.  Both write the file for whoever is
+    current, a guest's as the guest's.
+    """
+    checked = _new_target(parent, name, root)
+    if isinstance(checked, dict):
+        return checked
+    target, rel, real_parent = checked
+    in_the_way = f"A folder {rel} is in the way: a folder is not replaced by a file"
+    if target.is_dir() and not target.is_symlink():
+        return {"error": in_the_way}
+    if (target.exists() or target.is_symlink()) and not overwrite:
+        return {"error": f"A file or folder {rel} already exists", "exists": True}
+    if not target.parent.is_dir():
+        try:
+            _make_entry(real_parent, target.parent, True)
+        except FileExistsError as exc:
+            return {"error": f"A file {Path(exc.filename).name} is in the way of a folder"}
+    # The guest's workspace by its real path, as a sandbox policy names folders.
+    work_dir = os.path.realpath(root)
+    with _pinned(target.parent, root) as folder:
+        leaf = folder / target.name
+        try:
+            if overwrite and not leaf.is_symlink():
+                guest.write_bytes(leaf, data, work_dir)
+            else:
+                _write_new(leaf, data, work_dir, overwrite)
+        except (FileExistsError, IsADirectoryError, PermissionError):
+            # PermissionError: what Windows makes of a rename onto a folder.
+            if leaf.is_dir() and not leaf.is_symlink():
+                return {"error": in_the_way}
+            raise
+    return {"ok": True, "path": str(target)}
+
+
+def _write_new(leaf: Path, data: bytes, work_dir: str, replace: bool = False) -> None:
+    """Put a file that holds *data* at the free name *leaf*, in one step.
+
+    Or, when *replace*, in the place of the entry of that name: a link
+    is replaced, never written through.
+
+    The file is written under a name of its own beside *leaf*, created
+    exclusively without following a link, for whoever is current
+    (:func:`kiss.core.guest.open_file`) and with the permissions
+    ``newFile`` gives one.  It then gets *leaf* by a rename that takes
+    no name taken meanwhile (:func:`_rename_noreplace`): nobody reads a
+    half-written file, and an entry an external writer has put at
+    *leaf* since the check stays (unless *replace*: ``os.replace``).
+    The staged file never outlives a failure.
+
+    Raises:
+        FileExistsError: *leaf* was taken meanwhile.
+        OSError: The file could not be written; nothing is left of it.
+    """
+    staged = leaf.with_name(f".kiss-upload-{uuid.uuid4().hex}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_BINARY", 0)  # Windows: no newline translation
+    try:
+        with open(guest.open_file(staged, flags, work_dir), "wb") as file:
+            file.write(data)
+        if replace:
+            os.replace(staged, leaf)
+        else:
+            _rename_noreplace(staged, leaf)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(staged)
+        raise
+
+
+def _make_entry(real_parent: str, target: Path, is_dir: bool) -> None:
+    """Create *target* and its missing folders below *real_parent*, the real path of a folder."""
     if hasattr(os, "O_PATH") and {os.open, os.mkdir} <= os.supports_dir_fd:
         _create_pinned(real_parent, target, is_dir)
     # macOS and Windows keep the creation by path, so a folder swapped for a link after the
@@ -243,7 +368,6 @@ def _new_entry(parent: str, name: str, is_dir: bool, root: str) -> dict[str, Any
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.touch(exist_ok=False)
-    return {"ok": True, "path": str(target)}
 
 
 def _create_pinned(root: str, target: Path, is_dir: bool) -> None:
@@ -941,6 +1065,28 @@ def _guest_refusal(path: str, dest: str, root: str) -> str:
     return ""
 
 
+def _others_refusal(action: str, path: str, dest: str, name: str) -> str:
+    """Return why the owner's *action* leaves the files of another user alone, else ``''``.
+
+    Always ``''`` in an installation with one user, and for a guest,
+    whose actions are held to the workspace (:func:`_guest_refusal`).
+    No entry the action reads, creates, replaces or takes away may lie
+    in a folder of another user that was not shared with the owner, and
+    none may be a folder that holds one: its copy, or the folder under
+    another name, would be shown as the owner's
+    (:func:`kiss.core.guest.another_users`).  A search may start above
+    such folders; it does not enter them (:func:`find_in_folder`).
+    """
+    if action == "findInFolder":
+        return guest.another_users(path)
+    entries = [os.path.join(path, name)] if action in ("newFile", "newFolder") else [path]
+    if action in ("copy", "move"):
+        entries.append(os.path.join(dest, os.path.basename(path)))
+    elif dest:
+        entries.append(dest)
+    return next(filter(None, (guest.another_users(entry, True) for entry in entries)), "")
+
+
 def find_in_folder(folder: str, query: str) -> dict[str, Any]:
     """Search *folder* recursively for the literal text *query*.
 
@@ -952,6 +1098,8 @@ def find_in_folder(folder: str, query: str) -> dict[str, Any]:
     because it is the one search tool present on every platform the
     daemon runs on (Windows ships no ``grep``); ``--no-index`` makes it
     walk *folder* directly, so it works outside a repository too.
+    What lies in *folder* and belongs to another user of the machine
+    (:func:`kiss.core.guest.others_below`) is not searched.
 
     Returns:
         ``{"ok": True, "path": folder, "query": query, "text": <lines>,
@@ -970,6 +1118,12 @@ def find_in_folder(folder: str, query: str) -> dict[str, Any]:
         "--no-color", "--no-column", "--no-full-name", "-n", "-I", "-F", "-e", query, "--", ".",
     ]
     cmd += [f":(exclude,glob)**/{d}/**" for d in _FIND_EXCLUDED_DIRS]
+    # ``literal``: a name is no pattern, whatever characters it holds.
+    real = os.path.realpath(folder)
+    cmd += [
+        f":(exclude,literal){os.path.relpath(other, real)}"
+        for other in guest.others_below(folder)
+    ]
     try:
         # A stream cut mid-line ends with a partial match: ``last_full_line``
         # drops it.
@@ -1019,8 +1173,10 @@ def compare_files(a: str, b: str) -> dict[str, Any]:
     try:
         proc = run_capped(
             [  # core.quotePath=false: as in find_in_folder
-                "git", "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff",
-                "--no-index", "--", a, b,
+                # --git-dir: no repository, so none around the daemon's own folder is asked
+                # for the filters and textconv programs its settings name.
+                "git", "--git-dir", os.devnull, "-c", "core.quotePath=false", "diff",
+                "--no-color", "--no-ext-diff", "--no-index", "--", a, b,
             ],
             limit=TEXT_MAX_BYTES, timeout=_TOOL_TIMEOUT_S, keep_stderr=_STDERR_KEEP_BYTES,
         )

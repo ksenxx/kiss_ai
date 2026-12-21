@@ -922,7 +922,10 @@ class StandIn(LoopThread):
     It admits every link that dials it, as a daemon does a registered
     machine's (the handshake of ``machine_channel``, signed with a key
     of its own, every later frame sealed), and keeps what each socket
-    sends; the test scripts what it sends back.
+    sends; the test scripts what it sends back.  A ``ping`` alone it
+    answers itself, as a daemon does: the daemon under test pings a
+    machine its registry gained, over the cached link a test's own
+    request takes, and holds that link until the ``pong``.
     """
 
     def __init__(self, tmp: Path) -> None:
@@ -953,7 +956,10 @@ class StandIn(LoopThread):
         self.sockets.append(dialled)
         try:
             async for raw in ws:
-                dialled.frames.append(json.loads(channel.open(raw)))
+                frame = json.loads(channel.open(raw))
+                dialled.frames.append(frame)
+                if frame.get("type") == "ping":
+                    await self._send(dialled, {"type": "pong"})
         except ConnectionClosed:
             pass
 

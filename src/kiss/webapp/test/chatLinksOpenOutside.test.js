@@ -79,8 +79,14 @@ function testBrowserOpensANewTab() {
     0,
     'a browser needs no daemon help',
   );
+  // A link marked data-native-link (a sign-in card's page) is the
+  // browser's to open: iOS Safari drops a click handler's window.open.
+  link.setAttribute('data-native-link', '');
+  const native = click(win, link);
+  assert.ok(!native.defaultPrevented, 'the browser follows the link itself');
+  assert.strictEqual(opened.length, 1, 'no window.open of its own');
   win.close();
-  console.log('  ok - from a browser a chat link opens in a new tab');
+  console.log('  ok - from a browser a chat link opens in a new tab; a native link is the browser\'s');
 }
 
 function testAppWindowAsksTheDaemon() {
@@ -106,6 +112,10 @@ function testAppWindowAsksTheDaemon() {
   ]);
   send(win, {type: 'openExternalResult', url: URL, opened: true});
   assert.strictEqual(opened.length, 1, 'an opened link needs no fallback');
+  // In the app window a native link too goes to the user's browser.
+  link.setAttribute('data-native-link', '');
+  assert.ok(click(win, link).defaultPrevented);
+  assert.strictEqual(ofType(posted, 'openExternal').length, 2);
   win.close();
   console.log('  ok - the macOS app window hands the link to the daemon');
 }

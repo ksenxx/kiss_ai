@@ -367,7 +367,8 @@ class TestDirectCatalogPricesMatchProviderPages:
         2026-11-30) with implicit caching discounting cached input by 95% to $0.20
         (0.05x), unlike the 0.1x the generic Gemini rule derives; it has no >200K tier.
         OpenRouter's ``google/gemini-4-argon`` endpoints publish the same $0.20 read
-        and a $0.375 cache write.
+        and, since the 2026-12-18 refresh, no cache write ($0.375 before): a written
+        token costs the input rate.
         """
         for name in ("gemini-4-argon", "openrouter/google/gemini-4-argon"):
             info = MODEL_INFO[name]
@@ -378,8 +379,9 @@ class TestDirectCatalogPricesMatchProviderPages:
         assert calculate_cost("gemini-4-argon", 1_000, 2_000, 500_000, 0) == pytest.approx(
             (1_000 * 4.0 + 2_000 * 20.0 + 500_000 * 0.20) / 1e6
         )
+        assert MODEL_INFO["openrouter/google/gemini-4-argon"].cache_write_price_per_1M is None
         assert calculate_cost("openrouter/google/gemini-4-argon", 0, 0, 0, 1_000_000) == (
-            pytest.approx(0.375)
+            pytest.approx(4.0)
         )
 
     @pytest.mark.parametrize(
@@ -390,12 +392,15 @@ class TestDirectCatalogPricesMatchProviderPages:
             ("gemini-4-hydrogen", 1.5, 0.075),
             ("gemini-4-hydrogen-low", 1.5, 0.075),
             ("openrouter/google/gemini-4-hydrogen", 1.5, 0.075),
+            ("gemini-helium", 1.5, 0.075),
+            ("gemini-helium-xhigh", 1.5, 0.075),
         ],
     )
     def test_every_gemini_4_cache_read_is_five_percent_of_input(self, name, inp, read):
-        """ai.google.dev pricing 2026-12-01: Carbon $4 / $0.20 cached, Hydrogen $1.50 / $0.075.
+        """ai.google.dev pricing 2026-12-01: Carbon $4 / $0.20 cached, Hydrogen $1.50 / $0.075;
+        2026-12-18: Gemini Helium (its id has no ``4``) $1.50 / $0.075.
 
-        Both direct entries carry no cache price (the updater adds Gemini models
+        The direct entries carry no cache price (the updater adds Gemini models
         without one), and the generic 0.1x Gemini rule billed every cached token
         of them at twice Google's rate.
         """
@@ -414,6 +419,7 @@ class TestDirectCatalogPricesMatchProviderPages:
         assert _provider_cache_defaults("openrouter/google/gemini-4-neon", 3.0) == (
             0.15, None, None,
         )
+        assert _provider_cache_defaults("gemini-helium", 1.5) == (0.075, None, None)
         # Earlier Gemini generations keep Google's 0.1x read.
         assert _provider_cache_defaults("gemini-3.6-flash", 0.75) == (0.075, None, None)
         assert MODEL_INFO["gemini-3.6-flash"].cache_read_price_per_1M == pytest.approx(0.075)

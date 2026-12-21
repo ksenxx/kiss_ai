@@ -5,7 +5,7 @@
 
 // Coverage gate: requires 100% line coverage of the code in media/main.js
 // that points the model picker and the open settings sheet at the machine
-// the chat header's drop-down shows (the regions fenced by
+// the bottom strip's drop-down shows (the regions fenced by
 // `// machinescope-coverage:start` / `// machinescope-coverage:end`) when
 // running the functional jsdom suite in test/machineScopedPicker.test.js.
 //

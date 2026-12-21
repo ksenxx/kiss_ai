@@ -13,7 +13,9 @@ a mock.
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -24,6 +26,7 @@ from typing import Any
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.agents.third_party_agents.signal.signal_sea import SignalChannelBackend
 from kiss.core.models.model import Attachment
+from kiss.server.task_runner import decode_attachments
 from kiss.tests.agents.third_party_agents.conftest import install_cli_on_path
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
@@ -99,7 +102,7 @@ sys.exit(0)
 """
 
 _PNG = bytes([137, 80, 78, 71, 13, 10, 26, 10]) + b"pasted-image"
-_SAVED = re.compile(r"files are saved at: (\S+)\. Pass these paths")
+_SAVED = re.compile(r"files are saved at: ([^ ,]+?)(?:[ ,]|\. )")
 
 
 def _chat_reply(request: str) -> dict[str, Any]:
@@ -135,7 +138,9 @@ class _ChatHandler(RecordingHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         """Answer one chat-completions request."""
-        self._json(200, _chat_reply(json.dumps(self._read_body())))
+        request = json.dumps(self._read_body())
+        self.record_request(request)
+        self._json(200, _chat_reply(request))
 
 
 class TestSendPastedImage(unittest.TestCase):
@@ -156,7 +161,29 @@ class TestSendPastedImage(unittest.TestCase):
         unknown = Attachment(data=b"raw bytes", mime_type="application/x-kiss-unknown")
         self._assert_sent(unknown, ".bin")
 
-    def _assert_sent(self, attachment: Attachment, suffix: str) -> None:
+    def test_file_dragged_from_the_explorer_names_its_original(self) -> None:
+        """A submitted file with a ``path`` is named as a copy of it; an unusable one is not."""
+        wire = {"mimeType": "image/png", "data": base64.b64encode(_PNG).decode("ascii")}
+        # Absolute on the machine the test runs on, as the path of a dragged
+        # file is on the machine of its task: Windows puts the drive before it.
+        original = os.path.abspath("/home/u/shot.png")
+        attachments = decode_attachments([
+            {**wire, "path": original}, {**wire, "path": "shot.png"},
+        ])
+        assert attachments is not None
+        prompt = self._assert_sent(attachments[0], ".png", attachments)
+        # The prompt is read in the JSON of the request, which doubles a backslash.
+        named = re.escape(json.dumps(original)[1:-1])
+        self.assertRegex(
+            prompt,
+            rf"saved at: \S+\.png \(a copy of {named}\), \S+\.png\. Pass these "
+            r"paths .* A request about a file marked as a copy is about the original file "
+            r"at the path it names, not about the copy\.",
+        )
+
+    def _assert_sent(
+        self, attachment: Attachment, suffix: str, attachments: list[Attachment] | None = None,
+    ) -> str:
         """Run the task with *attachment* pasted; signal-cli must attach it as a *suffix* file."""
         cli_dir = install_cli_on_path(self, "signal-cli", _COPYING_SIGNAL_CLI)
         tmp = Path(tempfile.mkdtemp(prefix="kiss-signal-paste-"))
@@ -175,8 +202,9 @@ class TestSendPastedImage(unittest.TestCase):
                 web_tools=False,
                 max_steps=5,
                 tools=[backend.send_attachment],
-                attachments=[attachment],
+                attachments=attachments or [attachment],
             )
 
         self.assertIn("success: true", result)
         self.assertEqual((cli_dir / f"sent{suffix}").read_bytes(), attachment.data)
+        return str(server.requests[0]["body"])

@@ -71,6 +71,7 @@ from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
 from kiss.core.tool_interrupt import call_without_injection
 from kiss.core.utils import atomic_write_text, is_root_dir, read_bytes_waiting_for_writer
+from kiss.server.users import owner_now
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,7 @@ memory must span the opens every page makes between the two."""
 
 _PICK_KEYS = ("pickedWorkDir", "pickedModel", "pickedModelMachine")
 """The keys an entry has only while its chat has that pick: the folder
-of this machine picked in the chat's header, the model picked in its
+of this machine picked for it in the bottom strip, the model picked in its
 composer, and the registered machine that model was picked for (none:
 this machine).  An entry without picks is the six keys of
 :func:`_entry`, and ``user`` when the tab is a guest's."""
@@ -181,6 +182,25 @@ def _user(entry: dict[str, str]) -> str:
     return entry.get("user", "")
 
 
+_FOLDER_KEYS = ("workDir", "scopeWorkDir", "pickedWorkDir")
+"""The keys of an entry that name a folder of its user."""
+
+
+def _told(entry: dict[str, Any]) -> dict[str, str]:
+    """Return what *entry* tells of its user's work: its title and its folders, those it has."""
+    told = {key: str(entry[key]) for key in _FOLDER_KEYS if entry.get(key)}
+    if entry.get("title") not in (None, "", "new chat"):
+        told["title"] = str(entry["title"])
+    return told
+
+
+def _untell(entry: dict[str, Any]) -> None:
+    """Take the title and the folders off *entry*: it is the entry of a new tab on its chat."""
+    entry["title"] = "new chat"
+    entry["workDir"] = entry["scopeWorkDir"] = ""
+    entry.pop("pickedWorkDir", None)
+
+
 _PEER = "peer "
 """What the user of a tab starts with when the user is a guest of another daemon.
 
@@ -188,19 +208,28 @@ With its space the name is no address, so no guest of this machine has it.
 """
 
 
+NO_USER = _PEER
+"""The user of no tab: whom a command of another daemon names a tab for when it is not the
+owner's of this machine and that daemon gives no address for its user.
+
+Such a command is refused, and no tab is its sender's: not the owner's either.
+"""
+
+
 def peer_user(address: str) -> str:
-    """Return the user a tab is kept under for *address*, a guest of another daemon.
+    """Return the user a tab is kept under for *address*, a user of another daemon.
 
     Such a user gets in to this machine through that daemon, which has
     this machine registered, and has no page here: no connection is
-    told of the tab, and who may sign in to this machine does not
-    close it (:meth:`TabRegistry.tabs_of_others`).
+    told of the tab.  The tab is closed when this machine lets the
+    address sign in no longer (:meth:`TabRegistry.tabs_of_others`).
 
     Args:
-        address: The guest's address there; ``""`` for that daemon's owner.
+        address: The user's address there; ``""`` for a user who is
+            the owner of this machine.
 
     Returns:
-        The user; ``""``, the owner of this machine, for that daemon's owner.
+        The user; ``""``, the owner of this machine, without an address.
     """
     return f"{_PEER}{address}" if address else ""
 
@@ -265,6 +294,41 @@ def _clean_work_dir(value: Any) -> str:
     """
     out = _clean_str(value)
     return "" if is_root_dir(out) else out
+
+
+def _give_back(entries: list[dict[str, Any]], user: str, kept: list[dict[str, str]]) -> bool:
+    """Give the tabs of *user* among *entries* the titles and folders *kept*.
+
+    A tab that is not there, is another user's, shows another chat or
+    tells something by now is left as it is.
+
+    Args:
+        entries: The entries of a tab list: the registry's, or a file's.
+        user: The guest's address.
+        kept: What :meth:`TabRegistry.told` returned for *user*.
+
+    Returns:
+        Whether an entry changed.
+    """
+    changed = False
+    for item in kept:
+        tab = _clean_str(item.get("tabId"))
+        entry = next((entry for entry in entries if entry.get("tabId") == tab), None)
+        if (
+            entry is None
+            or _user(entry) != user
+            or entry.get("chatId") != item.get("chatId")
+            or _told(entry)
+        ):
+            continue
+        entry["title"] = _clean_str(item.get("title"), _MAX_TITLE_CHARS) or "new chat"
+        entry["workDir"] = _clean_work_dir(item.get("workDir"))
+        entry["scopeWorkDir"] = _clean_work_dir(item.get("scopeWorkDir"))
+        picked = _clean_work_dir(item.get("pickedWorkDir"))
+        if picked:
+            entry["pickedWorkDir"] = picked
+        changed = True
+    return changed
 
 
 def _stored_picks(entry: dict[str, Any]) -> dict[str, str]:
@@ -398,6 +462,8 @@ class TabRegistry:
         # closed meanwhile must not come back.
         self._seedable = True
         self._had_tabs: set[str] = set()
+        # The users whose tabs keep no title and no folder (:meth:`blank`).
+        self._away: set[str] = set()
         # The tabs WITHOUT an entry that are somebody's, the owner's
         # (``""``) as much as a guest's: (user, spare) -> {tab: the
         # connections that show it}, the oldest first; never persisted.
@@ -467,8 +533,13 @@ class TabRegistry:
         thread's write, and with it everything that waits for that
         other lock: a run's close and a new chat change their tab's row
         inside the daemon's state lock, which every tab's commands
-        take, a Stop included.
+        take, a Stop included.  The tabs of a user who is away
+        (:meth:`blank`) are left without what the change told.
         """
+        if self._away:
+            for entry in self._tabs:
+                if _user(entry) in self._away:
+                    _untell(entry)
         self._unwritten = True
 
     def _change[T](self, save: bool, body: Callable[..., T], *args: Any) -> T:
@@ -568,6 +639,24 @@ class TabRegistry:
         """
         if self._text() != self._saved:
             self._save_locked()
+
+    def _write_now(self) -> None:
+        """Holding ``_file`` and not ``_lock``, as the file's writer: write what waits for it.
+
+        For a caller that gives something up once the file holds the
+        tabs (:meth:`blank`, :meth:`fill`): a write that failed keeps
+        them in memory alone.  A change that another thread makes
+        meanwhile is that thread's to write.
+
+        Raises:
+            OSError: The file could not be written.
+        """
+        locked_call(self._lock, self._flush_locked)
+        self._write_file()
+        # Not ``_persist_failed``: that is of the last write, which may be older than
+        # what was read from the file since (:meth:`take_over`).
+        if not self._saved:
+            raise OSError(f"the tab registry {self._path} cannot be written")
 
     def take_over(self, timeout: float) -> bool:
         """Become the file's one writer and read again what the last one left in it.
@@ -935,18 +1024,20 @@ class TabRegistry:
         return sum(_user(entry) == user for entry in self._tabs) >= _MAX_TABS
 
     def tabs_of_others(self, users: set[str]) -> list[str]:
-        """Return the tabs of the users of this machine that are none of *users*, in order.
+        """Return the tabs of everybody whose address is none of *users*, in order.
 
-        A guest of another daemon (:func:`peer_user`) is no user of this
-        machine: their tabs are not among them.
+        A user of another daemon (:func:`peer_user`) is one of *users*
+        by the address that daemon names: this machine carries out
+        their commands only while it lets that address sign in.  Its
+        owner, whom it knows by address
+        (:func:`~kiss.server.users.owner_now`), is one whichever daemon
+        the owner comes through.
 
         Args:
             users: The users that may have tabs (``""`` is the owner).
         """
-        return [
-            entry["tabId"] for entry in self.snapshot()
-            if _user(entry) not in users and not _user(entry).startswith(_PEER)
-        ]
+        kept = {*users, *map(peer_user, users), peer_user(owner_now())}
+        return [entry["tabId"] for entry in self.snapshot() if _user(entry) not in kept]
 
     def work_dir_of(self, tab_id: str) -> str:
         """Return the work directory pinned to *tab_id*.
@@ -1836,3 +1927,191 @@ class TabRegistry:
             self._add_locked(entry)
         self._save_locked()
         return True
+
+    def told(self, user: str) -> list[dict[str, str]]:
+        """Return what the tabs of *user* tell of that user's work: their titles and folders.
+
+        Args:
+            user: A guest's address.
+
+        Returns:
+            For each tab of *user* that has a title or a folder: its
+            ``tabId``, its ``chatId`` and those of ``title``,
+            ``workDir``, ``scopeWorkDir`` and ``pickedWorkDir`` it has.
+        """
+        return locked_call(self._lock, self._told_locked, user)
+
+    def _told_locked(self, user: str) -> list[dict[str, str]]:
+        """Under ``_lock``: the body of :meth:`told`."""
+        return [
+            {"tabId": entry["tabId"], "chatId": entry["chatId"], **text}
+            for entry in self._tabs
+            if _user(entry) == user and (text := _told(entry))
+        ]
+
+    def blank(self, user: str, kept: list[dict[str, str]]) -> bool:
+        """Take the titles and folders *kept* elsewhere off the tabs of *user*, who is away.
+
+        For a guest whose work is kept where only that guest reads it
+        while they are away (the history vault of an installation with
+        guests): *kept* is what :meth:`told` returned and was put
+        there.  A tab that tells something else by now keeps it, and
+        the user is not away yet: the caller keeps that too and calls
+        again.  From the call that finds nothing else until
+        :meth:`fill`, the tabs of the user have no title and no
+        folder, whatever is sent for them, in memory and in the file.
+        A registry that does not write the file (:meth:`take_over`,
+        :meth:`release`) blanks the user's entries in the file itself
+        while no daemon serves it.  A daemon that does has read them
+        and blanks them when it is asked to: until then the file tells
+        them, and this fails.  The file does not change hands
+        meanwhile (:meth:`take_over`, :meth:`release`).  Not for a
+        thread that holds the registry's lock.
+
+        Args:
+            user: The guest's address.
+            kept: What :meth:`told` returned for *user*.
+
+        Returns:
+            Whether the user is away: no tab of theirs tells anything.
+
+        Raises:
+            OSError: The file could not be written, by its writer or,
+                once that let it go, in the file itself: it may tell
+                still what the tabs no longer do.  Or a daemon serves
+                it, or its lock file cannot be opened, and it tells
+                something of the user still.  Or a registry that does
+                not write the file cannot read it.
+        """
+        away: bool = locked_call(self._file, self._blank_holding_file, user, kept)
+        return away
+
+    def _blank_holding_file(self, user: str, kept: list[dict[str, str]]) -> bool:
+        """Holding ``_file``: the body of :meth:`blank`."""
+        away: bool = locked_call(self._lock, self._blank_locked, user, kept)
+        if not self._fenced:
+            self._write_now()
+        elif away:
+            self._blank_let_go_file(user)
+        return away
+
+    def _blank_locked(self, user: str, kept: list[dict[str, str]]) -> bool:
+        """Under ``_lock``: blank the tabs of *user* that tell what *kept* has; whether all are."""
+        texts = {
+            (item.get("tabId"), item.get("chatId")): {
+                key: value for key, value in item.items() if key not in ("tabId", "chatId")
+            }
+            for item in kept
+        }
+        away = True
+        for entry in self._tabs:
+            text = _told(entry) if _user(entry) == user else {}
+            if text and texts.get((entry["tabId"], entry["chatId"])) != text:
+                away = False
+            elif text:
+                _untell(entry)
+        if away:
+            self._away.add(user)
+        self._save_locked()
+        return away
+
+    def _blank_let_go_file(self, user: str) -> None:
+        """Holding ``_file``: blank the entries of *user* in a file this registry does not write.
+
+        A lock file that cannot be opened is as one that a daemon holds (:meth:`take_over`).
+        """
+        with ExitStack() as attempt:
+            try:
+                free = attempt.enter_context(
+                    exclusive_file_lock(
+                        self._path.with_name(self._path.name + ".lock"), blocking=False
+                    )
+                )
+            except OSError:
+                free = False
+            raw, entries = self._read_let_go_file()
+            theirs = [entry for entry in entries if entry.get("user") == user and _told(entry)]
+            if not theirs:
+                return
+            if not free:
+                raise OSError(f"{self._path} is another daemon's to write")
+            for entry in theirs:
+                _untell(entry)
+            atomic_write_text(self._path, json.dumps(raw, indent=1))
+
+    def _read_let_go_file(self) -> tuple[Any, list[dict[str, Any]]]:
+        """Read the file as it is on disk: what it holds, and the entries of its tab list.
+
+        For a registry that does not write it: with the file's lock
+        held, or as the daemon that serves it last wrote it (also
+        when the lock file cannot be opened: nothing is written
+        then).  A file that is missing or is no JSON has no tabs; one
+        that cannot be read raises ``OSError``.
+        """
+        try:
+            raw = json.loads(read_bytes_waiting_for_writer(self._path, regular_only=True))
+        except (FileNotFoundError, ValueError):
+            return None, []
+        entries = raw.get("tabs") if isinstance(raw, dict) else None
+        if not isinstance(entries, list):
+            return raw, []
+        return raw, [entry for entry in entries if isinstance(entry, dict)]
+
+    def fill(self, user: str, kept: list[dict[str, str]]) -> bool:
+        """Give the tabs of *user* the titles and folders *kept* back: the user is here again.
+
+        The other half of :meth:`blank`.  A tab that was closed since,
+        shows another chat or tells something by now is left as it is.
+        A registry that does not write the file (:meth:`take_over`,
+        :meth:`release`) gives them back to the user's entries in the
+        file itself while no daemon serves it: the daemon that reads
+        the file next has them.  A tab of such a registry that is not
+        in the file gets its title in memory alone, where the tab
+        itself is: both end with the registry, as they would have
+        without :meth:`blank`.  The file does not change hands
+        meanwhile (:meth:`take_over`, :meth:`release`).  Not for a
+        thread that holds the registry's lock.
+
+        Args:
+            user: The guest's address.
+            kept: What :meth:`told` returned for *user* before :meth:`blank`.
+
+        Returns:
+            Whether a tab changed.
+
+        Raises:
+            OSError: The file does not hold what was given back: it
+                could not be written, by its writer or, once that let
+                it go, in the file itself; or a daemon serves it,
+                whose tabs do not have what was kept.  The caller
+                keeps it.
+        """
+        changed: bool = locked_call(self._file, self._fill_holding_file, user, kept)
+        return changed
+
+    def _fill_holding_file(self, user: str, kept: list[dict[str, str]]) -> bool:
+        """Holding ``_file``: the body of :meth:`fill`."""
+        changed: bool = locked_call(self._lock, self._fill_locked, user, kept)
+        if self._fenced:
+            self._fill_let_go_file(user, kept)
+        else:
+            self._write_now()
+        return changed
+
+    def _fill_locked(self, user: str, kept: list[dict[str, str]]) -> bool:
+        """Under ``_lock``: the body of :meth:`fill`."""
+        self._away.discard(user)
+        changed = _give_back(self._tabs, user, kept)
+        if changed:
+            self._save_locked()
+        return changed
+
+    def _fill_let_go_file(self, user: str, kept: list[dict[str, str]]) -> None:
+        """Holding ``_file``: give *kept* back in a file this registry does not write."""
+        lock = exclusive_file_lock(self._path.with_name(self._path.name + ".lock"), blocking=False)
+        with lock as free:
+            if not free:
+                raise OSError(f"{self._path} is another daemon's to write")
+            raw, entries = self._read_let_go_file()
+            if _give_back(entries, user, kept):
+                atomic_write_text(self._path, json.dumps(raw, indent=1))

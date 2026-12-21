@@ -48,6 +48,7 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar import web_stealth
+from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.agents.third_party_agents._device_auth import (
     ConsentSession,
     consent_instructions,
@@ -910,6 +911,29 @@ def test_portal_handoff_opens_and_describes(
     assert note.startswith(f"{url} is now open in the user's own Chrome (tab id 41)")
     assert "read it back from the page yourself: the user does not copy it for you" in note
     assert chrome.urls == [url] and len(browser_tab.urls) == 1
+
+
+def test_the_agent_opens_any_sign_in_url_in_the_users_browser(
+    fake_browser: Path, my_chrome: Any
+) -> None:
+    """open_in_user_browser() opens a sign-in URL (a CLI's, a website's) before asking the user."""
+    tool = WebUseTool(user_data_dir=None, headless=True)
+    try:
+        url = _unique_url("gh-device-login")
+        note = tool.open_in_user_browser(url)
+        assert note.startswith(f"{url} is now open in the user's own Chrome (tab id 41)")
+        assert "Work the page YOURSELF with use_my_chrome" in note
+        assert my_chrome.urls == [url]
+        set_user_browser_opener(None)  # no extension: the machine's default browser
+        url = _unique_url("gcloud-login")
+        note = tool.open_in_user_browser(url)
+        assert note.startswith(f"{url} has just been opened in the user's default browser")
+        assert _launches(fake_browser, 1) == [[url]]
+        refused = tool.open_in_user_browser("file:///etc/passwd")
+        assert refused.startswith("Error: only an http(s) URL can be opened for the user")
+        assert len(_opened(fake_browser)) == 1 and len(my_chrome.urls) == 1
+    finally:
+        tool.close()
 
 
 # --------------------------------------------------------------------------

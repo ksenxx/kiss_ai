@@ -4,13 +4,17 @@
 // add your name here
 
 // Horizontal swipe detection for the phone layout of the remote webapp.
-// main.js turns each swipe into a step between its four mobile screens
-// (chats, chat, file, task info):
+// main.js turns each swipe into a step between its four full-screen
+// cards (chats, chat, file, task info), and moves the card a finger is
+// turning to along with the finger:
 //
 //   MobileSwipe.install(document, (direction, e) => {...}, {
 //     ignore: '#task-input, .browser-url',    // touches here never swipe
 //     scrollPositions: () => [...],           // sideways scroll offsets
-//   });                                       // the DOM cannot report
+//                                             // the DOM cannot report
+//     onDrag: (dx, e) => {...},               // the finger drags sideways
+//     onDragEnd: lifted => {...},             // and that drag is over
+//   });
 //
 // `direction` is 'left' (the finger moved right to left) or 'right';
 // `e` is the touch event that ended the swipe, whose target is the
@@ -24,14 +28,33 @@
 //   * a touch that starts inside an `ignore` element is left to that
 //     element (the composer's own swipe gestures, the text of the
 //     browser tab's address field);
-//   * an ancestor that scrolls sideways (overflow-x, or the page
-//     itself) and did scroll during the touch, or any
+//   * a box that scrolls sideways (overflow-x, or the page itself)
+//     with the finger in it (it holds the element under the finger,
+//     which is not the touch's target where the browser gave the
+//     touch to a control beside the finger: Chromium does, within
+//     10px of one) and did scroll during the touch, or any
 //     `scrollPositions()` entry that changed (a Monaco editor scrolls
 //     sideways through transforms, not scrollLeft), means the finger
 //     was scrolling, not swiping, also when the scroll is back where
 //     it started by the time the finger lifts;
 //   * a text selection made during the touch (long-press then drag)
 //     is a selection, not a swipe.
+//
+// A page that passes `onDrag` also hears the finger on its way: once
+// it is DRAG_SLOP_PX sideways of where it went down, and clearly more
+// sideways than up or down, every move calls `onDrag(dx, e)` with the
+// sideways travel past that slop (negative: to the left; 0 back inside
+// it) and the move's event.  `onDragEnd(lifted)` ends the drag, once:
+// with true when the finger lifted from a touch that was all its own
+// (after `onSwipe`, when the touch was a swipe), with false when the
+// touch turned out to be something else (a second finger, a scroll, a
+// selection, the system taking the finger).
+// A finger that moves what is under it drags nothing, so no move is
+// reported while a sideways scroller under the finger has more to
+// show that way (it scrolls; at its end the finger drags).  The first
+// move that would count is held back as well: an editor that scrolls
+// by script does so on that very move, after these listeners have
+// seen it, and the next move finds the scroll.
 //
 // The listeners are capture-phase and passive: a target that stops
 // propagation (Monaco's gesture handling) still lets them see the
@@ -42,8 +65,9 @@
 // never reach this document.  MobileSwipe.bootstrapHtml() is the same
 // detector as a <script> for that document (built from these very
 // functions, so the two cannot drift apart); it posts each swipe to
-// the parent as {kissMobileSwipe: 'left' | 'right'}, and the parent
-// honours only messages from the iframe it is showing.
+// the parent as {kissMobileSwipe: 'left' | 'right'}, each drag as
+// {kissMobileDrag: dx} and its end as {kissMobileDragEnd: lifted}, and
+// the parent honours only messages from the iframe it is showing.
 
 (function (global) {
   'use strict';
@@ -52,6 +76,9 @@
   const SWIPE_MAX_MS = 1500;
   // Sideways travel must exceed vertical travel by this factor.
   const SWIPE_AXIS_RATIO = 1.5;
+  // A sideways drag is reported from this far on: nearer to where the
+  // finger went down it may be a tap, or the start of a scroll.
+  const DRAG_SLOP_PX = 10;
 
   /** Whether *el* can scroll sideways: content wider than its box and
    *  overflow-x auto or scroll.  The document's scrolling element
@@ -75,6 +102,17 @@
       if (scrollsSideways(el)) out.push({el, left: el.scrollLeft});
     }
     return out;
+  }
+
+  /** Whether *el*, which scrolls sideways, has more to show to a
+   *  finger that moves *dx* px sideways: it scrolls under that finger
+   *  then.  A right-to-left box counts scrollLeft down from 0, its
+   *  right end. */
+  function hasRoom(el, dx) {
+    const max = el.scrollWidth - el.clientWidth;
+    const rtl = global.getComputedStyle(el).direction === 'rtl';
+    const left = rtl ? max + el.scrollLeft : el.scrollLeft;
+    return dx < 0 ? left < max - 1 : left > 1;
   }
 
   /**
@@ -101,24 +139,38 @@
    * @param {EventTarget} root Where the touch listeners go (document).
    * @param {function(string, TouchEvent): void} onSwipe Called with
    *   'left' or 'right' and the ending touch event.
-   * @param {{ignore?: string, scrollPositions?: function(): number[]}}
+   * @param {{ignore?: string, scrollPositions?: function(): number[],
+   *   onDrag?: function(number, TouchEvent): void,
+   *   onDragEnd?: function(boolean): void}}
    *   [options] `ignore`: a selector; a touch that starts inside a
    *   matching element never swipes.  `scrollPositions`: returns the
    *   sideways scroll offsets of scrollers the DOM cannot report; a
-   *   change during the touch means it scrolled.
+   *   change during the touch means it scrolled.  `onDrag`: called
+   *   with the sideways travel past DRAG_SLOP_PX and the move's event
+   *   while the finger drags sideways.  `onDragEnd`: called when that
+   *   drag is over, with whether the finger lifted from a touch that
+   *   was all its own.
    *   The listeners live as long as *root* (a page installs once).
    */
   function install(root, onSwipe, options) {
     const ignore = (options && options.ignore) || '';
     const scrollPositions = (options && options.scrollPositions) || (() => []);
+    const onDrag = options && options.onDrag;
+    const onDragEnd = (options && options.onDragEnd) || (() => {});
     let touch = null;
 
+    /** Forget the touch; a drag reported for it ends here. */
     function cancel() {
+      const dragging = touch && touch.dragging;
       touch = null;
+      if (dragging) onDragEnd(false);
     }
 
     function onStart(e) {
-      if (e.touches.length !== 1) return cancel();
+      // A touch whose end never came (the finger lifted where this
+      // document does not hear it) is over now.
+      cancel();
+      if (e.touches.length !== 1) return;
       const target = e.target;
       if (
         ignore &&
@@ -126,56 +178,102 @@
         typeof target.closest === 'function' &&
         target.closest(ignore)
       ) {
-        return cancel();
+        return;
       }
       const t = e.touches[0];
+      // What the browser scrolls is under the finger (a document
+      // without layout cannot say what is: the target stands in).
+      const under = root.elementFromPoint
+        ? root.elementFromPoint(t.clientX, t.clientY)
+        : null;
       touch = {
         x: t.clientX,
         y: t.clientY,
         at: Date.now(),
-        scrollers: sidewaysScrollers(target),
+        scrollers: sidewaysScrollers(under || target),
         positions: scrollPositions(),
         selection: selectionEnds(),
+        armed: false,
+        dragging: false,
       };
     }
 
-    /** Whether content has scrolled sideways since the touch *start*. */
-    function scrolled(start) {
-      return (
+    /** Whether the finger of the touch *start* did something else than
+     *  swipe: content has scrolled sideways since it went down, or the
+     *  selection is another than the one it found. */
+    function used(start) {
+      if (
         start.scrollers.some(s => s.el.scrollLeft !== s.left) ||
         !sameNumbers(start.positions, scrollPositions())
+      ) {
+        return true;
+      }
+      const selection = selectionEnds();
+      return Boolean(
+        selection &&
+        !(start.selection && sameNumbers(start.selection, selection)),
       );
     }
 
-    /** A scroll seen while the finger is down ends the touch for good:
-     *  the finger may bring the content back before it lifts. */
+    /** A scroll or a selection seen while the finger is down ends the
+     *  touch for good: the finger may bring the content back before
+     *  it lifts. */
     function onScroll() {
-      if (touch && scrolled(touch)) cancel();
+      if (touch && used(touch)) cancel();
+    }
+
+    /** Report where the finger *t* of the touch *start* is to onDrag.
+     *  The drag begins with the second move that has the finger
+     *  DRAG_SLOP_PX sideways of where it went down, clearly more
+     *  sideways than up or down, and nothing to scroll that way; the
+     *  first such move leaves an editor that scrolls by script the
+     *  time to do so (onScroll then ends the touch). */
+    function drag(start, t, e) {
+      const dx = t.clientX - start.x;
+      const dy = t.clientY - start.y;
+      if (!start.dragging) {
+        if (
+          Math.abs(dx) < DRAG_SLOP_PX ||
+          Math.abs(dx) < Math.abs(dy) * SWIPE_AXIS_RATIO ||
+          start.scrollers.some(s => hasRoom(s.el, dx))
+        ) {
+          return;
+        }
+        if (!start.armed) {
+          start.armed = true;
+          return;
+        }
+        start.dragging = true;
+      }
+      const past = Math.abs(dx) - DRAG_SLOP_PX;
+      onDrag(past > 0 ? Math.sign(dx) * past : 0, e);
     }
 
     function onMove(e) {
-      if (e.touches.length !== 1) cancel();
-      else onScroll();
+      if (e.touches.length !== 1) return cancel();
+      onScroll();
+      if (touch && onDrag) drag(touch, e.touches[0], e);
     }
 
     function onEnd(e) {
       const start = touch;
       touch = null;
-      if (!start || e.touches.length || e.changedTouches.length !== 1) return;
-      const t = e.changedTouches[0];
-      const dx = t.clientX - start.x;
-      const dy = t.clientY - start.y;
-      if (Math.abs(dx) < SWIPE_MIN_PX) return;
-      if (Math.abs(dx) < Math.abs(dy) * SWIPE_AXIS_RATIO) return;
-      if (Date.now() - start.at > SWIPE_MAX_MS) return;
-      if (scrolled(start)) return;
-      const selection = selectionEnds();
-      if (
-        selection &&
-        !(start.selection && sameNumbers(start.selection, selection))
-      )
-        return;
-      onSwipe(dx < 0 ? 'left' : 'right', e);
+      if (!start) return;
+      const lifted =
+        !e.touches.length && e.changedTouches.length === 1 && !used(start);
+      if (lifted) {
+        const t = e.changedTouches[0];
+        const dx = t.clientX - start.x;
+        const dy = t.clientY - start.y;
+        if (
+          Math.abs(dx) >= SWIPE_MIN_PX &&
+          Math.abs(dx) >= Math.abs(dy) * SWIPE_AXIS_RATIO &&
+          Date.now() - start.at <= SWIPE_MAX_MS
+        ) {
+          onSwipe(dx < 0 ? 'left' : 'right', e);
+        }
+      }
+      if (start.dragging) onDragEnd(lifted);
     }
 
     const opts = {capture: true, passive: true};
@@ -191,10 +289,20 @@
     global.parent.postMessage({kissMobileSwipe: direction}, '*');
   }
 
+  /** Report a sideways drag inside a preview iframe to its parent. */
+  function postDragToParent(dx) {
+    global.parent.postMessage({kissMobileDrag: dx}, '*');
+  }
+
+  /** Report the end of that drag to the parent. */
+  function postDragEndToParent(lifted) {
+    global.parent.postMessage({kissMobileDragEnd: lifted}, '*');
+  }
+
   /**
    * The detector as a `<script>` for a sandboxed preview document: it
-   * installs itself on that document and posts every swipe to the
-   * parent window (see postSwipeToParent).
+   * installs itself on that document and posts every swipe and drag to
+   * the parent window (see postSwipeToParent).
    *
    * @returns {string} HTML to append to the preview's body.
    */
@@ -217,13 +325,20 @@
     'var SWIPE_AXIS_RATIO=' +
     SWIPE_AXIS_RATIO +
     ';' +
+    'var DRAG_SLOP_PX=' +
+    DRAG_SLOP_PX +
+    ';' +
     scrollsSideways.toString() +
     sidewaysScrollers.toString() +
+    hasRoom.toString() +
     selectionEnds.toString() +
     sameNumbers.toString() +
     install.toString() +
     postSwipeToParent.toString() +
-    'install(document,postSwipeToParent,{});' +
+    postDragToParent.toString() +
+    postDragEndToParent.toString() +
+    'install(document,postSwipeToParent,' +
+    '{onDrag:postDragToParent,onDragEnd:postDragEndToParent});' +
     '})(window);';
 
   global.MobileSwipe = {install, bootstrapHtml};

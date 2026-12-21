@@ -3,7 +3,7 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// Helpers shared by the suites of the task-info panel's sections
+// Helpers shared by the suites of the side panel's sections
 // (metaPanelSections*.test.js): a chat page with its section bodies
 // laid out, and how a section, its body, its tabs and the separator
 // after it stand.
@@ -14,6 +14,7 @@ const assert = require('assert');
 const {
   makePage: makeChatPage,
   send,
+  click,
   stubRaf,
   fakeMatchMedia,
   flushMicrotasks,
@@ -75,8 +76,8 @@ function makePage(opts) {
     pages.push(win);
     if (extraSection)
       win.document
-        .getElementById('meta-footer')
-        .insertAdjacentHTML('beforebegin', EXTRA_SECTION);
+        .getElementById('meta-panel')
+        .insertAdjacentHTML('beforeend', EXTRA_SECTION);
     if (url) {
       for (const [k, v] of Object.entries(storage))
         win.localStorage.setItem(k, v);
@@ -178,11 +179,19 @@ function assertResizer(r, state) {
   assert.strictEqual(r.tabIndex, state === 'handle' ? 0 : -1);
 }
 
-/** Show *html* as the progress of the page's running task. */
+/**
+ * Show *html* as the progress of the page's running task: the task
+ * starts, the reader opens its Task Info line in the chat (the
+ * progress is asked of the daemon only while that line is open) and
+ * the daemon answers the poll.
+ */
 function showTaskUpdate(wv, html) {
   const win = wv.win;
   send(win, {type: 'configData', config: {}, apiKeys: {}});
   send(win, {type: 'status', running: true});
+  send(win, {type: 'setTaskText', text: 'the task'});
+  send(win, {type: 'clear', chat_id: 'chat-1'});
+  click(win, win.document.querySelector('#output > #task-info > .tc-h'));
   const poll = wv.posted.filter(m => m.type === 'getTaskUpdate').pop();
   assert.ok(poll, 'a getTaskUpdate poll must have fired');
   send(win, {
@@ -215,15 +224,18 @@ function startOnChat(win, tabId) {
 }
 
 /**
- * Take the workspace (Apps · Explorer · Source Control) and global
- * (the one under Task Info, Skills · Extensions · Plugins, Connectors
- * · Schedule · Spend) sections out of the stack (the `hidden`
- * attribute, which the page watches to re-apply the layout), leaving
- * only Task Info: the page itself keeps Recommendations hidden while
- * it has no task.
+ * Take the panel's first section (#meta-users), the workspace's (Apps
+ * · Explorer · Source Control) and Connectors · Schedule · Spend out
+ * of the stack (the `hidden` attribute, which the page watches to
+ * re-apply the layout), leaving only Skills · Extensions · Plugins:
+ * the page itself keeps Recommendations hidden until its machine has
+ * answered.
+ * (Skills · Extensions · Plugins is the section left because it is
+ * the same, with its one body, on the released page and on the whole
+ * product, whose #meta-users has three panes.)
  */
 async function hideGlobalSections(win) {
-  for (const id of ['meta-explorer', 'meta-users', 'meta-skills', 'meta-apps'])
+  for (const id of ['meta-users', 'meta-explorer', 'meta-apps'])
     el(win, id).hidden = true;
   await flushMicrotasks();
 }

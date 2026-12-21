@@ -63,8 +63,10 @@
   // The attributes the page hides an element or makes it inert with.
   const HIDERS = ['class', 'style', 'hidden', 'inert'];
 
-  // The two drawings of the button: arrows that part (expand) and a
-  // cross (close); main.css shows the one of the button's state.
+  // The two drawings of the button, two arrows on one diagonal each:
+  // they part (expand) and, turned round, they meet (collapse the
+  // panel that fills the window); main.css shows the one of the
+  // button's state.
   const DRAWING =
     'viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
     'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ' +
@@ -76,7 +78,8 @@
     '<line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>' +
     '<svg class="kiss-expand-shut" ' +
     DRAWING +
-    '><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+    '><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/>' +
+    '<line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
 
   // What is known of an element that has a button: `{button, label,
   // header}`.
@@ -463,8 +466,12 @@
   // one button: it fills the window with the pane on show under the
   // tab strip, so the tabs switch there as they do in the sidebar
   // (`expand` of a pane shows that pane in its sub panel).  The chat
-  // view (the transcript over the composer) has no element of its
-  // own: #app shows it alone while it wears the class (main.css).
+  // view (the transcript over the composer, under the strip of the
+  // sub-agents' tabs) has no element of its own: #app shows it alone
+  // while it wears the class (main.css).  The content pane (the
+  // files, the browser, the terminal and the apps, each in a tab) is
+  // headed by its row of tabs, which it takes along: the tabs switch
+  // and close in the window it fills as they do beside the chat.
   // @@singularity:userchat-note@@
   // What opens in
   // the flow of the page fills the window too: the settings and the
@@ -479,8 +486,13 @@
       header: ':scope > .meta-section-hdr',
       label: sectionName,
     },
-    {selector: '#sidebar', header: '.sidebar-refresh-row', label: 'chats'},
+    {selector: '#sidebar', header: '.sidebar-expand-row', label: 'chats'},
     {selector: '#app', label: 'chat'},
+    {
+      selector: '#content-pane',
+      header: ':scope > #content-tab-bar',
+      label: 'contents',
+    },
     // @@singularity:userchat-view@@
     {selector: '#settings-panel', label: 'settings'},
     {selector: '#tricks-panel', label: 'promptlets'},

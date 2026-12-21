@@ -46,9 +46,15 @@ from pathlib import Path
 from typing import IO, Any
 
 from kiss.agents.seas.git_extract_knowledge.git_knowledge_store import KINDS, Block, KnowledgeStore
+from kiss.agents.sorcar.git_worktree import _guarded
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.processes import _pipe_readable, kill_process_tree, start_process_group
+from kiss.core.processes import (
+    _pipe_readable,
+    child_environ,
+    kill_process_tree,
+    start_process_group,
+)
 from kiss.core.utils import rmtree_force
 
 GIT_TIMEOUT = 3600
@@ -256,15 +262,35 @@ def now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _started_in(repo: Path, args: tuple[str, ...]) -> tuple[list[str], dict[str, str] | None]:
+    """Return the argv and environment that start ``git <args>`` in *repo*.
+
+    The environment is ``None``, this process's, unless the guard has an
+    answer: on a machine with guests, a repository that another user can
+    write names no program git runs here, and no command that reaches the
+    network is run there (:func:`kiss.agents.sorcar.git_worktree._guarded`).
+
+    Raises:
+        PermissionError: For such a command.
+    """
+    argv = ["git", "-C", str(repo), *args]
+    return _guarded(argv, repo, child_environ(), None) or (argv, None)
+
+
 def run_git(repo: Path, *args: str, check: bool = True, stdin: str | None = None) -> str:
     """Run one git command in *repo*, with *stdin* as its input if given, and return its stdout.
 
+    Git is started as every git of the daemon is, guarded where another
+    user of the machine can write *repo* (:func:`_started_in`).
+
     Raises:
-        KnowledgeError: When git fails and *check* is true, or times out.
+        KnowledgeError: When git fails and *check* is true, times out, or is
+            not run where another user of the machine can write.
     """
     try:
+        argv, env = _started_in(repo, args)
         result = subprocess.run(
-            ["git", "-C", str(repo), *args], capture_output=True, text=True, input=stdin,
+            argv, env=env, capture_output=True, text=True, input=stdin,
             errors="backslashreplace", timeout=GIT_TIMEOUT, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -699,8 +725,9 @@ def _git_stream(
         stdin.seek(0)
         try:
             try:
+                argv, env = _started_in(repo, args)
                 start_process_group(
-                    proc, ["git", "-C", str(repo), *args], stdin=stdin,
+                    proc, argv, env=env, stdin=stdin,
                     stdout=subprocess.PIPE, stderr=stderr, bufsize=0,
                 )
             except OSError as exc:

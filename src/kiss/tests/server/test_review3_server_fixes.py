@@ -73,7 +73,7 @@ class TestAtomicGenerationCapture(_Base):
                 release.wait(timeout=30)
             real_broadcast(ack)
 
-        self.server._broadcast_tabs_state = parking_broadcast  # type: ignore[method-assign]
+        self.server._broadcast_tabs_state = parking_broadcast  # type: ignore[assignment]
         try:
             result: list[int] = []
 
@@ -223,7 +223,7 @@ class TestRemovalGenerationWiring(_Base):
                 release.wait(timeout=30)
             real_broadcast(ack)
 
-        self.server._broadcast_tabs_state = parking_broadcast  # type: ignore[method-assign]
+        self.server._broadcast_tabs_state = parking_broadcast  # type: ignore[assignment]
         try:
             closer = threading.Thread(
                 target=self.server._close_tab, args=("t",), daemon=True,

@@ -62,7 +62,9 @@ function historySession(id, taskId, title) {
 
 // jsdom computes no layout, so give the transcript a fake geometry that
 // tracks O.scrollTop: the neighbour occupies content rows [0, 1000) and the
-// tab's own task rows [1000, 2000), with a 500px viewport.
+// tab's own task rows [1000, 2000), with a 500px viewport.  The task panel
+// that opens the neighbour starts 20px under its container's top, as in the
+// app (the container's border and padding, the panel's margin).
 function fakeRegionGeometry(O) {
   Object.defineProperty(O, 'scrollHeight', {value: 2000, configurable: true});
   Object.defineProperty(O, 'clientHeight', {value: 500, configurable: true});
@@ -71,6 +73,12 @@ function fakeRegionGeometry(O) {
   container.getBoundingClientRect = () => ({
     top: 0 - O.scrollTop,
     bottom: 1000 - O.scrollTop,
+    left: 0,
+    right: 400,
+  });
+  container.firstElementChild.getBoundingClientRect = () => ({
+    top: 20 - O.scrollTop,
+    bottom: 60 - O.scrollTop,
     left: 0,
     right: 400,
   });
@@ -148,8 +156,8 @@ function testClickScrollsToSplicedNeighbour() {
   );
   assert.strictEqual(
     O.scrollTop,
-    0,
-    'the transcript must scroll the clicked task region to the top',
+    20,
+    "the transcript must scroll the clicked task's panel to the top",
   );
   assert.strictEqual(
     shownTask(win),
@@ -272,11 +280,14 @@ function testClickRowWithoutTaskIdJustSwitches() {
   console.log('PASS history row without a task id only switches tabs');
 }
 
-// The tab's own task produced no output, so it has no rendered region,
-// while a spliced-in neighbour fills the transcript and the reader has
+// The tab's own task produced no output: its region is its text and
+// its Task Info line, which fill nothing of the screen, while a
+// spliced-in neighbour fills the transcript and the reader has
 // scrolled into it.  Clicking the own task's history row must reclaim
-// the static panel and the status row from the neighbour — without
-// issuing a resumeSession, since the own task is already loaded.
+// the tab's label from the neighbour — without issuing a
+// resumeSession, since the own task is already loaded.  The status row
+// is the own task's all along: the neighbour's figures stand in the
+// neighbour's own Task Info line.
 function testClickOwnTaskWithoutRegionReclaimsPanel() {
   const {win, posted} = makePage();
   sendEmptyWorkDir(win);
@@ -297,7 +308,10 @@ function testClickOwnTaskWithoutRegionReclaimsPanel() {
     direction: 'prev',
     task: 'Task A',
     task_id: '41',
-    events: [{type: 'system_output', text: 'output of task A\n'}],
+    events: [
+      {type: 'usage_info', total_tokens: 999, cost: '0.10'},
+      {type: 'system_output', text: 'output of task A\n'},
+    ],
   });
   const O = win.document.getElementById('output');
   const container = O.querySelector('.adjacent-task[data-task-id="41"]');
@@ -305,8 +319,8 @@ function testClickOwnTaskWithoutRegionReclaimsPanel() {
     container,
     'sanity: the neighbour task must be spliced into the transcript',
   );
-  // The neighbour is the only rendered region: fake its geometry and give
-  // it borrowable metrics, then scroll into it as a real reader would.
+  // The neighbour is the only region with a height: fake its geometry,
+  // then scroll into it as a real reader would.
   Object.defineProperty(O, 'scrollHeight', {value: 1000, configurable: true});
   Object.defineProperty(O, 'clientHeight', {value: 500, configurable: true});
   O.getBoundingClientRect = () => ({top: 0, bottom: 500, left: 0, right: 400});
@@ -316,7 +330,6 @@ function testClickOwnTaskWithoutRegionReclaimsPanel() {
     left: 0,
     right: 400,
   });
-  container.dataset.metricTokens = 'Tokens: 999';
   O.scrollTop = 100;
   O.dispatchEvent(new win.Event('scroll'));
   assert.strictEqual(
@@ -327,8 +340,15 @@ function testClickOwnTaskWithoutRegionReclaimsPanel() {
   const statusTokens = win.document.getElementById('status-tokens');
   assert.strictEqual(
     statusTokens.textContent,
-    'Tokens: 999',
-    'sanity: the status row is lent to the neighbour before the click',
+    '',
+    'the status row stays the own task\u2019s while the reader is on the neighbour',
+  );
+  const info = container.querySelector(':scope > .chat-line.task-info');
+  info.firstElementChild.click();
+  assert.strictEqual(
+    info.querySelector('.meta-item .meta-value').textContent,
+    '999',
+    'the neighbour\u2019s tokens stand in its own Task Info line',
   );
   const resumeBefore = resumeMessages(posted).length;
 
@@ -357,10 +377,10 @@ function testClickOwnTaskWithoutRegionReclaimsPanel() {
   assert.strictEqual(
     statusTokens.textContent,
     '',
-    'the status row must show the own task metrics again after the click',
+    'the status row must show the own task metrics after the click',
   );
   win.close();
-  console.log('PASS history click reclaims the label for a region-less task');
+  console.log('PASS history click reclaims the label for a task without output');
 }
 
 /** Click the history row of task `taskId` of chat-1. */

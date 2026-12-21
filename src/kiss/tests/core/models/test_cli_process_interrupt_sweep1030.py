@@ -446,7 +446,9 @@ def test_a_descendant_outliving_a_launcher_that_exited_is_ended_by_the_turn(
 
 # A child whose grandchild, in its own session, inherits stdout and so
 # keeps the pipe open after the child's group is killed; the marker file
-# names the grandchild once it exists.
+# names the grandchild once it exists.  It is renamed into place: a test
+# stops the child as soon as it sees the marker, and a child killed
+# between creating the file and writing to it would leave it empty.
 _PIPE_HOLDER_CHILD = textwrap.dedent(
     """
     import pathlib, subprocess, sys, time
@@ -454,7 +456,9 @@ _PIPE_HOLDER_CHILD = textwrap.dedent(
         [sys.executable, "-c", "import time; time.sleep(60)"],
         stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     )
-    pathlib.Path(sys.argv[1]).write_text(str(grandchild.pid))
+    written = pathlib.Path(sys.argv[1] + ".tmp")
+    written.write_text(str(grandchild.pid))
+    written.replace(sys.argv[1])
     time.sleep(60)
     """
 )

@@ -23,6 +23,7 @@ from playwright.sync_api import Browser, Page, sync_playwright
 
 from kiss.server import lazy_replay
 from kiss.server.server import _lazy_piece_events, _lazy_replay_images, _replay_image
+from kiss.tests.conftest import turn_compact_mode_off
 from kiss.tests.webapp.test_history_failed_red_cross import _MEDIA_DIR, _build_test_page
 
 _PARAGRAPH = "The quick brown fox jumps over the lazy dog near the bank of the river. " * 3
@@ -83,11 +84,13 @@ _REOPEN_TAB = """([close, ...then]) => new Promise(done => {
 })"""
 # The chat's scroller: whether "New output" and "Loading previous task…" show, how far it
 # is from its bottom and from its top, its width, the height of its last paragraph, and
-# the paragraph at its top (the reader's place).
+# the paragraph at its top (the reader's place).  The paragraphs are the transcript's
+# Markdown without the progress report of the Task Info line, which stands folded after
+# the task's text.
 _CHAT = """() => {
   const out = document.getElementById('output');
   const top = out.getBoundingClientRect().top;
-  const texts = Array.from(out.querySelectorAll('.md-body'));
+  const texts = Array.from(out.querySelectorAll('.md-body:not(#meta-info-content)'));
   const reading = texts.find(el => el.getBoundingClientRect().bottom > top + 1);
   return {pill: !document.querySelector('.new-output-btn').hidden,
           loading: !!document.getElementById('adjacent-loader'),
@@ -111,8 +114,8 @@ _SETTLED = """() => new Promise(done => {
 # Where the reader scrolls to: the top of the third paragraph, just above the bottom, and
 # where the bottom will be without the "Loading…" line of the last panel unfolded.
 _THIRD = (
-    "out.scrollTop + out.querySelectorAll('.md-body')[2].getBoundingClientRect().top"
-    " - out.getBoundingClientRect().top"
+    "out.scrollTop + out.querySelectorAll('.md-body:not(#meta-info-content)')[2]"
+    ".getBoundingClientRect().top - out.getBoundingClientRect().top"
 )
 _NEAR_BOTTOM = "out.scrollHeight - out.clientHeight - 30"
 _LINE_ABOVE_BOTTOM = (
@@ -135,6 +138,7 @@ def _open_page(browser: Browser) -> Page:
         " document.getElementById('kiss-server-loading').style.display = 'none'; }"
     )
     assert page.evaluate("() => window.__iifeError") is None
+    turn_compact_mode_off(page)
     return page
 
 

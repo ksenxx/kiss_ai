@@ -33,6 +33,18 @@
 # checks that it runs before the ~/.ssh copy and the sync, that it removes a stale ~/.kiss/history.db.incoming on the remote, and
 # that a remote without room stops the deploy there (SORCAR_DISK_HEADROOM_GB
 # set to more than any disk holds), while SORCAR_SKIP_DISK_CHECK=1 skips it.
+# Step 1d runs for real: src/kiss/scripts/machine_key_twin.py asks the remote
+# for its host name, its ~/.kiss/keys.host and its machine key, and the stub
+# answers out of the fake remote HOME (the host is this machine, unless a
+# test puts a uname of the remote's into $fix/rbin).  The test sees a remote
+# without keys pass (test 1), a remote on another host that holds this
+# machine's keys stop the deploy until SORCAR_RENEW_KEYS says which of the
+# two is the copy, that word reach the remote install as KEY_ORDER, a
+# remote whose keys.host names it go on with a warning, one whose keys.host
+# names this machine get new keys without a question, one whose keys.host
+# names a host nobody is found to be stop the deploy, and a deploy that
+# cannot look (the registry of this machine is no document) go on with a
+# warning and no word about the keys (test 16).
 # Step 4 runs for real as far as the stubs allow: the ssh stub runs the key
 # probe rsorcar feeds to ``bash -s`` against the fake remote HOME and the scp
 # stub records what it is asked to copy, so the test sees this machine's keys
@@ -103,10 +115,12 @@ EOF
     cp "$REPO_ROOT/scripts/install-remote-prereqs.sh" \
        "$REPO_ROOT/scripts/check-remote-disk-space.sh" \
        "$REPO_ROOT/scripts/count-api-keys.sh" "$dir/scripts/"
-    # Step 1b feeds this one to the remote's ``python3 -`` (twice: the probe
+    # Step 1b feeds the first to the remote's ``python3 -`` (twice: the probe
     # for the database's name, then the rename); the ssh stub runs it against
-    # the fake remote HOME.
-    cp "$REPO_ROOT/src/kiss/scripts/legacy_task_db.py" "$dir/src/kiss/scripts/"
+    # the fake remote HOME.  Step 1d runs the second here, and it asks the
+    # stub about the remote's machine keys.
+    cp "$REPO_ROOT/src/kiss/scripts/legacy_task_db.py" \
+       "$REPO_ROOT/src/kiss/scripts/machine_key_twin.py" "$dir/src/kiss/scripts/"
     local helper
     for helper in scripts/install-github-auth.sh \
                   scripts/install-ssh-identity.sh scripts/move-home-to-disk.sh \
@@ -162,6 +176,7 @@ case "\$cmd" in
     *'printf %s "\$HOME"'*) printf '%s' "$fix/rhome" ;;
     'python3 - "\$HOME/.kiss"'*) HOME="$fix/rhome" bash -c "\$cmd" ;;   # legacy database-name probe and rename (fed legacy_task_db.py)
     'python3 - '*) cat >/dev/null; echo 0 ;;                  # running-task probe
+    *'keys/machine.sig.pub'*) PATH="$fix/rbin:\$PATH" HOME="$fix/rhome" bash -c "\$cmd" ;;   # step 1d's question about the machine keys, run for real
     REMOTE_DIR=*)                               # the remote install (steps 5-7): keep the shipped password as remote_config.py does
         cat >/dev/null
         pw="\$(printf '%s\n' "\$cmd" | sed -n "s/.*PASSWORD='\([^']*\)'.*/\1/p" | head -1)"
@@ -287,6 +302,17 @@ echo "$OUT" | grep -q "Checking whether a task is running" \
     && fail "the deploy probed the remote for running tasks before syncing:
 $OUT"
 pass "rsorcar deploys without installing anything on the local machine"
+
+# Step 1d: a remote without machine keys has none to compare, and says so.
+echo "$OUT" | grep -q "Checking that the machine keys of user@fakehost are its own" \
+    || fail "the machine keys of the remote were not looked at:
+$OUT"
+echo "$OUT" | grep -q "Could not look for the machine keys\|has the same machine keys\|has the machine keys of\|its machine keys are those" \
+    && fail "a remote without machine keys was not passed quietly:
+$OUT"
+grep -q "KEY_ORDER=''" "$WORK/ok/ssh-args.txt" \
+    || fail "the remote install was given a word about the keys that nobody said: $(grep REMOTE_DIR= "$WORK/ok/ssh-args.txt")"
+pass "a remote without machine keys passes the key check, and the remote install is told nothing about keys"
 
 # Step 2, by default: the private key stays home, the agent is forwarded.
 RSSH="$WORK/ok/rhome/.ssh"
@@ -745,6 +771,117 @@ echo "$OUT" | grep -q "Could not read this machine's API keys" \
     || fail "a sealed file without its loader was not taken for a key store:
 $OUT"
 pass "a key store sealed on this machine that cannot be printed stops the deploy before a key file is copied"
+
+# --- Test 16: a remote that holds another machine's keys (step 1d) -----------------
+# The remote is another host (its uname says so) and has this machine's keys:
+# one of the two was made from a copy of the other's disk, and its home does
+# not say which.
+make_env "$WORK/twin"
+populate_checkout "$WORK/twin/checkout" 0 "$WORK/twin"
+mkdir -p "$WORK/twin/home/.kiss/keys" "$WORK/twin/rhome/.kiss/keys" "$WORK/twin/rbin"
+echo 'the public signing key of one machine' > "$WORK/twin/home/.kiss/keys/machine.sig.pub"
+cp "$WORK/twin/home/.kiss/keys/machine.sig.pub" "$WORK/twin/rhome/.kiss/keys/"
+printf '#!/bin/sh\necho clonehost.example.com\n' > "$WORK/twin/rbin/uname"
+chmod +x "$WORK/twin/rbin/uname"
+if OUT=$(run_rsorcar "$WORK/twin" "$WORK/twin/checkout/rsorcar"); then
+    fail "rsorcar deployed to a remote with this machine's keys without being told which is the copy:
+$OUT"
+fi
+echo "$OUT" | grep -q "user@fakehost has the same machine keys as this machine, and nothing on it says whose they are" \
+    || fail "the deploy did not say whose keys the remote has:
+$OUT"
+echo "$OUT" | grep -q "SORCAR_RENEW_KEYS=1 if user@fakehost is the copy" \
+    || fail "the deploy did not say how to go on:
+$OUT"
+grep -q "REMOTE_DIR=" "$WORK/twin/ssh-args.txt" \
+    && fail "the remote install ran although the deploy had stopped"
+[[ ! -e "$WORK/twin/sync-repo-env.txt" ]] || fail "the repository was synced although the deploy had stopped"
+OUT=$(SORCAR_RENEW_KEYS=1 run_rsorcar "$WORK/twin" "$WORK/twin/checkout/rsorcar") \
+    || fail "rsorcar failed with SORCAR_RENEW_KEYS=1:
+$OUT"
+finished || fail "rsorcar did not run to its end with SORCAR_RENEW_KEYS=1:
+$OUT"
+grep -q "KEY_ORDER='renew'" "$WORK/twin/ssh-args.txt" \
+    || fail "the remote install was not told to renew the keys: $(grep REMOTE_DIR= "$WORK/twin/ssh-args.txt")"
+echo "$OUT" | grep -q "Checking that the machine keys" \
+    && fail "the keys were looked for although the deploy was told what to do with them:
+$OUT"
+: > "$WORK/twin/ssh-args.txt"
+OUT=$(SORCAR_RENEW_KEYS=0 run_rsorcar "$WORK/twin" "$WORK/twin/checkout/rsorcar") \
+    || fail "rsorcar failed with SORCAR_RENEW_KEYS=0:
+$OUT"
+grep -q "KEY_ORDER='keep'" "$WORK/twin/ssh-args.txt" \
+    || fail "the remote install was not told to keep the keys: $(grep REMOTE_DIR= "$WORK/twin/ssh-args.txt")"
+if OUT=$(SORCAR_RENEW_KEYS=yes run_rsorcar "$WORK/twin" "$WORK/twin/checkout/rsorcar"); then
+    fail "SORCAR_RENEW_KEYS=yes was accepted"
+fi
+echo "$OUT" | grep -q "SORCAR_RENEW_KEYS must be 1" || fail "no clear error for SORCAR_RENEW_KEYS=yes:
+$OUT"
+pass "a remote on another host with this machine's keys stops the deploy until SORCAR_RENEW_KEYS says which is the copy"
+# A home that names its own host has said it: the remote keeps its keys.
+echo clonehost > "$WORK/twin/rhome/.kiss/keys.host"
+: > "$WORK/twin/ssh-args.txt"
+OUT=$(run_rsorcar "$WORK/twin" "$WORK/twin/checkout/rsorcar") \
+    || fail "rsorcar failed against a remote whose keys.host names it:
+$OUT"
+finished || fail "rsorcar did not run to its end against a remote whose keys.host names it:
+$OUT"
+echo "$OUT" | grep -q "this machine has the machine keys of user@fakehost, which are its own (~/.kiss/keys.host there says so): this machine holds a copy" \
+    || fail "the machine that shares the remote's keys was not named:
+$OUT"
+grep -q "KEY_ORDER=''" "$WORK/twin/ssh-args.txt" \
+    || fail "the remote install was given a word about the keys that nobody said: $(grep REMOTE_DIR= "$WORK/twin/ssh-args.txt")"
+pass "a remote whose keys.host names it keeps its keys: the deploy goes on and names the machine that shares them"
+# A home that names this machine, which holds the keys, has said it as well:
+# the remote is the copy, and gets new keys without a question.
+python3 -c 'import socket; print(socket.gethostname())' > "$WORK/twin/rhome/.kiss/keys.host"
+: > "$WORK/twin/ssh-args.txt"
+OUT=$(run_rsorcar "$WORK/twin" "$WORK/twin/checkout/rsorcar") \
+    || fail "rsorcar failed against a remote whose keys.host names this machine:
+$OUT"
+finished || fail "rsorcar did not run to its end against a remote whose keys.host names this machine:
+$OUT"
+echo "$OUT" | grep -q "this machine is that host and holds them: user@fakehost holds a copy and gets keys of its own" \
+    || fail "the deploy did not say that the remote holds a copy of this machine's keys:
+$OUT"
+grep -q "KEY_ORDER='renew'" "$WORK/twin/ssh-args.txt" \
+    || fail "the remote install was not told to renew the keys of a proven copy: $(grep REMOTE_DIR= "$WORK/twin/ssh-args.txt")"
+pass "a remote whose keys.host names this machine, which holds the same keys, is a copy: the deploy gives it new keys unasked"
+# A home that names a host nobody is found to be: a copy of that host's
+# disk, or that host under a new name.  The deploy stops and asks.
+echo elsewhere > "$WORK/twin/rhome/.kiss/keys.host"
+: > "$WORK/twin/ssh-args.txt"
+if OUT=$(run_rsorcar "$WORK/twin" "$WORK/twin/checkout/rsorcar"); then
+    fail "rsorcar deployed to a remote whose keys.host names a host that was not found, without asking:
+$OUT"
+fi
+echo "$OUT" | grep -q "user@fakehost is the host clonehost, and its machine keys are those of the host elsewhere" \
+    || fail "the deploy did not say whose keys the remote's home names:
+$OUT"
+echo "$OUT" | grep -q "SORCAR_RENEW_KEYS=0 if it is that host under a new name" \
+    || fail "the deploy did not say how to go on:
+$OUT"
+grep -q "REMOTE_DIR=" "$WORK/twin/ssh-args.txt" \
+    && fail "the remote install ran although the deploy had stopped"
+pass "a remote whose keys.host names a host that was not found with the keys stops the deploy until SORCAR_RENEW_KEYS says what it is"
+# Not being able to look is a warning: the registry of this machine is no
+# document, and the deploy goes on without a word about the keys.
+echo 'not a document' > "$WORK/twin/home/.kiss/machines.json"
+: > "$WORK/twin/ssh-args.txt"
+OUT=$(run_rsorcar "$WORK/twin" "$WORK/twin/checkout/rsorcar") \
+    || fail "rsorcar failed although it only could not look for the remote's keys:
+$OUT"
+finished || fail "rsorcar did not run to its end after it could not look for the remote's keys:
+$OUT"
+echo "$OUT" | grep -q "The machine keys of user@fakehost could not be compared: " \
+    || fail "the reason the keys could not be compared was not shown:
+$OUT"
+echo "$OUT" | grep -q "Could not look for the machine keys of user@fakehost on other machines (see above); continuing." \
+    || fail "no warning that the remote's keys were not looked for:
+$OUT"
+grep -q "KEY_ORDER=''" "$WORK/twin/ssh-args.txt" \
+    || fail "the remote install was given a word about the keys that nobody said: $(grep REMOTE_DIR= "$WORK/twin/ssh-args.txt")"
+pass "a deploy that cannot look for the remote's keys on other machines says so and goes on, with no word about the keys"
 
 echo
 echo "ALL TESTS PASSED"

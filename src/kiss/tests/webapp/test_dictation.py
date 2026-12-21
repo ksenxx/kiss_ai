@@ -57,11 +57,11 @@ from kiss.tests.webapp.test_workspace_sections import _open_page
 
 # A statement: handed a request or a question, the reader may answer it
 # instead of reading it aloud.  The transcriber may mishear one word of
-# a synthetic voice, so two of the three English words are asked for.
+# a synthetic voice, so two of the three Spanish words are asked for.
 SPANISH = "Mañana voy a comprar pan y leche."
-ENGLISH_WORDS = ("tomorrow", "bread", "milk")
-DRAFT = "Translate: [END]"
-CURSOR = len("Translate: ")
+SPANISH_WORDS = ("mañana", "comprar", "leche")
+DRAFT = "Shopping: [END]"
+CURSOR = len("Shopping: ")
 
 # The colour of the mic's icon, and the colour that the palette's token
 # (`--error`, `--red`, ...) stands for where the mic is.
@@ -152,7 +152,10 @@ def chromium():
 @pytest.fixture
 def speech_api(monkeypatch):
     """A stand-in for the transcription API, which the daemon's requests go to."""
-    api = SpeechApi(heard={"text": _HEARD, "languages": [{"code": "en"}]}, words=_WORDS)
+    api = SpeechApi(
+        heard={"text": _HEARD, "languages": [{"code": "en"}]}, written=f"en\n{_HEARD}",
+        words=_WORDS,
+    )
     monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{api.port}/v1")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-kiss-dictation-test")
     yield api
@@ -297,8 +300,8 @@ def test_the_mic_turned_off_in_mid_sentence_types_what_it_heard(
         assert request["dictation"] is True and "wakePrefixed" not in request
         heard_seconds = len(base64.b64decode(request["audio"])) / (2 * SAMPLE_RATE)
         assert 0.5 < heard_seconds < 15, "cut at the click, not at the tone's end"
-        assert len(speech_api.transcriptions) == 1, "one request to the transcription API"
-        assert not speech_api.chats, "and none for a translation"
+        assert len(speech_api.transcriptions) == 1, "gpt-transcribe is asked once for speech"
+        assert len(speech_api.chats) == 1, "and the audio model once for the words"
     finally:
         browser.close()
 
@@ -452,7 +455,7 @@ def test_words_are_shown_while_they_are_spoken_and_typed_when_a_pause_ends_them(
         assert b"".join(base64.b64decode(f["audio"]) for f in pieces) == utterance
         (asked,) = speech_api.transcriptions
         assert asked["pcm"] == trim_trailing_silence(utterance)
-        assert not speech_api.chats, "English needs no translation"
+        assert len(speech_api.chats) == 1, "the audio model wrote the words once, in the pause"
         (session,) = speech_api.sessions
         assert session["closed"].wait(10), "the words' session ends with the utterance"
         assert len(session["audio"]) > 0
@@ -462,13 +465,13 @@ def test_words_are_shown_while_they_are_spoken_and_typed_when_a_pause_ends_them(
 
 @pytest.mark.live_api
 @requires_openai_api_key
-def test_spoken_spanish_is_typed_in_english_at_the_cursor(chromium, harness, tmp_path):
+def test_spoken_spanish_is_typed_in_spanish_at_the_cursor(chromium, harness, tmp_path):
     """Someone turns the mic on and says a Spanish sentence.
 
     No wake word is said.  The pause after the sentence ends it; the mic
     is amber while the transcript is on its way.  The sentence then
-    stands in English where the cursor was, with the text around it
-    kept, and is not sent.
+    stands where the cursor was as it was said, in Spanish, with the
+    text around it kept, and is not sent.
     """
     speech, rate = _read_aloud(SPANISH)
     spoken_seconds = len(speech) / (2 * rate)
@@ -493,13 +496,13 @@ def test_spoken_spanish_is_typed_in_english_at_the_cursor(chromium, harness, tmp
         typed = page.input_value("#task-input")
         rest = " " + DRAFT[CURSOR:]
         assert typed.startswith(DRAFT[:CURSOR]) and typed.endswith(rest), typed
-        english = typed[CURSOR : len(typed) - len(rest)]
-        found = [word for word in ENGLISH_WORDS if re.search(rf"\b{word}\b", english, re.I)]
-        assert len(found) >= 2, english
-        assert not re.search(r"mañana|comprar|leche", english, re.I), english
+        said = typed[CURSOR : len(typed) - len(rest)]
+        found = [word for word in SPANISH_WORDS if re.search(rf"\b{word}\b", said, re.I)]
+        assert len(found) >= 2, said
+        assert not re.search(r"tomorrow|bread|milk", said, re.I), said
         assert page.evaluate(
             "document.getElementById('task-input').selectionStart",
-        ) == CURSOR + len(english), "the cursor follows what was typed"
+        ) == CURSOR + len(said), "the cursor follows what was typed"
 
         # One utterance went to the daemon: the sentence, from its first
         # sound to the pause that ended it.

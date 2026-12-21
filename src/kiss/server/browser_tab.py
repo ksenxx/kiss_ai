@@ -2039,7 +2039,7 @@ class BrowserTabService:
             await self._end_mirror(mirror)
 
     def _on_mirror_detached(self, mirror: MirroredTab, reason: str) -> None:
-        """*mirror*'s session has ended on its own: its tab is gone, so the Browser tab closes."""
+        """*mirror*'s session has ended for good, or found its tab gone: the Browser tab closes."""
         if self._mirror_of(mirror.tab_id) is mirror:
             logger.info("browser tab: %s: %s", mirror.tab_id, reason)
             self._end_mirror(mirror)

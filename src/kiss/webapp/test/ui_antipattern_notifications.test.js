@@ -7,7 +7,9 @@
 // error notifications never dismiss themselves (the close button still
 // works), a textless Explorer / Git failure names the action and its
 // target, and a dropped server connection reports the in-flight
-// Explorer / Git action it discarded.
+// Explorer / Git action it discarded.  The questions that lead to those
+// actions (Delete?, a branch name) are asked in place, in the row or
+// under the commit they are about; the notification area only announces.
 'use strict';
 
 const assert = require('assert');
@@ -23,6 +25,37 @@ const FILE_ENTRIES = [
 
 function messageOf(t) {
   return t.querySelector('.kiss-notification-message').textContent;
+}
+
+/** The question *id*, which must be asked inside the Explorer row *row*. */
+function questionInRow(win, id, row) {
+  const asked = h.question(win, id);
+  assert.ok(asked, 'the question ' + id + ' is asked');
+  assert.strictEqual(asked.parentNode, row, id + ' is in the row of its entry');
+  assert.strictEqual(h.toast(win, id), null, id + ' is not a notification');
+  return asked;
+}
+
+/** The question *id*, which must be asked right under the commit *row*. */
+function questionUnderCommit(win, id, row) {
+  const asked = h.question(win, id);
+  assert.ok(asked, 'the question ' + id + ' is asked');
+  assert.strictEqual(
+    asked.previousElementSibling,
+    row,
+    id + ' is under its commit',
+  );
+  assert.strictEqual(h.toast(win, id), null, id + ' is not a notification');
+  return asked;
+}
+
+/** Press Delete on the question asked in the row of foo.py. */
+function confirmDeleteOfFoo(win) {
+  const row = h.explorerRow(win, h.WD + '/foo.py');
+  h.click(
+    win,
+    h.questionButton(questionInRow(win, 'fs-delete', row), 'Delete'),
+  );
 }
 
 async function main() {
@@ -103,13 +136,19 @@ async function main() {
     const {win, posted} = h.makePage();
     h.openExplorer(win, posted, FILE_ENTRIES);
     h.runMenuItem(win, h.explorerRow(win, h.WD + '/foo.py'), 'Delete');
-    h.click(win, h.toastButton(h.toast(win, 'fs-delete'), 'Delete'));
+    confirmDeleteOfFoo(win);
     const req = h.ofType(posted, 'fsAction')[0];
     h.send(win, {type: 'fsResult', token: req.token, error: true});
     const t = h.toast(win, 'sidebar-action-error');
     assert.ok(t, 'the failure is reported');
     assert.strictEqual(messageOf(t), "Could not delete 'foo.py'.");
     assert.strictEqual(t.getAttribute('data-notification-sticky'), 'true');
+    assert.strictEqual(
+      t.querySelectorAll('button:not(.kiss-notification-close)').length,
+      0,
+      'the notice announces: its only button closes it',
+    );
+    assert.strictEqual(h.all(win, '.inline-question').length, 0);
     win.close();
   });
 
@@ -117,7 +156,7 @@ async function main() {
     const {win, posted} = h.makePage();
     h.openExplorer(win, posted, FILE_ENTRIES);
     h.runMenuItem(win, h.explorerRow(win, h.WD + '/foo.py'), 'Delete');
-    h.click(win, h.toastButton(h.toast(win, 'fs-delete'), 'Delete'));
+    confirmDeleteOfFoo(win);
     const req = h.ofType(posted, 'fsAction')[0];
     h.send(win, {
       type: 'fsResult',
@@ -134,8 +173,9 @@ async function main() {
   await test('a blank Find in Folder failure names the folder searched', () => {
     const {win, posted} = h.makePage();
     h.openExplorer(win, posted, FILE_ENTRIES);
-    h.runMenuItem(win, h.explorerRow(win, h.WD + '/src'), 'Find in Folder...');
-    const input = h.toastInput(h.toast(win, 'find-in-folder'));
+    const src = h.explorerRow(win, h.WD + '/src');
+    h.runMenuItem(win, src, 'Find in Folder...');
+    const input = h.questionInput(questionInRow(win, 'find-in-folder', src));
     input.value = 'needle';
     h.key(win, input, 'Enter');
     const req = h.ofType(posted, 'fsAction')[0];
@@ -151,9 +191,9 @@ async function main() {
     const {win, posted} = h.makePage();
     const row = h.openScm(win, posted);
     h.runMenuItem(win, row, 'Create Branch...');
-    const t = h.toast(win, 'git-create-branch');
-    h.toastInput(t).value = 'feat';
-    h.key(win, h.toastInput(t), 'Enter');
+    const t = questionUnderCommit(win, 'git-create-branch', row);
+    h.questionInput(t).value = 'feat';
+    h.key(win, h.questionInput(t), 'Enter');
     const req = h.ofType(posted, 'gitAction')[0];
     h.send(win, {
       type: 'gitActionResult',
@@ -172,8 +212,8 @@ async function main() {
     const {win, posted} = h.makePage();
     const row = h.openScm(win, posted);
     h.runMenuItem(win, row, 'Compare with...');
-    const t = h.toast(win, 'git-compare-with');
-    h.click(win, h.toastButton(t, 'Compare'));
+    const t = questionUnderCommit(win, 'git-compare-with', row);
+    h.click(win, h.questionButton(t, 'Compare'));
     const req = h.ofType(posted, 'gitShow')[0];
     h.send(win, {type: 'gitShow', token: req.token, error: true});
     assert.strictEqual(
@@ -187,7 +227,7 @@ async function main() {
     const {win, posted} = h.makePage();
     h.openExplorer(win, posted, FILE_ENTRIES);
     h.runMenuItem(win, h.explorerRow(win, h.WD + '/foo.py'), 'Delete');
-    h.click(win, h.toastButton(h.toast(win, 'fs-delete'), 'Delete'));
+    confirmDeleteOfFoo(win);
     assert.strictEqual(h.ofType(posted, 'fsAction').length, 1, 'in flight');
     h.send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
     const t = h.toast(win, 'sidebar-action-error');

@@ -46,37 +46,37 @@ VAR_DECL = re.compile(r"(--theme-[\w-]+):\s*([^;]+);")
 # syntax hues (keyword, function / type, number, string, comment) and
 # the diff green and red.
 DARK_TOKEN_COLOURS = {
-    "#f0efec", "#ff8d77", "#c8a6ff", "#e3c07b", "#e5b07e", "#8b8b81",
+    "#e7edf3", "#6cb6ff", "#a9b8ff", "#7ee2c8", "#5fd4e6", "#7d8a99",
     "#4cc38a", "#ff5a5a",
 }
 LIGHT_TOKEN_COLOURS = {
-    "#0b0b0b", "#c2452d", "#6f42c1", "#9a6700", "#9c4a21", "#6e7781",
+    "#0b0f14", "#1d5fc4", "#5b4fc4", "#0f766e", "#0b7285", "#5d6977",
     "#2d8a4e", "#e5484d",
 }
 # highlight.js scope class -> the colour of the matching syntax role.
 DARK_SCOPE_COLOURS = {
-    ".hljs-keyword": "#ff8d77",          # keyword
-    ".hljs-title.function_": "#c8a6ff",  # function name
-    ".hljs-title.class_": "#c8a6ff",     # type name
-    ".hljs-variable": "#f0efec",         # variable: body colour
-    ".hljs-attr": "#f0efec",             # attribute name: body colour
-    ".hljs-number": "#e3c07b",           # number
-    ".hljs-string": "#e5b07e",           # string
-    ".hljs-regexp": "#e5b07e",           # regular expression
-    ".hljs-comment": "#8b8b81",          # comment
+    ".hljs-keyword": "#6cb6ff",          # keyword
+    ".hljs-title.function_": "#a9b8ff",  # function name
+    ".hljs-title.class_": "#a9b8ff",     # type name
+    ".hljs-variable": "#e7edf3",         # variable: body colour
+    ".hljs-attr": "#e7edf3",             # attribute name: body colour
+    ".hljs-number": "#7ee2c8",           # number
+    ".hljs-string": "#5fd4e6",           # string
+    ".hljs-regexp": "#5fd4e6",           # regular expression
+    ".hljs-comment": "#7d8a99",          # comment
     ".hljs-addition": "#4cc38a",         # inserted line
     ".hljs-deletion": "#ff5a5a",         # deleted line
 }
 LIGHT_SCOPE_COLOURS = {
-    ".hljs-keyword": "#c2452d",
-    ".hljs-title.function_": "#6f42c1",
-    ".hljs-title.class_": "#6f42c1",
-    ".hljs-variable": "#0b0b0b",
-    ".hljs-attr": "#0b0b0b",
-    ".hljs-number": "#9a6700",
-    ".hljs-string": "#9c4a21",
-    ".hljs-regexp": "#9c4a21",
-    ".hljs-comment": "#6e7781",
+    ".hljs-keyword": "#1d5fc4",
+    ".hljs-title.function_": "#5b4fc4",
+    ".hljs-title.class_": "#5b4fc4",
+    ".hljs-variable": "#0b0f14",
+    ".hljs-attr": "#0b0f14",
+    ".hljs-number": "#0f766e",
+    ".hljs-string": "#0b7285",
+    ".hljs-regexp": "#0b7285",
+    ".hljs-comment": "#5d6977",
     ".hljs-addition": "#2d8a4e",
     ".hljs-deletion": "#e5484d",
 }
@@ -194,10 +194,10 @@ def test_remote_page_inlines_fonts_and_both_palettes() -> None:
     root_pos = page.index(":root {")
     light_pos = page.index("body.remote-chat.light-theme {")
     assert root_pos < light_pos, "the light block must follow :root to win"
-    assert page.count("--theme-editor-background: #0b0b0b;") == 1
+    assert page.count("--theme-editor-background: #0b0f14;") == 1
     # The light palette paints an off-white canvas and its
     # full-contrast variant a white one; each block is inlined once.
-    assert page.count("--theme-editor-background: #fafafa;") == 1
+    assert page.count("--theme-editor-background: #f8fafc;") == 1
     assert page.count("--theme-editor-background: #ffffff;") == 1
     assert page.count("body.remote-chat.light-theme {") == 1
     assert page.count("body.remote-chat.light-theme.high-contrast {") == 1
@@ -253,8 +253,8 @@ def test_highlight_sheets_map_scopes_to_the_syntax_hues(
 
 def test_share_page_inlines_both_highlight_sheets() -> None:
     page = _build_share_page("t", "<div></div>")
-    assert ".hljs { color: #f0efec; }" in page
-    assert ".hljs { color: #0b0b0b; }" in page
+    assert ".hljs { color: #e7edf3; }" in page
+    assert ".hljs { color: #0b0f14; }" in page
     assert "highlight-github" not in page
 
 
@@ -358,20 +358,20 @@ def test_live_remote_page_uses_theme_colours_and_fonts(tmp_path: Path) -> None:
                 # independently: wait for every one of them before probing.
                 page.wait_for_function(
                     "() => getComputedStyle(document.getElementById('probe-pre'))"
-                    ".backgroundColor === 'rgb(244, 244, 242)' && "
+                    ".backgroundColor === 'rgb(237, 242, 247)' && "
                     "getComputedStyle(document.querySelector('#probe-code .hljs-keyword'))"
-                    ".color === 'rgb(194, 69, 45)' && " + _SETTLED_JS,
+                    ".color === 'rgb(29, 95, 196)' && " + _SETTLED_JS,
                     timeout=10000,
                 )
                 light = page.evaluate(_PROBE_JS)
                 page.evaluate("() => document.getElementById('theme-btn').click()")
                 page.wait_for_function(
                     "() => getComputedStyle(document.getElementById('probe-pre'))"
-                    ".backgroundColor === 'rgb(21, 21, 21)' && "
+                    ".backgroundColor === 'rgb(18, 24, 32)' && "
                     "getComputedStyle(document.getElementById('send-btn'))"
-                    ".backgroundColor === 'rgb(239, 239, 239)' && "
+                    ".backgroundColor === 'rgb(77, 159, 255)' && "
                     "getComputedStyle(document.querySelector('#probe-code .hljs-keyword'))"
-                    ".color === 'rgb(255, 141, 119)' && " + _SETTLED_JS,
+                    ".color === 'rgb(108, 182, 255)' && " + _SETTLED_JS,
                     timeout=10000,
                 )
                 dark = page.evaluate(_PROBE_JS)
@@ -379,9 +379,9 @@ def test_live_remote_page_uses_theme_colours_and_fonts(tmp_path: Path) -> None:
                 page.wait_for_function(
                     "() => document.body.classList.contains('light-theme') && "
                     "getComputedStyle(document.getElementById('send-btn'))"
-                    ".backgroundColor === 'rgb(25, 25, 25)' && "
+                    ".backgroundColor === 'rgb(31, 111, 229)' && "
                     "getComputedStyle(document.querySelector('#probe-code .hljs-keyword'))"
-                    ".color === 'rgb(194, 69, 45)' && " + _SETTLED_JS,
+                    ".color === 'rgb(29, 95, 196)' && " + _SETTLED_JS,
                     timeout=10000,
                 )
                 back = page.evaluate(_PROBE_JS)
@@ -392,38 +392,38 @@ def test_live_remote_page_uses_theme_colours_and_fonts(tmp_path: Path) -> None:
         thread.join(timeout=30)
     assert not thread.is_alive(), "RemoteAccessServer failed to stop"
 
-    # The dark palette: editor.background #0b0b0b, editor.foreground
-    # #f0efec, editorGroupHeader.tabsBackground #0b0b0b, input.background
-    # #1f1f1f, button.background #efefef with button.foreground #0b0b0b,
-    # sideBar.background #151515, textLink.foreground #4d9fff, keyword
-    # token #ff8d77, textCodeBlock.background #151515.
+    # The dark palette: editor.background #0b0f14, editor.foreground
+    # #e7edf3, editorGroupHeader.tabsBackground #0b0f14, input.background
+    # #1a212b, button.background #4d9fff with button.foreground #0b0f14,
+    # sideBar.background #121820, textLink.foreground #4d9fff, keyword
+    # token #6cb6ff, textCodeBlock.background #121820.
     assert dark["light"] is False, dark
-    assert dark["bodyBg"] == "rgb(11, 11, 11)", dark
-    assert dark["bodyFg"] == "rgb(240, 239, 236)", dark
-    assert dark["tabBar"] == "rgb(11, 11, 11)", dark
-    assert dark["composer"] == "rgb(31, 31, 31)", dark
-    assert dark["send"] == "rgb(239, 239, 239)", dark
-    assert dark["sendFg"] == "rgb(11, 11, 11)", dark
-    assert dark["sidebar"] == "rgb(21, 21, 21)", dark
+    assert dark["bodyBg"] == "rgb(11, 15, 20)", dark
+    assert dark["bodyFg"] == "rgb(231, 237, 243)", dark
+    assert dark["tabBar"] == "rgb(11, 15, 20)", dark
+    assert dark["composer"] == "rgb(26, 33, 43)", dark
+    assert dark["send"] == "rgb(77, 159, 255)", dark
+    assert dark["sendFg"] == "rgb(11, 15, 20)", dark
+    assert dark["sidebar"] == "rgb(18, 24, 32)", dark
     assert dark["link"] == "rgb(77, 159, 255)", dark
-    assert dark["keyword"] == "rgb(255, 141, 119)", dark
-    assert dark["preBg"] == "rgb(21, 21, 21)", dark
+    assert dark["keyword"] == "rgb(108, 182, 255)", dark
+    assert dark["preBg"] == "rgb(18, 24, 32)", dark
     assert "highlight-dark.css?v=" in dark["hljsHref"], dark
 
-    # The light palette: #fafafa / #0b0b0b, tabs #fafafa, input #ffffff,
-    # button #191919 with #ffffff, sideBar #f5f5f3, link #1f6fe5,
-    # keyword #c2452d, code block #f4f4f2.
+    # The light palette: #f8fafc / #0b0f14, tabs #f8fafc, input #ffffff,
+    # button #1f6fe5 with #ffffff, sideBar #f1f5f9, link #1f6fe5,
+    # keyword #1d5fc4, code block #edf2f7.
     assert light["light"] is True, light
-    assert light["bodyBg"] == "rgb(250, 250, 250)", light
-    assert light["bodyFg"] == "rgb(11, 11, 11)", light
-    assert light["tabBar"] == "rgb(250, 250, 250)", light
+    assert light["bodyBg"] == "rgb(248, 250, 252)", light
+    assert light["bodyFg"] == "rgb(11, 15, 20)", light
+    assert light["tabBar"] == "rgb(248, 250, 252)", light
     assert light["composer"] == "rgb(255, 255, 255)", light
-    assert light["send"] == "rgb(25, 25, 25)", light
+    assert light["send"] == "rgb(31, 111, 229)", light
     assert light["sendFg"] == "rgb(255, 255, 255)", light
-    assert light["sidebar"] == "rgb(245, 245, 243)", light
+    assert light["sidebar"] == "rgb(241, 245, 249)", light
     assert light["link"] == "rgb(31, 111, 229)", light
-    assert light["keyword"] == "rgb(194, 69, 45)", light
-    assert light["preBg"] == "rgb(244, 244, 242)", light
+    assert light["keyword"] == "rgb(29, 95, 196)", light
+    assert light["preBg"] == "rgb(237, 242, 247)", light
     assert "highlight-light.css?v=" in light["hljsHref"], light
 
     # The Markdown <pre> paints the code block's surface; the highlighted

@@ -2,29 +2,35 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end geometry tests for the task-info panel's sections.
+"""End-to-end geometry tests for the side panel's sections and for the
+Task Info line of the chat.
 
-The right-hand task-info panel stacks SECTIONS (``.meta-section`` in
-``chat.html``, the ``metasections`` block of ``main.js``): Task Info,
-whose body shows the running task's progress (its task update) over
-the list of the task's properties, and the sections after it.  Each
-one is collapsible from its header chevron, scrolls inside its share
-of the panel, and the separator between two of them
-(``.meta-section-resizer``) drags the boundary.
+The right-hand side panel stacks SECTIONS (``.meta-section`` in
+``chat.html``, the ``metasections`` block of ``main.js``): Machines
+and the sections after it.  Each one is collapsible from its header
+chevron, scrolls inside its share of the panel, and the separator
+between two of them (``.meta-section-resizer``) drags the boundary.
+Task Info is no section of the panel: it is a line of the chat, after
+the task's text, whose body shows the running task's progress (its
+task update) over the list of the task's properties.
 These checks need a layout engine, so they run the released remote
 webapp page (``_build_html()`` as a release runs it, plus the released
 media assets) in headless Chromium and measure:
 
-* the task's progress is the first thing in the Task Info body, the
-  list right under it, and the body scrolls the two as one; its
-  refresh button sits in the section's header; all of it goes when
-  the task ends;
-* two expanded sections (Task Info and a panel added the way
+* the task's progress is the first thing in the body of the open Task
+  Info line, the list right under it, and the chat scrolls the two
+  with the rest of the transcript; its refresh button stands at the
+  progress's top right corner; the progress goes when the task ends
+  and the line stays; a task that starts leaves the panel as it is;
+* two expanded sections (Machines and a panel added the way
   chat.html documents it) share the panel equally, whatever their
-  content; the last body reaches the bottom of the panel and scrolls;
+  content; the last body reaches the strip that ends the panel (its
+  buttons reload the app and set its appearance and text size) and
+  scrolls;
 * on every surface (remote desktop and mobile drawer) all expanded
-  bodies are equally tall, and a drag leaves the bodies above the moved
-  boundary alone;
+  bodies are equally tall, the strip is the panel's last item, right
+  under the last section and down to the panel's bottom edge, and a
+  drag leaves the bodies above the moved boundary alone;
 * the Spend section's heatmap fills the panel's width with 11px week
   columns, pinned to the latest week, scrolls back to the oldest day
   with its pager, shades the cells by cost and shows a tooltip above
@@ -33,16 +39,18 @@ media assets) in headless Chromium and measure:
   below by the same amount, the height persists across a reload, and a
   double-click restores the equal share; the arrow keys resize too;
 * collapsing a section hides its body (the header stays) and the
-  remaining expanded section fills the panel; collapsing both leaves
-  two headers and no separator handle;
+  remaining expanded section fills the panel down to the strip;
+  collapsing both leaves two headers and no separator handle;
 * on a short window both headers stay visible and the bodies scroll;
 * the mobile drawer shows the same sections, its close button clear of
-  the first header and of the refresh button in it.
+  the first header; the task's refresh button, which that header once
+  held, takes the tap in the chat's Task Info line.
 
 No mocks, patches or fakes: a real HTTP server serves the real assets
 to a real browser.  The page's outgoing ``postMessage`` calls are
 recorded (the same observation the jsdom suites make) so the test can
-answer the ``getTaskUpdate`` poll with the token the page chose.
+answer the ``getTaskUpdate`` poll, which the open Task Info line of a
+running task starts, with the token the page chose.
 """
 
 from __future__ import annotations
@@ -79,7 +87,7 @@ from kiss.tests.conftest import (
 # beats the inline re-hiding (see test_remote_desktop_layout.py).
 # The rule names the display the stylesheet gives #app: a column,
 # and on the desktop page the grid of panes (remote-codex.css), in
-# which the task-info panel is a column of its own.
+# which the side panel is a column of its own.
 _PREPARE_JS = """
 () => {
   const style = document.createElement('style');
@@ -128,10 +136,20 @@ window.addEventListener('message', ev => {
 }, true);
 """
 
-# A report long enough to overflow any panel used below.
+# A report long enough to overflow any window used below.
 _LONG_REPORT = "".join(
     f"<p>Step {i}: read the data, ran the baseline and recorded the metrics.</p>" for i in range(80)
 )
+
+# The machines this daemon lists: this one and so many registered ones
+# that their rows overflow any panel used below.
+_MANY_MACHINES: dict[str, object] = {
+    "type": "machines", "checkedAt": 1,
+    "machines": [{"name": "this-machine", "local": True, "status": "reachable"}] + [
+        {"name": f"build-{i}", "address": f"ksen@build-{i}.example", "status": "reachable"}
+        for i in range(40)
+    ],
+}
 
 
 def _extra_section(name: str) -> str:
@@ -151,24 +169,62 @@ def _extra_section(name: str) -> str:
     )
 
 
+# Where the strip along the side panel's bottom (#meta-footer: the
+# button that reloads the app, the appearance and text size buttons)
+# stands: `last` says whether it is the last item of the panel's
+# column, `over` how far under the lowest of the items before it its
+# top edge is, and `under` how far over the panel's bottom edge its
+# bottom edge.  The items before it are the sections' headers, bodies
+# and separators: a section is `display: contents`, and so is the
+# pane of a tabbed one.
+_STRIP_PLACE_JS = """function stripPlace() {
+  const bottom = item => {
+    if (getComputedStyle(item).display === 'contents')
+      return Math.max(-Infinity, ...Array.from(item.children, bottom));
+    const box = item.getBoundingClientRect();
+    return box.width || box.height ? box.bottom : -Infinity;
+  };
+  const panel = document.getElementById('meta-panel');
+  const strip = document.getElementById('meta-footer');
+  const box = strip.getBoundingClientRect();
+  const before = Array.from(panel.children).filter(item => item !== strip);
+  return {
+    last: panel.lastElementChild === strip,
+    over: box.top - Math.max(...before.map(bottom)),
+    under: panel.getBoundingClientRect().bottom - box.bottom,
+  };
+}"""
+
+# The body on show of the side panel's first section (the one with the
+# id ``meta-users``): its one body where the section has no tabs, the
+# body of the picked tab where it has, and the first of its bodies
+# while the section is folded and none shows.
+_FIRST_BODY_JS = """function firstBody() {
+  const bodies = Array.from(document.querySelectorAll('#meta-users .meta-section-body'));
+  return bodies.find(body => body.getClientRects().length > 0) || bodies[0];
+}"""
+
+
 _GEOMETRY_JS = """
 () => {
+  FIRST_BODY
   const rect = id => document.getElementById(id).getBoundingClientRect();
   const shown = el => el.getClientRects().length > 0;
   const panel = document.getElementById('meta-panel');
   const pr = panel.getBoundingClientRect();
-  // The Task Info body and the body of the Extra panel after it (a
-  // page without that panel measures none).
-  const info = document.getElementById('meta-section-info-body');
+  // The body of Machines, the first section of the stack, and the
+  // body of the Extra panel after it (a page without that panel
+  // measures none).
+  const machines = firstBody();
   const extra = document.getElementById('meta-extra-body');
   const extraRect = extra ? extra.getBoundingClientRect() : {height: 0, bottom: 0};
-  // Task Info and the added panels only: the workspace (Apps ·
-  // Explorer · Source Control) and global (Machines, Skills ·
+  // Machines and the added panels only: the workspace (Apps ·
+  // Explorer · Source Control) and the other global (Skills ·
   // Extensions · Plugins, Connectors · Schedule · Spend,
   // Recommendations) sections (hidden by _open_page unless asked
   // for) are measured separately.
   const isGlobal = el =>
-    el && ['meta-explorer', 'meta-users', 'meta-skills', 'meta-apps',
+    el && ['meta-explorer', 'meta-skills', 'meta-apps',
            'meta-recommendations'].includes(el.id);
   const resizers = Array.from(
     document.querySelectorAll('#meta-panel > .meta-section-resizer'))
@@ -179,11 +235,11 @@ _GEOMETRY_JS = """
     // The sections end where the strip along the panel's bottom begins.
     sectionsBottom: rect('meta-footer').top,
     panelTop: pr.top,
-    infoShown: shown(info),
-    infoTop: info.getBoundingClientRect().top,
-    infoHeight: info.getBoundingClientRect().height,
-    infoBottom: info.getBoundingClientRect().bottom,
-    infoScrolls: info.scrollHeight > info.clientHeight + 1,
+    machinesShown: shown(machines),
+    machinesTop: machines.getBoundingClientRect().top,
+    machinesHeight: machines.getBoundingClientRect().height,
+    machinesBottom: machines.getBoundingClientRect().bottom,
+    machinesScrolls: machines.scrollHeight > machines.clientHeight + 1,
     extraShown: !!extra && shown(extra),
     extraHeight: extraRect.height,
     extraBottom: extraRect.bottom,
@@ -202,14 +258,14 @@ _GEOMETRY_JS = """
       top: r.getBoundingClientRect().top,
       height: r.getBoundingClientRect().height,
     })),
-    storedH: localStorage.getItem('kiss-meta-section-h:meta-section-info'),
+    storedH: localStorage.getItem('kiss-meta-section-h:meta-users'),
     storedCollapsed: {
-      info: localStorage.getItem('kiss-meta-section-collapsed:meta-section-info'),
+      machines: localStorage.getItem('kiss-meta-section-collapsed:meta-users'),
       extra: localStorage.getItem('kiss-meta-section-collapsed:meta-section-extra'),
     },
   };
 }
-"""
+""".replace("FIRST_BODY", _FIRST_BODY_JS)
 
 
 def _serve(directory: Path) -> Iterator[str]:
@@ -258,8 +314,10 @@ def _write_pages(root: Path, html: str) -> None:
     one and two sections appended after the page's own (see
     ``two_sections_url`` and ``three_sections_url``)."""
     (root / "index.html").write_text(html, encoding="utf-8")
+    # The sections go where chat.html says a new one does: after the
+    # page's own, before the strip that ends the panel.
     marker = '<div id="meta-footer"'
-    assert marker in html
+    assert html.count(marker) == 1
     extra, more = _extra_section("Extra"), _extra_section("More")
     (root / "two.html").write_text(html.replace(marker, extra + marker), encoding="utf-8")
     (root / "three.html").write_text(
@@ -275,6 +333,20 @@ def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     _write_pages(root, _released_html())
     (root / "media").symlink_to(MEDIA_DIR, target_is_directory=True)
     yield from _serve(root)
+
+
+@pytest.fixture(scope="module")
+def first_title() -> str:
+    """The title of the first section of the side panel on the page
+    that ``remote_url`` serves."""
+    return "Machines"
+
+
+@pytest.fixture(scope="module")
+def first_rows() -> dict[str, object]:
+    """A message of the daemon that gives that section's body more
+    rows than any panel used here holds."""
+    return _MANY_MACHINES
 
 
 @pytest.fixture(scope="module")
@@ -300,12 +372,13 @@ def browser() -> Iterator[Browser]:
             chromium.close()
 
 
-# Takes the workspace (Apps · Explorer · Source Control) and global
-# (Machines, Skills · Extensions · Plugins, Connectors · Schedule ·
-# Spend) sections out of the stack (the `hidden` attribute; the panel
-# watches it and re-applies the layout), leaving Task Info and the
-# panels a test page adds, which these geometry tests measure: the
-# page itself keeps Recommendations hidden while it has no task.
+# Takes the workspace (Apps · Explorer · Source Control) and, of the
+# global ones, the Skills · Extensions · Plugins and Connectors ·
+# Schedule · Spend sections out of the stack (the `hidden` attribute;
+# the panel watches it and re-applies the layout), leaving Machines and
+# the panels a test page adds, which these geometry tests measure: the
+# page itself keeps Recommendations hidden until a machine answers,
+# and none answers these pages.
 _HIDE_WORKSPACE_SECTIONS_JS = """
 () => {
   document.getElementById('meta-explorer').hidden = true;
@@ -314,7 +387,7 @@ _HIDE_WORKSPACE_SECTIONS_JS = """
 
 _HIDE_GLOBAL_SECTIONS_JS = """
 () => {
-  for (const id of ['meta-explorer', 'meta-users', 'meta-skills', 'meta-apps'])
+  for (const id of ['meta-explorer', 'meta-skills', 'meta-apps'])
     document.getElementById(id).hidden = true;
 }
 """
@@ -349,10 +422,10 @@ def _open_page(
     The workspace section (Apps · Explorer · Source Control) is always
     hidden: its apps open on, and its two views browse, a daemon this
     page has none of.  Unless
-    ``global_sections``, the Machines, Skills · Extensions · Plugins and
+    ``global_sections``, the Skills · Extensions · Plugins and
     Connectors · Schedule · Spend sections are hidden too
-    (Recommendations hides itself while it has no task), so only Task
-    Info and the panels the page adds share the panel.
+    (Recommendations stays hidden: no machine answers this page), so only
+    Machines and the panels the page adds share the panel.
     ``storage`` entries land in localStorage before the page's scripts
     run, the way a previous visit would have left them.  The profile
     has already seen the running version unless ``fresh_profile``: the
@@ -411,30 +484,48 @@ def _hold_the_daemon_up(page: Page) -> None:
 
 
 def _start_running_task(page: Page) -> dict[str, Any]:
-    """Mark the task running and return its first ``getTaskUpdate`` poll.
+    """Put a running task on screen, open its Task Info line and return
+    the ``getTaskUpdate`` poll that the open line starts.
+
+    The daemon echoes the task's text and the run's ``clear`` opens the
+    transcript with it; the Task Info line follows that text, folded
+    as a run's transcript always brings it, and a folded line asks for
+    no progress.  A click on the line's header opens it.
 
     The page has no WebSocket server behind it, so the shim keeps
     reporting ``daemonStatus connected:false`` on every failed attempt
     and main.js holds its pollers back while the daemon is down.  The
-    connected report and the ``status`` are dispatched in ONE evaluate
-    so no shim report can land between them.
+    connected report, the task's events and the click are dispatched in
+    ONE evaluate so no shim report can land between them.
 
     A phone-sized window starts a task in compact mode, where the Live
     card of the transcript tells the progress and asks for it; the
-    reader takes the task out of the mode first, so the panel does."""
-    poll = page.evaluate(
+    reader takes the task out of the mode first, so the line does."""
+    asked = page.evaluate(
         """() => {
           const deliver = data =>
             window.dispatchEvent(new MessageEvent('message', {data}));
+          const polls = () => window.__posted.filter(m => m.type === 'getTaskUpdate');
           deliver({type: 'daemonStatus', connected: true});
+          deliver({type: 'setTaskText', text: 'Compare the two parsers'});
+          deliver({type: 'clear'});
           const compact = document.getElementById('compact-btn');
           if (compact.getAttribute('aria-checked') === 'true') compact.click();
+          const before = polls().length;
           deliver({type: 'status', running: true});
-          return window.__posted.filter(m => m.type === 'getTaskUpdate').pop() || null;
+          const header = document.querySelector('#output > .task-panel + #task-info > .tc-h');
+          const folded = header.getAttribute('aria-expanded') === 'false';
+          const quiet = polls().length === before;
+          header.click();
+          return {folded, quiet, poll: polls().slice(before).pop() || null};
         }"""
     )
-    assert poll is not None, "a running task must start the getTaskUpdate poll"
-    return cast(dict[str, Any], poll)
+    assert asked["folded"], "the Task Info line of a task that starts must come folded"
+    assert asked["quiet"], "a folded Task Info line must not ask for the task's progress"
+    assert asked["poll"] is not None, (
+        "the open Task Info line of a running task must start the getTaskUpdate poll"
+    )
+    return cast(dict[str, Any], asked["poll"])
 
 
 def _search_skills(page: Page) -> None:
@@ -464,8 +555,9 @@ def _search_skills(page: Page) -> None:
 
 
 def _show_task_update(page: Page, html: str, **fields: object) -> None:
-    """Run a task and answer its getTaskUpdate poll with ``html``;
-    ``fields`` set the reply's other fields."""
+    """Run a task, open its Task Info line and answer the line's
+    getTaskUpdate poll with ``html``; ``fields`` set the reply's other
+    fields."""
     _deliver(page, {"type": "configData", "config": {}, "apiKeys": {}})
     poll = _start_running_task(page)
     _deliver(
@@ -494,13 +586,25 @@ def _geometry(page: Page) -> dict[str, Any]:
     return geo
 
 
+def _check_the_strip_ends_the_panel(page: Page) -> None:
+    """Check that the strip ends the side panel's column while a section
+    is open: it is the panel's last item, it starts where the last
+    section ends, with no gap and no overlap, and it ends at the
+    panel's bottom edge; see ``_STRIP_PLACE_JS``."""
+    place = page.evaluate(f"() => {{ {_STRIP_PLACE_JS} return stripPlace(); }}")
+    assert place["last"], place
+    assert [place["over"], place["under"]] == pytest.approx([0, 0], abs=0.5), place
+
+
 def _section_resizer(page: Page) -> Locator:
-    """The separator after the Task Info section."""
-    return page.locator("#meta-section-info + .meta-section-resizer")
+    """The separator after Machines, the first section of the stack."""
+    return page.locator("#meta-users + .meta-section-resizer")
 
 
-def _drag_separator_by(page: Page, dy: float) -> None:
-    box = _section_resizer(page).bounding_box()
+def _drag_separator_by(page: Page, dy: float, after: str = "meta-users") -> None:
+    """Drag the separator after the section with the id *after* (Machines,
+    the first of the stack, unless another is named) down by *dy* pixels."""
+    box = page.locator(f"#{after} + .meta-section-resizer").bounding_box()
     assert box is not None
     x = box["x"] + box["width"] / 2
     y = box["y"] + box["height"] / 2
@@ -526,6 +630,7 @@ def _toggle(page: Page, section_id: str) -> None:
 # no box: its figures are 0.
 _OPEN_SECTIONS_JS = """
 above => {
+  FIRST_BODY
   const rect = sel => document.querySelector(sel).getBoundingClientRect();
   const panel = document.getElementById('meta-panel');
   const section = document.getElementById('meta-recommendations');
@@ -556,12 +661,12 @@ above => {
     gapBelow: rect('#meta-footer').top - body.bottom,
     freeAbove: separator.top - rect('#' + above + ' .meta-section-hdr').bottom,
     separatorUnder: [under(above), under('meta-skills')],
-    infoHeight: rect('#meta-section-info-body').height,
+    machinesHeight: firstBody().getBoundingClientRect().height,
     share: parseFloat(panel.style.getPropertyValue('--meta-body-share')),
     panelOverflows: panel.scrollHeight > panel.clientHeight,
   };
 }
-"""
+""".replace("FIRST_BODY", _FIRST_BODY_JS)
 
 _TWO_TASKS: dict[str, object] = {
     "type": "recommendations", "generatedAt": 1, "tasks": ["Fix the parser", "Run the tests"],
@@ -575,7 +680,7 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
     of the stack and opens Recommendations, whatever the profile
     stored: Recommendations (its header, whose chevron at the top left
     folds it, over its card between the < and > buttons; hidden until
-    it has a task) is alone with the folded headers, as tall as its
+    the machine has answered) is alone with the folded headers, as tall as its
     card and pinned to the bottom strip, the free height over it and
     over the separator of the section shown above it.  It stays there
     when another section opens; its chevron folds it down to its header
@@ -587,9 +692,33 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
     )
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
-        # Without a task the section is not on screen.
+        # Before the machine answers the section is not on screen.  An
+        # answer without a task brings it on show over the strip: its
+        # body says that there is none yet, with the command that
+        # suggests some, and the panel holds all of it.
         assert page.locator("#meta-recommendations").is_hidden()
+        _deliver(page, {"type": "recommendations", "generatedAt": 0, "tasks": []})
+        note = page.locator("#meta-recommendations-empty")
+        assert " ".join(note.inner_text().split()) == (
+            "No recommendations yet. Sorcar suggests tasks every six hours."
+            " To get some now, send /recommendations now"
+        )
+        waiting = page.evaluate("""() => {
+          const panel = document.getElementById('meta-panel');
+          const box = panel.getBoundingClientRect();
+          const note = document.getElementById('meta-recommendations-empty')
+            .getBoundingClientRect();
+          return {
+            noteHeight: note.height,
+            inPanel: note.left >= box.left && note.right <= box.right
+              && note.bottom <= box.bottom,
+            overflow: panel.scrollHeight - panel.clientHeight,
+          };
+        }""")
+        assert waiting["noteHeight"] > 10 and waiting["inPanel"], waiting
+        assert waiting["overflow"] == 0, waiting
         _deliver(page, _TWO_TASKS)
+        assert note.is_hidden()
         fresh = page.evaluate(_OPEN_SECTIONS_JS, "meta-apps")
         assert fresh["open"] == ["meta-recommendations"], fresh
         # The section's name, on the chevron that folds it, and the task
@@ -632,29 +761,29 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
         assert moved["freeAbove"] > 300, moved
         page.evaluate("document.getElementById('meta-apps').hidden = false")
         _deliver(page, _TWO_TASKS)
-        # The user opens Task Info: it fills the panel down to the
+        # The user opens Machines: it fills the panel down to the
         # card, which stays right over the strip, its separator as far
         # under the header of Connectors · Schedule · Spend as any
         # other is under its own ...
-        _toggle(page, "meta-section-info")
+        _toggle(page, "meta-users")
         opened = page.evaluate(_OPEN_SECTIONS_JS, "meta-apps")
-        assert opened["open"] == ["meta-section-info", "meta-recommendations"], opened
+        assert opened["open"] == ["meta-users", "meta-recommendations"], opened
         assert opened["bodyHeight"] == pytest.approx(fresh["bodyHeight"], abs=0.5), opened
         assert [opened["headerGap"], opened["gapBelow"]] == pytest.approx([2, 0], abs=0.5), opened
         assert opened["freeAbove"] == pytest.approx(0, abs=0.5), opened
         assert opened["separatorUnder"] == pytest.approx([11, 11], abs=0.5), opened
-        assert opened["infoHeight"] > 300 and not opened["panelOverflows"], opened
+        assert opened["machinesHeight"] > 300 and not opened["panelOverflows"], opened
         # The chevron of Recommendations folds it alone: its header
         # stays, as far over the strip's line (6px) as a folded header
-        # is over a separator's, and Task Info takes the card's room
+        # is over a separator's, and Machines takes the card's room
         # (the card and the 4px over it, less those 6px).
         _toggle(page, "meta-recommendations")
         folded = page.evaluate(_OPEN_SECTIONS_JS, "meta-apps")
-        assert [folded["open"], folded["stored"]] == [["meta-section-info"], "1"], folded
+        assert [folded["open"], folded["stored"]] == [["meta-users"], "1"], folded
         assert [folded["bodyHeight"], folded["text"]] == [0, ["Recommendations"]], folded
         assert folded["headerOverStrip"] == pytest.approx(6, abs=0.5), folded
-        assert folded["infoHeight"] == pytest.approx(
-            opened["infoHeight"] + opened["bodyHeight"] - 2, abs=1,
+        assert folded["machinesHeight"] == pytest.approx(
+            opened["machinesHeight"] + opened["bodyHeight"] - 2, abs=1,
         ), folded
         assert not folded["panelOverflows"], folded
         open_ids = (
@@ -668,10 +797,10 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
         # opens it again.
         page.evaluate(_PREPARE_JS)
         _deliver(page, _TWO_TASKS)
-        assert page.evaluate(open_ids) == ["meta-section-info"]
+        assert page.evaluate(open_ids) == ["meta-users"]
         assert page.locator("#meta-recommendations-list").is_hidden()
         _toggle(page, "meta-recommendations")
-        assert page.evaluate(open_ids) == ["meta-section-info", "meta-recommendations"]
+        assert page.evaluate(open_ids) == ["meta-users", "meta-recommendations"]
         assert page.locator(".recommendation-row:not([inert])").is_visible()
     finally:
         page.close()
@@ -684,6 +813,7 @@ def test_a_fresh_profile_shows_only_the_pinned_recommendations(
 # cell), and what the message box and the keyboard focus hold.
 _RECOMMENDATIONS_JS = """
 () => {
+  FIRST_BODY
   const panel = document.getElementById('meta-panel');
   const list = document.getElementById('meta-recommendations-list');
   const rows = Array.from(list.children);
@@ -699,14 +829,14 @@ _RECOMMENDATIONS_JS = """
     tops: new Set(rows.map(r => Math.round(r.getBoundingClientRect().top))).size,
     scrolls: list.scrollHeight > list.clientHeight + 1,
     share: parseFloat(panel.style.getPropertyValue('--meta-body-share')),
-    infoHeight: document.getElementById('meta-section-info-body').getBoundingClientRect().height,
+    machinesHeight: firstBody().getBoundingClientRect().height,
     panelOverflows: panel.scrollHeight > panel.clientHeight,
     focused: document.activeElement.dataset.task || document.activeElement.id
       || document.activeElement.getAttribute('aria-label'),
     composer: document.getElementById('task-input').value,
   };
 }
-"""
+""".replace("FIRST_BODY", _FIRST_BODY_JS)
 
 # The slide of the card with the given task, held a tenth of the way
 # in: whether the card is in sight and how far it is off its place
@@ -813,7 +943,7 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         # card) keeps the task; so does the keyboard focus, which Tab
         # takes from the card to the > button, not to the card off
         # show, and then out of the body, to the first button of the
-        # strip under the sections (Git commit).
+        # strip under the sections (the one that reloads the app).
         page.clock.run_for(30_000)
         assert look()["shown"] == [long]
         page.mouse.move(*first["middle"])
@@ -829,7 +959,7 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         held = look()
         assert [held["shown"], held["focused"]] == [[long], "Next recommendation"], held
         page.keyboard.press("Tab")
-        assert look()["focused"] == "autocommit-btn"
+        assert look()["focused"] == "app-refresh-btn"
         page.clock.run_for(30_000)
         assert look()["shown"] == [short]
         # Once the slide is over the long card lies over the short one,
@@ -839,21 +969,21 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         assert look()["composer"] == short
         # A task taller than a third of the window (33vh of 900px) is
         # cut there and scrolls, though the folded panel has more room.
-        # In a 500px window an equal share is less than its third (165px)
-        # once Task Info, open above the card, has the other share: the
+        # In a 400px window an equal share is less than its third (132px)
+        # once Machines, open above the card, has the other share: the
         # task is cut at the share.  The next card shows from its top.
         _deliver(page, {"type": "recommendations", "generatedAt": 1, "tasks": [words, more]})
         capped = look()
         assert capped["scrolls"] and not capped["panelOverflows"], capped
         assert capped["share"] > 297, capped
         assert capped["bodyHeight"] == pytest.approx(297, abs=0.5), capped
-        page.set_viewport_size({"width": 1400, "height": 500})
-        _toggle(page, "meta-section-info")
+        page.set_viewport_size({"width": 1400, "height": 400})
+        _toggle(page, "meta-users")
         cut = look()
         assert cut["scrolls"] and not cut["panelOverflows"], cut
-        assert cut["share"] < 165, cut
+        assert cut["share"] < 132, cut
         assert cut["bodyHeight"] == pytest.approx(cut["share"], abs=0.5), cut
-        assert cut["infoHeight"] == pytest.approx(cut["share"], abs=0.5), cut
+        assert cut["machinesHeight"] == pytest.approx(cut["share"], abs=0.5), cut
         scroll_top = "document.getElementById('meta-recommendations-list').scrollTop"
         assert page.evaluate(f"{scroll_top} = 300, {scroll_top}") == 300
         page.clock.run_for(30_000)
@@ -865,11 +995,14 @@ def test_recommendations_show_one_card_at_a_time_and_the_next_every_30_seconds(
         page.close()
 
 
-# The task's progress inside the Task Info body: where the section's
-# header, the refresh and expand buttons in it, the body, the progress and its
-# parts and the list under it lie (null for one that has no box),
-# whether the body scrolls, the headers the panel shows and how many
-# separators it draws.
+# The Task Info line of the chat: where it stands (its parent's id and
+# whether the box before it is the task's text), whether it is open,
+# where its header, its body, the progress and its parts (the refresh
+# button, the status line, the time left, the report) and the list
+# under them lie (null for one that has no box), where the body's
+# content starts and ends (inside its padding), where the chat lies
+# and which of the two scrolls, and the side panel's headers, its
+# separators and its open sections.
 _PROGRESS_JS = """
 () => {
   const box = selector => {
@@ -879,44 +1012,74 @@ _PROGRESS_JS = """
     return {top: r.top, bottom: r.bottom, left: r.left, right: r.right};
   };
   const shown = el => el.getClientRects().length > 0;
-  const body = document.getElementById('meta-section-info-body');
+  const scrolls = el => el.scrollHeight > el.clientHeight + 1;
+  const line = document.getElementById('task-info');
+  const body = document.getElementById('task-info-body');
+  const before = line.previousElementSibling;
+  const padding = getComputedStyle(body);
   return {
-    header: box('#meta-section-info > .meta-section-hdr'),
+    parent: line.parentElement.id,
+    afterTaskText: !!before && before.classList.contains('task-panel'),
+    expanded: line.querySelector('.tc-h').getAttribute('aria-expanded'),
+    header: box('#task-info > .tc-h'),
     refresh: box('#meta-info-refresh'),
-    expand: box('#meta-section-info > .meta-section-hdr > .kiss-expand-btn'),
-    body: box('#meta-section-info-body'),
+    body: box('#task-info-body'),
+    contentTop: body.getBoundingClientRect().top + parseFloat(padding.paddingTop),
+    contentBottom: body.getBoundingClientRect().bottom - parseFloat(padding.paddingBottom),
     progress: box('#meta-info'),
     status: box('#meta-info-status'),
     eta: box('#meta-info-eta'),
     report: box('#meta-info-content'),
     list: box('#meta-list'),
-    scrolls: body.scrollHeight > body.clientHeight + 1,
-    sectionsBottom: document.getElementById('meta-footer').getBoundingClientRect().top,
+    chat: box('#output'),
+    bodyScrolls: scrolls(body),
+    chatScrolls: scrolls(document.getElementById('output')),
     headers: Array.from(document.querySelectorAll('#meta-panel .meta-section-hdr'))
       .filter(shown).map(h => h.textContent.trim()),
     separators: Array.from(document.querySelectorAll('#meta-panel > .meta-section-resizer'))
       .filter(shown).length,
+    open: Array.from(
+      document.querySelectorAll('#meta-panel > .meta-section:not(.collapsed)'), s => s.id),
   };
+}
+"""
+
+# The task's refresh button in the Task Info line: whether a tap on
+# each edge of its face lands on it.
+_REFRESH_TAKES_TAP_JS = """
+() => {
+  const refresh = document.getElementById('meta-info-refresh');
+  const r = refresh.getBoundingClientRect();
+  const hits = (x, y) => refresh.contains(document.elementFromPoint(x, y));
+  return r.width > 0
+    && hits(r.left + 1, r.top + r.height / 2) && hits(r.right - 1, r.top + r.height / 2)
+    && hits(r.left + r.width / 2, r.top + 1) && hits(r.left + r.width / 2, r.bottom - 1);
 }
 """
 
 
 def test_the_task_progress_sits_over_the_list_in_the_task_info_body(
-    browser: Browser, remote_url: str
+    browser: Browser, remote_url: str, first_title: str
 ) -> None:
-    """The running task's progress is no section of its own: its status
-    line, the time left and the report are the first things in the Task
-    Info body, the list of the task's properties follows them, and the
-    body scrolls all of it as one.  Its refresh button sits in the
-    section's header.  Without a running task the section is the list
-    alone."""
+    """The running task's progress is in the chat, not in the side
+    panel: its status line, the time left and the report are the first
+    things in the body of the task's Task Info line, the list of the
+    task's properties follows them, and the chat scrolls all of it
+    with the rest of the transcript.  Its refresh button stands at the
+    progress's top right corner.  The task that starts leaves the side
+    panel as it was.  Compact mode leaves the progress to its Live
+    card, and once the task is over the line stays, open to the list
+    alone.  A chat with no task yet has the line folded at the head
+    of its welcome page."""
     page = _open_page(browser, remote_url, 1200)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
+        # Without a task the line heads the welcome page, folded, and
+        # the side panel's one section here is Machines.
         idle = page.evaluate(_PROGRESS_JS)
-        assert idle["headers"] == ["Task Info"] and idle["separators"] == 0, idle
-        assert idle["progress"] is None and idle["refresh"] is None, idle
-        assert idle["list"]["top"] == pytest.approx(idle["body"]["top"], abs=1), idle
+        assert [idle["parent"], idle["expanded"]] == ["welcome", "false"], idle
+        assert idle["header"] is not None and idle["body"] is None, idle
+        assert idle["headers"] == [first_title] and idle["separators"] == 0, idle
 
         now = int(datetime.datetime.now().timestamp() * 1000)
         _show_task_update(
@@ -924,64 +1087,147 @@ def test_the_task_progress_sits_over_the_list_in_the_task_info_body(
             etaLowAt=now + 480_000, etaHighAt=now + 1_200_000,
         )
         geo = page.evaluate(_PROGRESS_JS)
-        # Still one section under one header, and no separator.
-        assert geo["headers"] == ["Task Info"] and geo["separators"] == 0, geo
+        # The line stands in the chat right after the task's text,
+        # open, its header over its body.
+        assert [geo["parent"], geo["afterTaskText"], geo["expanded"]] == [
+            "output", True, "true",
+        ], geo
+        assert geo["header"]["bottom"] <= geo["body"]["top"], geo
+        # The side panel is as it was: no section of the task's, none
+        # opened or folded for it.
+        assert [geo["headers"], geo["separators"], geo["open"]] == [
+            idle["headers"], idle["separators"], idle["open"],
+        ], (idle, geo)
         # Status, time left, report and list, in that order from the
-        # body's top; the list starts a gap under the report.
-        assert geo["status"]["top"] == pytest.approx(geo["body"]["top"], abs=1), geo
+        # top of the body's content; the list starts a gap under the
+        # report.
+        assert geo["status"]["top"] == pytest.approx(geo["contentTop"], abs=1), geo
         assert geo["status"]["bottom"] <= geo["eta"]["top"], geo
         assert geo["eta"]["bottom"] <= geo["report"]["top"], geo
         assert 0 < geo["list"]["top"] - geo["report"]["bottom"] <= 24, geo
-        # The body fills the panel and scrolls: the long report puts
-        # the list under its lower edge.
-        assert geo["body"]["bottom"] == pytest.approx(geo["sectionsBottom"], abs=2), geo
-        assert geo["scrolls"] and geo["list"]["top"] > geo["body"]["bottom"], geo
-        # The refresh button is the last of the header row but for the
-        # button that fills the window with the section, which ends it.
-        assert geo["expand"]["right"] == pytest.approx(geo["header"]["right"], abs=1), geo
-        assert 0 <= geo["expand"]["left"] - geo["refresh"]["right"] <= 12, geo
-        assert geo["header"]["top"] <= geo["refresh"]["top"], geo
-        assert geo["refresh"]["bottom"] <= geo["header"]["bottom"], geo
+        # The body is as tall as its content and the chat scrolls it:
+        # the long report puts the list under the chat's lower edge.
+        assert geo["list"]["bottom"] == pytest.approx(geo["contentBottom"], abs=1), geo
+        assert not geo["bodyScrolls"] and geo["chatScrolls"], geo
+        assert geo["list"]["top"] > geo["chat"]["bottom"], geo
+        # The refresh button stands at the progress's top right
+        # corner, the status line ending short of it.
+        assert geo["refresh"]["top"] == pytest.approx(geo["progress"]["top"], abs=1), geo
+        assert geo["refresh"]["right"] == pytest.approx(geo["progress"]["right"], abs=1), geo
+        assert 0 < geo["refresh"]["left"] - geo["status"]["right"] <= 12, geo
+        assert page.evaluate(_REFRESH_TAKES_TAP_JS), "the button's whole face takes the tap"
 
-        # Scrolled to its end the body shows the list's last row, the
+        # Scrolled to its end the chat shows the list's last row, the
         # progress gone over its upper edge.
         page.evaluate(
-            "() => { const body = document.getElementById('meta-section-info-body');"
-            " body.scrollTop = body.scrollHeight; }"
+            "() => { const chat = document.getElementById('output');"
+            " chat.scrollTop = chat.scrollHeight; }"
         )
         end = page.evaluate(_PROGRESS_JS)
-        assert end["list"]["bottom"] == pytest.approx(end["body"]["bottom"], abs=2), end
-        assert end["status"]["bottom"] < end["body"]["top"], end
+        assert end["chat"]["top"] < end["list"]["bottom"] <= end["chat"]["bottom"], end
+        assert end["status"]["bottom"] < end["chat"]["top"], end
 
-        # The section's chevron folds the progress with the list.
-        _toggle(page, "meta-section-info")
+        # The line's header folds the progress with the list.
+        header = page.locator("#task-info > .tc-h")
+        header.click()
         folded = page.evaluate(_PROGRESS_JS)
-        assert folded["progress"] is None and folded["list"] is None, folded
-        _toggle(page, "meta-section-info")
+        assert [folded["expanded"], folded["progress"], folded["list"]] == [
+            "false", None, None,
+        ], folded
+        assert folded["header"] is not None and not folded["chatScrolls"], folded
+        header.click()
         assert page.evaluate(_PROGRESS_JS)["progress"] is not None
 
-        # The task ends: the progress and its button go, the list is
-        # at the body's top again.
+        # In compact mode the Live card of the chat tells the progress:
+        # the open line shows the list alone, until the mode is off.
+        toggle_compact = "() => document.getElementById('compact-btn').click()"
+        page.evaluate(toggle_compact)
+        compact = page.evaluate(_PROGRESS_JS)
+        assert compact["expanded"] == "true" and compact["progress"] is None, compact
+        assert compact["list"]["top"] == pytest.approx(compact["contentTop"], abs=1), compact
+        page.evaluate(toggle_compact)
+        assert page.evaluate(_PROGRESS_JS)["progress"] is not None
+
+        # The task ends: the progress and its button go, and the line
+        # stays where it stood, open, the list at the body's top.
         _deliver(page, {"type": "status", "running": False})
         ended = page.evaluate(_PROGRESS_JS)
+        assert [ended["parent"], ended["afterTaskText"], ended["expanded"]] == [
+            "output", True, "true",
+        ], ended
         assert ended["progress"] is None and ended["refresh"] is None, ended
-        assert ended["list"]["top"] == pytest.approx(ended["body"]["top"], abs=1), ended
+        assert ended["list"]["top"] == pytest.approx(ended["contentTop"], abs=1), ended
+    finally:
+        page.close()
+
+
+# Switch to the tab *id* and say, before any reply can arrive, what the
+# progress block shows and the token of the poll the switch sent.
+_SWITCH_AND_LOOK_JS = """id => {
+  window._testApi.switchToTab(id);
+  const poll = window.__posted.filter(m => m.type === 'getTaskUpdate').pop();
+  return {
+    report: document.getElementById('meta-info-content').textContent,
+    status: document.getElementById('meta-info-status').textContent,
+    token: poll && poll.token,
+  };
+}"""
+
+
+def test_a_switch_back_to_a_running_task_shows_its_progress_at_once(
+    browser: Browser, remote_url: str
+) -> None:
+    """The page keeps the last progress report of each running task: a
+    switch back to its tab shows how far the task got the moment the
+    tab is on screen, while the poll the switch sends is on its way,
+    instead of a block that waits for the task's first report.  A report
+    the daemon says no longer exists is forgotten."""
+    page = _open_page(browser, remote_url, 1200)
+    try:
+        page.wait_for_selector("body.remote-desktop", state="attached")
+        now = int(datetime.datetime.now().timestamp() * 1000)
+        _show_task_update(page, "<p>Parser audited, fixing the lexer</p>", updatedAt=now)
+        running = page.evaluate("() => window._testApi.getActiveTabId()")
+        # The tab learns its task from the task's events.
+        _deliver(page, {"type": "tool_call", "name": "Read", "path": "/w/a.py",
+                        "taskId": "task-1", "tabId": running})
+        page.evaluate("() => window._testApi.createNewTab()")
+        idle = page.evaluate("() => window._testApi.getActiveTabId()")
+        assert idle != running
+        assert page.evaluate(
+            "() => document.getElementById('meta-info-content').textContent"
+        ) == ""
+
+        back = page.evaluate(_SWITCH_AND_LOOK_JS, running)
+        assert "Parser audited, fixing the lexer" in back["report"], back
+        assert back["status"].startswith("Updated "), back
+        # The daemon is still asked: its reply has the last word.
+        _deliver(page, {
+            "type": "taskUpdate", "tabId": running, "token": back["token"],
+            "taskId": "", "exists": False, "sig": "",
+        })
+        assert page.evaluate(
+            "() => document.getElementById('meta-info-content').textContent"
+        ) == ""
+        page.evaluate("id => window._testApi.switchToTab(id)", idle)
+        gone = page.evaluate(_SWITCH_AND_LOOK_JS, running)
+        assert gone["report"] == "" and gone["token"] != back["token"], gone
     finally:
         page.close()
 
 
 def test_two_expanded_sections_share_the_panel_equally(
-    browser: Browser, two_sections_url: str
+    browser: Browser, two_sections_url: str, first_title: str, first_rows: dict[str, object]
 ) -> None:
     page = _open_page(browser, two_sections_url, 1200)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
         geo = _geometry(page)
-        assert [h["text"] for h in geo["headers"]] == ["Task Info", "Extra"]
+        assert [h["text"] for h in geo["headers"]] == [first_title, "Extra"]
         assert [h["expanded"] for h in geo["headers"]] == ["true", "true"]
         # The two bodies are equally tall, whatever their content.
-        assert geo["infoShown"] and geo["extraShown"], geo
-        assert geo["infoHeight"] == pytest.approx(geo["extraHeight"], abs=1), geo
+        assert geo["machinesShown"] and geo["extraShown"], geo
+        assert geo["machinesHeight"] == pytest.approx(geo["extraHeight"], abs=1), geo
         # The last one reaches the strip at the panel's bottom and scrolls.
         assert geo["extraBottom"] == pytest.approx(geo["sectionsBottom"], abs=2), geo
         assert geo["extraScrolls"], geo
@@ -989,29 +1235,35 @@ def test_two_expanded_sections_share_the_panel_equally(
         assert [r["shown"] for r in geo["resizers"]] == [True, False]
         assert geo["resizers"][0]["handle"] is True
         assert geo["resizers"][0]["cursor"] == "row-resize"
-        assert geo["infoTop"] < geo["resizers"][0]["top"] < geo["headers"][1]["top"]
+        assert geo["machinesTop"] < geo["resizers"][0]["top"] < geo["headers"][1]["top"]
 
-        # A task's progress is content of the Task Info body: the two
-        # bodies stay equally tall, and Task Info's scrolls.
+        # More machines than the first body holds: the two bodies stay
+        # equally tall, and the body of Machines scrolls.
+        _deliver(page, first_rows)
+        full = _geometry(page)
+        assert full["machinesHeight"] == pytest.approx(full["extraHeight"], abs=1), full
+        assert full["machinesScrolls"], full
+        assert [r["shown"] for r in full["resizers"]] == [True, False]
+
+        # A task's progress is content of the chat: a task that runs,
+        # its report a long one, moves nothing in the panel.
         _show_task_update(page, _LONG_REPORT)
-        running = _geometry(page)
-        assert running["infoHeight"] == pytest.approx(running["extraHeight"], abs=1), running
-        assert running["infoScrolls"], running
-        assert [r["shown"] for r in running["resizers"]] == [True, False]
+        assert _geometry(page) == full
     finally:
         page.close()
 
 
 def test_drag_moves_the_boundary_persists_and_dblclick_restores(
-    browser: Browser, two_sections_url: str
+    browser: Browser, two_sections_url: str, first_rows: dict[str, object]
 ) -> None:
     page = _open_page(browser, two_sections_url, 1200)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
+        _deliver(page, first_rows)
         before = _geometry(page)
         _drag_separator_by(page, 150)
         after = _geometry(page)
-        assert after["infoHeight"] == pytest.approx(before["infoHeight"] + 150, abs=2), (
+        assert after["machinesHeight"] == pytest.approx(before["machinesHeight"] + 150, abs=2), (
             before,
             after,
         )
@@ -1020,14 +1272,15 @@ def test_drag_moves_the_boundary_persists_and_dblclick_restores(
             after,
         )
         assert after["extraBottom"] == pytest.approx(after["sectionsBottom"], abs=2)
-        assert after["storedH"] == str(round(after["infoHeight"]))
+        assert after["storedH"] == str(round(after["machinesHeight"]))
         assert _section_resizer(page).get_attribute("aria-valuenow") == after["storedH"]
 
-        # Dragging up past the list's content makes Task Info scroll.
+        # Dragged up, the body of Machines is shorter than before and
+        # scrolls its rows.
         _drag_separator_by(page, -400)
         shrunk = _geometry(page)
-        assert shrunk["infoHeight"] < before["infoHeight"], (before, shrunk)
-        assert shrunk["infoScrolls"] is True, shrunk
+        assert shrunk["machinesHeight"] < before["machinesHeight"], (before, shrunk)
+        assert shrunk["machinesScrolls"] is True, shrunk
         assert shrunk["extraBottom"] == pytest.approx(shrunk["sectionsBottom"], abs=2)
 
         # The height survives a reload.
@@ -1036,7 +1289,7 @@ def test_drag_moves_the_boundary_persists_and_dblclick_restores(
         page.evaluate(_PREPARE_JS)
         page.evaluate(_HIDE_GLOBAL_SECTIONS_JS)
         reloaded = _geometry(page)
-        assert reloaded["infoHeight"] == pytest.approx(shrunk["infoHeight"], abs=2), (
+        assert reloaded["machinesHeight"] == pytest.approx(shrunk["machinesHeight"], abs=2), (
             shrunk,
             reloaded,
         )
@@ -1044,7 +1297,7 @@ def test_drag_moves_the_boundary_persists_and_dblclick_restores(
         # Double-click restores the equal share.
         _section_resizer(page).dblclick()
         restored = _geometry(page)
-        assert restored["infoHeight"] == pytest.approx(before["infoHeight"], abs=2)
+        assert restored["machinesHeight"] == pytest.approx(before["machinesHeight"], abs=2)
         assert restored["storedH"] is None
 
         # Arrow keys move the boundary by 16px steps.
@@ -1052,10 +1305,10 @@ def test_drag_moves_the_boundary_persists_and_dblclick_restores(
         page.keyboard.press("ArrowDown")
         page.keyboard.press("ArrowDown")
         keyed = _geometry(page)
-        assert keyed["infoHeight"] == pytest.approx(before["infoHeight"] + 32, abs=2)
+        assert keyed["machinesHeight"] == pytest.approx(before["machinesHeight"] + 32, abs=2)
         page.keyboard.press("ArrowUp")
         keyed = _geometry(page)
-        assert keyed["infoHeight"] == pytest.approx(before["infoHeight"] + 16, abs=2)
+        assert keyed["machinesHeight"] == pytest.approx(before["machinesHeight"] + 16, abs=2)
     finally:
         page.close()
 
@@ -1078,13 +1331,13 @@ def test_collapsing_hides_the_body_and_the_other_section_fills(
         assert geo["resizers"][0]["shown"] is True
         assert geo["resizers"][0]["handle"] is False
         assert geo["resizers"][0]["cursor"] != "row-resize"
-        # Task Info now fills the panel: the separator and the Extra
+        # Machines now fills the panel: the separator and the Extra
         # header sit at the bottom.
         assert geo["headers"][1]["bottom"] == pytest.approx(geo["sectionsBottom"], abs=12)
 
-        _toggle(page, "meta-section-info")
+        _toggle(page, "meta-users")
         geo = _geometry(page)
-        assert geo["infoShown"] is False
+        assert geo["machinesShown"] is False
         assert geo["extraShown"] is False
         assert [h["expanded"] for h in geo["headers"]] == ["false", "false"]
         # Two headers stacked at the top, nothing else.
@@ -1093,16 +1346,16 @@ def test_collapsing_hides_the_body_and_the_other_section_fills(
         # A click on a collapsed header opens that section alone: the
         # other folds (one section at a time), so the opened body fills
         # the panel and the separator is a divider again.
-        _toggle(page, "meta-section-info")
+        _toggle(page, "meta-users")
         geo = _geometry(page)
         assert [h["expanded"] for h in geo["headers"]] == ["true", "false"]
-        assert geo["storedCollapsed"] == {"info": None, "extra": "1"}
-        assert geo["infoShown"] and not geo["extraShown"]
+        assert geo["storedCollapsed"] == {"machines": None, "extra": "1"}
+        assert geo["machinesShown"] and not geo["extraShown"]
         _toggle(page, "meta-section-extra")
         geo = _geometry(page)
         assert [h["expanded"] for h in geo["headers"]] == ["false", "true"]
-        assert geo["storedCollapsed"] == {"info": "1", "extra": None}
-        assert geo["extraShown"] and not geo["infoShown"]
+        assert geo["storedCollapsed"] == {"machines": "1", "extra": None}
+        assert geo["extraShown"] and not geo["machinesShown"]
         assert geo["resizers"][0]["handle"] is False
         assert geo["extraBottom"] == pytest.approx(geo["sectionsBottom"], abs=2)
     finally:
@@ -1110,31 +1363,22 @@ def test_collapsing_hides_the_body_and_the_other_section_fills(
 
 
 def test_short_window_keeps_both_headers_and_scrolls_the_bodies(
-    browser: Browser, two_sections_url: str
+    browser: Browser, two_sections_url: str, first_rows: dict[str, object]
 ) -> None:
     page = _open_page(browser, two_sections_url, 1200, height=320)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
-        page.evaluate(
-            """
-            () => {
-              const long = 'ksen-vm-32.c.r2eg-441800.internal (x86_64)';
-              for (const id of ['meta-tokens', 'meta-cost', 'meta-steps',
-                                'meta-time', 'meta-workdir']) {
-                document.getElementById(id).textContent = long + ' ' + long;
-              }
-            }
-            """
-        )
+        _deliver(page, first_rows)
         geo = _geometry(page)
-        # The list is taller than the window on its own; Task Info
-        # scrolls, and the Extra header still fits inside the viewport.
-        assert geo["infoScrolls"] is True, geo
+        # The machines' rows are taller than the window on their own;
+        # Machines scrolls, and the Extra header still fits inside the
+        # viewport.
+        assert geo["machinesScrolls"] is True, geo
         for hdr in geo["headers"]:
             assert 0 <= hdr["top"] < hdr["bottom"] <= 320, geo
         assert geo["resizers"][0]["shown"] is True
-        # Give Extra some room: dragging the separator up shrinks Task
-        # Info and Extra scrolls in the space it gains.
+        # Give Extra some room: dragging the separator up shrinks
+        # Machines and Extra scrolls in the space it gains.
         _drag_separator_by(page, -100)
         geo = _geometry(page)
         assert geo["extraHeight"] > 50, geo
@@ -1144,26 +1388,8 @@ def test_short_window_keeps_both_headers_and_scrolls_the_bodies(
         page.close()
 
 
-# The task's refresh button against the drawer's close button, which
-# share the first header row: whether a tap on the refresh button's
-# edge next to the close button lands on it.
-_REFRESH_BESIDE_CLOSE_JS = """
-() => {
-  const refresh = document.getElementById('meta-info-refresh');
-  const r = refresh.getBoundingClientRect();
-  const hit = document.elementFromPoint(r.right - 1, r.top + r.height / 2);
-  return {
-    closeLeft: document.getElementById('meta-close').getBoundingClientRect().left,
-    refreshRight: r.right,
-    hitsRefresh: refresh.contains(hit),
-    hitId: hit && (hit.id || hit.tagName),
-  };
-}
-"""
-
-
 def test_mobile_drawer_has_the_same_sections_clear_of_the_close_button(
-    browser: Browser, two_sections_url: str
+    browser: Browser, two_sections_url: str, first_title: str
 ) -> None:
     page = _open_page(browser, two_sections_url, 500)
     try:
@@ -1175,8 +1401,8 @@ def test_mobile_drawer_has_the_same_sections_clear_of_the_close_button(
             "() => Math.abs(document.getElementById('meta-panel')"
             ".getBoundingClientRect().right - innerWidth) < 1"
         )
-        _show_task_update(page, _LONG_REPORT)
         geo = _geometry(page)
+        assert [h["text"] for h in geo["headers"]] == [first_title, "Extra"]
         assert [h["expanded"] for h in geo["headers"]] == ["true", "true"]
         close = page.locator("#meta-close").bounding_box()
         assert close is not None
@@ -1184,42 +1410,59 @@ def test_mobile_drawer_has_the_same_sections_clear_of_the_close_button(
         assert geo["headers"][0]["toggleRight"] <= close["x"] + 1, (geo["headers"][0], close)
         assert geo["extraScrolls"] is True
         assert geo["resizers"][0]["handle"] is True
-        # So does the task's refresh button, at the end of that header:
-        # its whole face takes the tap.
-        hit = page.evaluate(_REFRESH_BESIDE_CLOSE_JS)
-        assert hit["refreshRight"] <= hit["closeLeft"], hit
-        assert hit["hitsRefresh"] is True, hit
 
-        _toggle(page, "meta-section-info")
+        _toggle(page, "meta-users")
         geo = _geometry(page)
-        assert geo["infoShown"] is False
+        assert geo["machinesShown"] is False
         assert geo["headers"][0]["expanded"] == "false"
         assert geo["extraBottom"] == pytest.approx(geo["sectionsBottom"], abs=2)
+
+        # The task's refresh button left the drawer's first header
+        # with the task's progress: once the drawer is closed it shows
+        # in the chat, in the open Task Info line of the running task,
+        # and its whole face takes the tap there.
+        page.locator("#meta-close").click()
+        page.wait_for_function(
+            "() => { const panel = document.getElementById('meta-panel');"
+            " return panel.getAnimations().length === 0"
+            " && panel.getBoundingClientRect().left >= innerWidth - 1; }"
+        )
+        _show_task_update(page, _LONG_REPORT)
+        assert page.evaluate(_REFRESH_TAKES_TAP_JS)
     finally:
         page.close()
 
 
 _THREE_GEOMETRY_JS = """
 () => {
+  FIRST_BODY
   const height = id => document.getElementById(id).getBoundingClientRect().height;
   const more = document.getElementById('meta-more-body');
   const hdr = document.querySelector('#meta-section-more .meta-section-hdr');
-  const resizer = document.querySelector('#meta-section-info + .meta-section-resizer');
+  const resizer = document.querySelector('#meta-users + .meta-section-resizer');
   return {
     moreShown: hdr.getClientRects().length > 0 || more.getClientRects().length > 0,
     moreHeight: height('meta-more-body'),
     moreBottom: more.getBoundingClientRect().bottom,
-    infoHeight: height('meta-section-info-body'),
+    machinesHeight: firstBody().getBoundingClientRect().height,
     extraHeight: height('meta-extra-body'),
     valueNow: resizer.getAttribute('aria-valuenow'),
     valueMax: resizer.getAttribute('aria-valuemax'),
   };
 }
-"""
+""".replace("FIRST_BODY", _FIRST_BODY_JS)
+
+
+def _page_round(height: float) -> int:
+    """*height* rounded as the page rounds what it stores (``Math.round``):
+    a half goes up, where ``round`` takes it to the even side.  A body
+    that takes what the bodies below leave it ends on a half pixel, as
+    the strip under the panels does."""
+    return math.floor(height + 0.5)
 
 
 def test_a_third_section_stacks_resizes_and_hides(
-    browser: Browser, three_sections_url: str
+    browser: Browser, three_sections_url: str, first_title: str
 ) -> None:
     """Panels added per the chat.html recipe take part in the stack:
     each takes an equal share, gets its own separator, yields its share
@@ -1229,7 +1472,7 @@ def test_a_third_section_stacks_resizes_and_hides(
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
         geo = _geometry(page)
-        assert [h["text"] for h in geo["headers"]] == ["Task Info", "Extra", "More"]
+        assert [h["text"] for h in geo["headers"]] == [first_title, "Extra", "More"]
         assert [h["expanded"] for h in geo["headers"]] == ["true", "true", "true"]
         # The three bodies share the panel equally; More, last, reaches
         # the bottom.
@@ -1237,22 +1480,22 @@ def test_a_third_section_stacks_resizes_and_hides(
         assert [r["handle"] for r in geo["resizers"]] == [True, True, False]
         before = page.evaluate(_THREE_GEOMETRY_JS)
         assert before["moreBottom"] == pytest.approx(geo["sectionsBottom"], abs=2), before
-        assert before["extraHeight"] == pytest.approx(before["infoHeight"], abs=1), before
-        assert before["moreHeight"] == pytest.approx(before["infoHeight"], abs=1), before
+        assert before["extraHeight"] == pytest.approx(before["machinesHeight"], abs=1), before
+        assert before["moreHeight"] == pytest.approx(before["machinesHeight"], abs=1), before
 
-        # Dragging the Task Info separator down grows its body by the
-        # full 100px, taken equally from the two bodies below; the
+        # Dragging the separator under Machines down grows its body by
+        # the full 100px, taken equally from the two bodies below; the
         # requested height is the rendered height, and aria-valuenow
         # reports it.
         _drag_separator_by(page, 100)
         after = page.evaluate(_THREE_GEOMETRY_JS)
-        assert after["infoHeight"] == pytest.approx(before["infoHeight"] + 100, abs=2), (
+        assert after["machinesHeight"] == pytest.approx(before["machinesHeight"] + 100, abs=2), (
             before,
             after,
         )
         assert after["extraHeight"] == pytest.approx(before["extraHeight"] - 50, abs=2)
         assert after["moreHeight"] == pytest.approx(before["moreHeight"] - 50, abs=2)
-        assert after["valueNow"] == str(round(after["infoHeight"]))
+        assert after["valueNow"] == str(round(after["machinesHeight"]))
 
         # A drag further than the space below can give stops where the
         # space ends: every body below keeps the minimum height
@@ -1262,7 +1505,7 @@ def test_a_third_section_stacks_resizes_and_hides(
         # what shows.
         _drag_separator_by(page, 2000)
         capped = page.evaluate(_THREE_GEOMETRY_JS)
-        assert capped["valueNow"] == str(round(capped["infoHeight"])), capped
+        assert capped["valueNow"] == str(_page_round(capped["machinesHeight"])), capped
         assert capped["valueMax"] == capped["valueNow"], capped
         assert capped["extraHeight"] > 40, capped
         assert capped["moreHeight"] == pytest.approx(capped["extraHeight"], abs=1), capped
@@ -1286,35 +1529,39 @@ def test_long_error_status_scrolls_instead_of_pushing_the_report_out(
     browser: Browser, remote_url: str
 ) -> None:
     """A long agent error fills the status line of the task's progress;
-    the status is capped and scrolls, so in a short panel the report
-    under it still starts inside the Task Info body."""
-    page = _open_page(browser, remote_url, 1200, height=250)
+    the status is capped and scrolls, so in a short window the report
+    under it still starts inside the chat once the Task Info line that
+    holds the two is scrolled to the chat's top."""
+    page = _open_page(browser, remote_url, 1200, height=400)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
         _show_task_update(page, _LONG_REPORT, error="task-update agent failed: " + "x" * 800)
         state = page.evaluate(
             """
             () => {
-              const top = id => document.getElementById(id).getBoundingClientRect().top;
+              const box = sel => document.querySelector(sel).getBoundingClientRect();
+              document.querySelector('#task-info > .tc-h').scrollIntoView({block: 'start'});
               const status = document.getElementById('meta-info-status');
-              const body = document.getElementById('meta-section-info-body');
+              const body = document.getElementById('task-info-body');
               return {
                 statusScrolls: status.scrollHeight > status.clientHeight + 1,
-                statusTop: top('meta-info-status'),
-                reportTop: top('meta-info-content'),
-                bodyTop: top('meta-section-info-body'),
-                bodyBottom: body.getBoundingClientRect().bottom,
-                panelBottom: document.getElementById('meta-panel').getBoundingClientRect().bottom,
+                statusTop: box('#meta-info-status').top,
+                reportTop: box('#meta-info-content').top,
+                contentTop: box('#task-info-body').top
+                  + parseFloat(getComputedStyle(body).paddingTop),
+                headerTop: box('#task-info > .tc-h').top,
+                chatTop: box('#output').top,
+                chatBottom: box('#output').bottom,
               };
             }
             """
         )
         assert state["statusScrolls"] is True, state
-        assert state["statusTop"] == pytest.approx(state["bodyTop"], abs=1), state
-        # Under the capped status the body shows two lines of the
-        # report at least.
-        assert state["reportTop"] < state["bodyBottom"] - 30, state
-        assert state["bodyBottom"] <= state["panelBottom"], state
+        assert state["statusTop"] == pytest.approx(state["contentTop"], abs=1), state
+        # The line's header is in the chat, the capped status under it,
+        # and the chat shows two lines of the report at least.
+        assert state["chatTop"] <= state["headerTop"] < state["statusTop"], state
+        assert state["reportTop"] < state["chatBottom"] - 30, state
     finally:
         page.close()
 
@@ -1776,6 +2023,7 @@ _GLOBAL_GEOMETRY_JS = """
   const rect = id => document.getElementById(id).getBoundingClientRect();
   const apps = document.getElementById('meta-apps-list');
   return {
+    // The sections end where the strip along the panel's bottom begins.
     sectionsBottom: rect('meta-footer').top,
     scheduleTop: rect('meta-schedule-body').top,
     scheduleHeight: rect('meta-schedule-body').height,
@@ -1797,7 +2045,6 @@ _GLOBAL_GEOMETRY_JS = """
       '#meta-recommendations-list .sidebar-panel-name')).map(e => e.textContent),
     share: parseFloat(document.getElementById('meta-panel').style.getPropertyValue(
       '--meta-body-share')),
-    infoHeight: rect('meta-section-info-body').height,
     appsScrolls: apps.scrollHeight > apps.clientHeight + 1,
     headers: Array.from(document.querySelectorAll('#meta-panel .meta-section-hdr'))
       .filter(h => h.getClientRects().length > 0)
@@ -1839,15 +2086,14 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
         _deliver(page, _spend_report())
         _deliver(page, _TWO_TASKS)
         geo = page.evaluate(_GLOBAL_GEOMETRY_JS)
-        # No running task: Task Info, Machines, Skills · Extensions ·
-        # Plugins, Connectors · Schedule · Spend (the Apps section) and,
-        # last, the pinned Recommendations are on screen under their
-        # headers.
+        # Machines, Skills · Extensions · Plugins, Connectors · Schedule
+        # · Spend (the Apps section) and, last, the pinned
+        # Recommendations are on screen under their headers.
         assert geo["headers"] == [
-            "Task Info", "Machines", "Skills · Extensions · Plugins",
+            "Machines", "Skills · Extensions · Plugins",
             "Connectors · Schedule · Spend", "Recommendations",
         ], geo
-        # The four bodies that share are equally tall (of the Apps
+        # The three bodies that share are equally tall (of the Apps
         # section's three, the one of the tab that is picked: the
         # Connectors grid) and Apps scrolls; the pinned Recommendations
         # body, last, is its card (cut at an equal share on this
@@ -1858,7 +2104,6 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
         assert geo["skillsHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
         assert geo["skills"] == ["pdf", "web-design"], geo
         assert geo["skillsStatus"] == "2 skills available"
-        assert geo["infoHeight"] == pytest.approx(geo["appsHeight"], abs=1), geo
         assert 0 < geo["recommendationsHeight"] <= geo["share"] + 0.5 <= geo["appsHeight"] + 1, geo
         assert geo["recommendations"] == ["Fix the parser", "Run the tests"], geo
         assert geo["appsBottom"] < geo["recommendationsBottom"], geo
@@ -1945,38 +2190,43 @@ def test_schedule_and_apps_sections_fill_scroll_and_launch_a_connect_task(
 
 
 def test_a_long_task_update_leaves_the_apps_list_a_usable_share(
-    browser: Browser, remote_url: str
+    browser: Browser, remote_url: str, first_rows: dict[str, object]
 ) -> None:
-    """A long task update leaves Task Info, above the Apps grid, its
-    equal share: its body scrolls instead of squeezing the Apps grid,
-    whose first row of tiles stays in view."""
+    """A long task update is the chat's to show: the side panel's
+    sections are as tall with it as without.  A long body above the
+    Apps grid (Machines, with more rows than fit) keeps its equal
+    share and scrolls instead of squeezing the grid, whose first row
+    of tiles stays in view."""
     page = _open_page(browser, remote_url, 1200, height=700, global_sections=True)
     try:
         page.wait_for_selector("body.remote-desktop", state="attached")
         _deliver(page, {"type": "cronJobs", "jobs": []})
         _deliver(page, {"type": "appsStatus", "apps": _APPS, "checkedAt": 1})
+        _deliver(page, first_rows)
+        look = """() => {
+          FIRST_BODY
+          const r = id => document.getElementById(id).getBoundingClientRect();
+          const c = firstBody();
+          const tile = document.querySelector('#meta-apps-list .app-tile');
+          return {apps: r('meta-apps-list').height,
+                  machines: c.getBoundingClientRect().height,
+                  panel: r('meta-panel').height,
+                  tileBottom: tile.getBoundingClientRect().bottom - r('meta-apps-list').top,
+                  machinesScrolls: c.scrollHeight > c.clientHeight + 1};
+        }""".replace("FIRST_BODY", _FIRST_BODY_JS)
+        before = page.evaluate(look)
         _show_task_update(page, _LONG_REPORT)
-        geo = page.evaluate(
-            """() => {
-              const r = id => document.getElementById(id).getBoundingClientRect();
-              const c = document.getElementById('meta-section-info-body');
-              const tile = document.querySelector('#meta-apps-list .app-tile');
-              return {apps: r('meta-apps-list').height,
-                      info: r('meta-section-info-body').height,
-                      panel: r('meta-panel').height,
-                      tileBottom: tile.getBoundingClientRect().bottom - r('meta-apps-list').top,
-                      infoScrolls: c.scrollHeight > c.clientHeight + 1};
-            }"""
-        )
-        # Six equal shares of a 700px panel after the headers, status
-        # lines, the Skills search row, the separators and the tools
-        # footer leave the Apps grid about 47px at the 13px root size
-        # (Recommendations, with no task, is hidden): its first row of
+        geo = page.evaluate(look)
+        assert geo == before, (before, geo)
+        # Three equal shares of a 700px panel after the headers, status
+        # lines, the Skills search row, the separators and the bottom
+        # strip leave the Apps grid about 128px at the 13px root size
+        # (Recommendations, with no reply, is hidden): its first row of
         # 30px tiles is in view whole.
         assert geo["apps"] >= 24, geo
         assert geo["tileBottom"] <= geo["apps"], geo
-        assert geo["info"] == pytest.approx(geo["apps"], abs=1), geo
-        assert geo["infoScrolls"], geo
+        assert geo["machines"] == pytest.approx(geo["apps"], abs=1), geo
+        assert geo["machinesScrolls"], geo
     finally:
         page.close()
 
@@ -2063,7 +2313,9 @@ def test_every_connector_is_a_logo_in_colour_when_connected_and_grey_when_not(
                 if connected:
                     assert tile["stands"] >= 3, tile
                 else:
-                    assert tile["colour"] <= 12, tile
+                    # Grey here is the palette's slate: its faint text
+                    # (#8391a0 dark, #5b6778 light) is 29 from grey.
+                    assert tile["colour"] <= 30, tile
             monograms = [tile["monogram"] for tile in tiles.values() if tile["monogram"]]
             assert len(set(monograms)) == len(monograms), monograms
             assert all(len(monogram) == 2 for monogram in monograms), monograms
@@ -2105,9 +2357,12 @@ _APP_GRID_JS = """
 }
 """
 
+# The phone's drawer is open and at rest: its slide-in is over (a box
+# read during the slide's last frames is a fraction of a pixel off).
 _DRAWER_OPEN_JS = (
-    "() => Math.abs(document.getElementById('meta-panel')"
-    ".getBoundingClientRect().right - innerWidth) < 1"
+    "() => { const panel = document.getElementById('meta-panel');"
+    " return panel.getAnimations().length === 0"
+    " && Math.abs(panel.getBoundingClientRect().right - innerWidth) < 1; }"
 )
 
 # The boxes of the Connectors grid's tiles and of the window of an
@@ -2136,14 +2391,16 @@ _APP_BOXES_JS = """
 # Whether the open window of an app's accounts fits: `out` names what
 # of it sticks out of its box sideways or is cut short on its line,
 # `cut` is how much the panel, which does not scroll, cuts off, in the
-# whole pixels a browser counts, and `gap` how far from the panel's
-# bottom edge the bottom strip ends, in hundredths of a pixel: half a
+# whole pixels a browser counts, and `gap` how far under the last
+# section the bottom strip begins and how far over the panel's bottom
+# edge it ends (`_STRIP_PLACE_JS`), in hundredths of a pixel: half a
 # pixel of the strip under the edge is nothing to `cut`.
 _APP_WINDOW_FIT_JS = """
 () => {
+  STRIP_PLACE
   const panel = document.getElementById('meta-panel');
-  const strip = document.getElementById('meta-footer');
-  const gap = panel.getBoundingClientRect().bottom - strip.getBoundingClientRect().bottom;
+  const place = stripPlace();
+  const hundredths = px => Math.round(100 * px) / 100;
   const pane = document.querySelector('#meta-apps-list .app-accounts-window');
   const box = pane.getBoundingClientRect();
   const out = [];
@@ -2154,9 +2411,13 @@ _APP_WINDOW_FIT_JS = """
         (el.tagName !== 'INPUT' && el.scrollWidth > el.clientWidth + 1))
       out.push((el.textContent || el.getAttribute('aria-label')).slice(0, 30));
   }
-  return {out, cut: panel.scrollHeight - panel.clientHeight, gap: Math.round(100 * gap) / 100};
+  return {
+    out,
+    cut: panel.scrollHeight - panel.clientHeight,
+    gap: [hundredths(place.over), hundredths(place.under)],
+  };
 }
-"""
+""".replace("STRIP_PLACE", _STRIP_PLACE_JS)
 
 
 def _apps_with_accounts(accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2216,6 +2477,9 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
         assert grid["right"] == pytest.approx(0, abs=0.5), grid
         assert not grid["overflows"], grid
         assert grid["perRow"] >= per_row and cell <= grid["cell"] < 1.5 * cell, grid
+        # The grid's body, the last of the panel, ends where the strip
+        # begins, and the strip at the panel's bottom edge.
+        _check_the_strip_ends_the_panel(page)
 
         # The window of the accounts of the connected app, whose tile is
         # the first, opens in the grid: a box under the first row and as
@@ -2250,7 +2514,7 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
         # off: as it opened, with the question of an account's trash,
         # and with the form that adds an account.
         window = _app_window(page)
-        fits = {"out": [], "cut": 0, "gap": 0}
+        fits = {"out": [], "cut": 0, "gap": [0, 0]}
         assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
         _press(window.locator(".sidebar-item-delete").first, touch)
         assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
@@ -2261,8 +2525,8 @@ def test_the_connectors_grid_fills_the_panel_column_with_square_tiles(
         # scrolls to the rest of the window, and stays where it was
         # scrolled to when the viewport gets shorter; the last account
         # can be reached.  634px leave the bodies of the 120px panel
-        # what 600px left them before the strip had the Office button:
-        # its seven buttons wrap onto four rows there, one more (34px).
+        # about 50px each: its strip wraps its six buttons onto three
+        # rows there (105px).
         many = [{"name": f"account_{i:02d}", "channel": None} for i in range(12)]
         _deliver(page, {"type": "appsStatus", "apps": _apps_with_accounts(many), "checkedAt": 3})
         assert page.evaluate(_APP_WINDOW_FIT_JS) == fits
@@ -2449,9 +2713,11 @@ def test_a_connector_is_named_by_the_pointer_and_the_keyboard_and_enter_opens_it
         page.locator("#task-input").hover()
         assert status.text_content() == count
 
-        # From the picked tab of the strip, Tab stops at the connected
-        # apps first.
+        # From the picked tab of the strip, Tab stops at the search box,
+        # then at the connected apps first.
         page.locator("#meta-apps-tab").focus()
+        page.keyboard.press("Tab")
+        assert page.evaluate("document.activeElement.id") == "meta-apps-query"
         for name, text in (("github", github), ("whatsapp", whatsapp)):
             page.keyboard.press("Tab")
             assert page.evaluate(_FOCUSED_TILE_JS) == name
@@ -2949,7 +3215,7 @@ def test_the_example_line_wraps_folds_with_its_section_and_inserts_its_command(
         # A window so short that a body has no more than a row's room:
         # the line gives that room to the rows, and a tall window brings
         # it back.
-        page.set_viewport_size({"width": width, "height": 500})
+        page.set_viewport_size({"width": width, "height": 420})
         page.locator("#meta-schedule-pane .meta-section-example").wait_for(state="hidden")
         assert example()["rowOffset"] == pytest.approx(0, abs=0.5)
         page.set_viewport_size({"width": width, "height": 900})
@@ -2972,7 +3238,7 @@ def test_the_example_line_wraps_folds_with_its_section_and_inserts_its_command(
         page.close()
 
 
-# Each surface that shows the task-info panel, as (viewport width, JS
+# Each surface that shows the side panel, as (viewport width, JS
 # run after boot).  The remote page boots as the desktop dock (wide) or
 # the mobile drawer (narrow, opened from its footer button).
 _SURFACES = {
@@ -2980,15 +3246,18 @@ _SURFACES = {
     "remote mobile drawer": (500, "document.getElementById('meta-drawer-btn').click();"),
 }
 
-# The heights of the four bodies that share the panel, the last of
+# The heights of the three bodies that share the panel, the last of
 # them the body with the given id (that of the pane which Connectors ·
 # Schedule · Spend shows), then that of the pinned Recommendations
 # body.
 _BODY_HEIGHTS_JS = """
-shown => ['meta-section-info-body', 'meta-machines-pane', 'meta-skills-body', shown,
-          'meta-recommendations-list']
-  .map(id => document.getElementById(id).getBoundingClientRect().height)
-"""
+shown => {
+  FIRST_BODY
+  const others = ['meta-skills-body', shown, 'meta-recommendations-list'];
+  return [firstBody(), ...others.map(id => document.getElementById(id))]
+    .map(body => body.getBoundingClientRect().height);
+}
+""".replace("FIRST_BODY", _FIRST_BODY_JS)
 
 # The tabs of Connectors · Schedule · Spend, each with its pane's body.
 _APPS_TABS = [
@@ -3000,16 +3269,17 @@ _APPS_TABS = [
 
 @pytest.mark.parametrize("surface", list(_SURFACES))
 def test_every_surface_gives_the_expanded_sections_equal_heights(
-    browser: Browser, remote_url: str, surface: str
+    browser: Browser, remote_url: str, first_rows: dict[str, object], surface: str
 ) -> None:
-    """All five sections of this page expanded (it has no workspace to
-    browse): the bodies of the four that fold are equally tall by
+    """All four sections of this page expanded (it has no workspace to
+    browse): the bodies of the three that fold are equally tall by
     default on every surface, whatever their content and whichever tab
     Connectors · Schedule · Spend shows, and the pinned Recommendations
-    body is its card.  Dragging the Machines / Skills boundary moves
-    only that boundary: the body above Machines keeps its height, the
-    two below that boundary absorb the loss between them, and the card
-    keeps its height."""
+    body is its card, right over the strip that ends the panel.
+    Dragging the Machines / Skills boundary moves only that boundary:
+    the two bodies below it absorb the loss between them, and the card
+    and the strip stay as they are.  Dragging the next boundary, under
+    Skills, leaves the body of Machines, above it, as it is."""
     width, setup = _SURFACES[surface]
     page = _open_page(browser, remote_url, width, height=900, global_sections=True)
     try:
@@ -3024,38 +3294,39 @@ def test_every_surface_gives_the_expanded_sections_equal_heights(
         _deliver(page, {"type": "appsStatus", "apps": _APPS, "checkedAt": 1})
         _deliver(page, _spend_report())
         _deliver(page, _TWO_TASKS)
-        # A long task update, so Task Info has more than its share to
-        # show.
-        _show_task_update(page, _LONG_REPORT)
+        # More machines than fit, so Machines has more than its share
+        # to show.
+        _deliver(page, first_rows)
         for tab, body in _APPS_TABS:
             _pick_tab(page, tab)
             *heights, card = page.evaluate(_BODY_HEIGHTS_JS, body)
             assert min(heights) > 40, (tab, heights)
             assert max(heights) - min(heights) <= 1, (tab, heights)
             assert 20 < card < min(heights), (tab, card, heights)
+            _check_the_strip_ends_the_panel(page)
         # The last tab stays picked for the drag.
         shown = _APPS_TABS[-1][1]
         *heights, card = page.evaluate(_BODY_HEIGHTS_JS, shown)
 
-        resizer = page.locator("#meta-users + .meta-section-resizer")
-        box = resizer.bounding_box()
-        assert box is not None
-        x = box["x"] + box["width"] / 2
-        y = box["y"] + box["height"] / 2
-        page.mouse.move(x, y)
-        page.mouse.down()
-        page.mouse.move(x, y + 30, steps=6)
-        page.mouse.up()
+        _drag_separator_by(page, 30)
         *dragged, dragged_card = page.evaluate(_BODY_HEIGHTS_JS, shown)
         assert dragged_card == card, (card, dragged_card)
-        assert dragged[0] == pytest.approx(heights[0], abs=1), (heights, dragged)
-        assert dragged[1] == pytest.approx(heights[1] + 30, abs=2), (heights, dragged)
-        assert all(d < h for d, h in zip(dragged[2:], heights[2:], strict=True)), (
+        assert dragged[0] == pytest.approx(heights[0] + 30, abs=2), (heights, dragged)
+        assert all(d < h for d, h in zip(dragged[1:], heights[1:], strict=True)), (
             heights, dragged,
         )
-        assert sum(dragged[2:]) == pytest.approx(sum(heights[2:]) - 30, abs=2), (
+        assert sum(dragged[1:]) == pytest.approx(sum(heights[1:]) - 30, abs=2), (
             heights, dragged,
         )
+
+        _drag_separator_by(page, 20, after="meta-skills")
+        *again, again_card = page.evaluate(_BODY_HEIGHTS_JS, shown)
+        assert again_card == card, (card, again_card)
+        assert again[0] == pytest.approx(dragged[0], abs=1), (dragged, again)
+        assert again[1] == pytest.approx(dragged[1] + 20, abs=2), (dragged, again)
+        assert again[2] == pytest.approx(dragged[2] - 20, abs=2), (dragged, again)
+        # The drags moved the sections' boundaries, not the strip.
+        _check_the_strip_ends_the_panel(page)
     finally:
         page.close()
 
@@ -3080,8 +3351,8 @@ _DAY_LABEL = "#history-list .history-day-sep"
 
 # Reads the font of the elements at two selectors (a chat's summary and
 # a day label), of each kind of row and of each kind of detail in the
-# task-info panel, and of the Chats search field and the fields of an
-# inline form.
+# side panel and in the chat's Task Info line, and of the Chats search
+# field and the fields of an inline form.
 _FONTS_JS = """
 ([summary, label]) => {
   const font = selector => {
@@ -3121,11 +3392,12 @@ _FONTS_JS = """
 """
 
 # Reads the font ("family | size | weight | style") of the elements at
-# two selectors and of every element the task-info panel shows text in,
-# each named by its class, id or tag; the code a report quotes is kept
-# apart.  The drawer's close button is a glyph, not text.
+# two selectors and of every element that shows text inside the one at
+# a third (the side panel, the chat's Task Info line), each named by
+# its class, id or tag; the code a report quotes is kept apart.  The
+# drawer's close button is a glyph, not text.
 _SHOWN_FONTS_JS = """
-([row, label]) => {
+([row, label, root]) => {
   const font = el => {
     const cs = getComputedStyle(el);
     return [cs.fontFamily, cs.fontSize, cs.fontWeight, cs.fontStyle].join(' | ');
@@ -3133,7 +3405,7 @@ _SHOWN_FONTS_JS = """
   const shown = {};
   const code = {};
   const walker = document.createTreeWalker(
-    document.getElementById('meta-panel'), NodeFilter.SHOW_TEXT);
+    document.querySelector(root), NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const el = node.parentElement;
     if (!node.nodeValue.trim() || el.id === 'meta-close') continue;
@@ -3152,8 +3424,12 @@ _SHOWN_FONTS_JS = """
 """
 
 
-def shown_panel_fonts(page: Page, row_selector: str, label_selector: str) -> str:
-    """Check the font of every text the task-info panel shows.
+def shown_panel_fonts(
+    page: Page, row_selector: str, label_selector: str, root: str = "#meta-panel"
+) -> str:
+    """Check the font of every text the side panel shows, or of every
+    text inside the element at ``root`` when another is named (the
+    chat's Task Info line).
 
     All of it is in the family and style of the element at
     ``row_selector``, at that element's size or at the size of the
@@ -3165,7 +3441,7 @@ def shown_panel_fonts(page: Page, row_selector: str, label_selector: str) -> str
         by spaces, for the caller to check that the text it is about was
         on screen.
     """
-    fonts = page.evaluate(_SHOWN_FONTS_JS, [row_selector, label_selector])
+    fonts = page.evaluate(_SHOWN_FONTS_JS, [row_selector, label_selector, root])
     family, row_size, _, style = fonts["row"].split(" | ")
     label_size = fonts["label"].split(" | ")[1]
     assert row_size.endswith("px") and label_size != row_size, fonts
@@ -3182,6 +3458,17 @@ def shown_panel_fonts(page: Page, row_selector: str, label_selector: str) -> str
         assert [size, weight, code_style] == [label_size, "400", style], (key, elements)
         names += elements
     return " ".join(names)
+
+
+def _unfold_and_edit_the_jobs(page: Page) -> None:
+    """Bring on show every text the Schedule's rows have: the last
+    job's row is unfolded (its prompt and its next run are behind the
+    fold), and the first job's editor is open in its row, from the
+    Edit button in the menu that the row's "…" button opens."""
+    rows = page.locator(".sched-row")
+    rows.last.locator("button[aria-label='Details']").click()
+    rows.first.locator("button[aria-label='Job actions']").click()
+    rows.first.locator("button[aria-label='Edit the job']").click()
 
 
 def _deliver_global_sections(page: Page) -> None:
@@ -3213,35 +3500,36 @@ _REPORT = (
 def test_the_panel_text_is_set_like_the_chats_sidebar(
     browser: Browser, remote_url: str, surface: str
 ) -> None:
-    """The task-info panel has the Chats sidebar's two fonts and no
-    other.  A row's text (a Task Info row, the status line and report
-    of the task's progress, the name of a job or a model, a
-    recommendation, a skill, a section's status line or its example
-    line) has the font of a chat's summary: the same family, size,
-    weight, style and line height.
-    What is secondary to a row (a job's next-run line, a badge, a
-    group label, a form's label, what a skill's check found) has the
-    family and size of a day label, and a form's field
+    """The side panel has the Chats sidebar's two fonts and no other,
+    and so has the Task Info line of the chat.  A row's text (a Task
+    Info row, the status line and report of the task's progress, the
+    name of a job or a model, a recommendation, a skill, a section's
+    status line or its example line) has the font of a chat's summary:
+    the same family, size, weight, style and line height.
+    What is secondary to a row (the outcome of a job's last run, a
+    badge, a group label, a form's label, what a skill's check found)
+    has the family and size of a day label, and a form's field
     and the Skills search field are set as the Chats search field.
-    Every other piece of text in the panel is in that family at one of
-    those two sizes, at the regular or the medium weight.  The report
-    keeps to it whatever it is written in: a heading is a label over its
-    part, bold text and a table's header are the medium weight, and code
-    is the code face at the label's size."""
+    Every other piece of text in the panel and in the line is in that
+    family at one of those two sizes, at the regular or the medium
+    weight.  The report keeps to it whatever it is written in: a
+    heading is a label over its part, bold text and a table's header
+    are the medium weight, and code is the code face at the label's
+    size."""
     width, setup = _SURFACES[surface]
     page = _open_page(browser, remote_url, width, global_sections=True)
     try:
         page.evaluate(f"() => {{ {setup} }}")
         page.evaluate(_LIST_ONE_CHAT_JS)
         _deliver_global_sections(page)
-        # Every section is expanded until a task starts; the task then
-        # folds all but Task Info, which it fills.  Connectors ·
-        # Schedule · Spend shows one pane at a time: the panel's texts
-        # are checked behind each of its tabs, the Schedule's with a
-        # job's editor open, the panel's one inline form.
+        # Every section is expanded.  Connectors · Schedule · Spend
+        # shows one pane at a time: the panel's texts are checked
+        # behind each of its tabs, the Schedule's with a job's row
+        # unfolded and another job's editor open, the panel's one
+        # inline form.
         behind_tabs = [shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL)]
         _pick_tab(page, "meta-schedule-tab")
-        page.locator(".sched-row button[aria-label='Edit the job']").first.click()
+        _unfold_and_edit_the_jobs(page)
         behind_tabs.append(shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL))
         _pick_tab(page, "meta-spend-tab")
         behind_tabs.append(shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL))
@@ -3250,13 +3538,17 @@ def test_the_panel_text_is_set_like_the_chats_sidebar(
             "sidebar-panel-name", "sidebar-panel-sub", "app-monogram", "spend-model-name",
             "sidebar-inline-form-label", "skill-state review", "skill-state added",
             "skill-severity medium", "skill-finding-where", "skill-add-anyway", "skill-cancel",
-            "meta-section-example", "meta-example-cmd", "meta-tab",
+            "meta-section-example", "meta-example-cmd", "meta-tab", "sched-what", "sched-last",
         ):
             assert name in idle, (name, idle)
         # The recommendation on show was among the texts checked.
         assert page.locator(".recommendation-row:not([inert])").is_visible()
-        _show_task_update(page, _REPORT)
-        running = shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL)
+        # The texts of a running task's Task Info line, open in the
+        # chat: its header, its progress (the status line of a dated
+        # update, the report), its rows.
+        now = int(datetime.datetime.now().timestamp() * 1000)
+        _show_task_update(page, _REPORT, updatedAt=now)
+        running = shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL, root="#task-info")
         assert "meta-info-status" in running and "meta-value" in running, running
         assert {"H1", "H2", "H4", "STRONG", "B", "TH", "TD", "CODE"} <= set(running.split())
         fonts = page.evaluate(_FONTS_JS, [_CHAT_SUMMARY, _DAY_LABEL])
@@ -3304,16 +3596,16 @@ _FOCUS_RING_JS = """
 """
 
 
-@pytest.mark.parametrize("touch", [False, True], ids=["desktop dock", "phone drawer"])
+@pytest.mark.parametrize("touch", [False, True], ids=["desktop", "phone"])
 def test_the_tags_row_shows_and_edits_the_tags_of_the_task(
     browser: Browser, remote_url: str, touch: bool
 ) -> None:
-    """The Tags row in a real browser: three tags, an edit by pointer and
-    by keyboard, one tag, and every tag at once.  The chips and their
-    buttons are set in the panel's fonts; the chips wrap inside the
-    panel; a remove button takes a finger on a phone (24px at least)
-    and shows the keyboard focus; the lone tag of a task cannot be
-    removed."""
+    """The Tags row in a real browser, in the open Task Info line of
+    the chat's task: three tags, an edit by pointer and by keyboard,
+    one tag, and every tag at once.  The chips and their buttons are
+    set in the side panel's fonts; the chips wrap inside the line; a
+    remove button takes a finger on a phone (24px at least) and shows
+    the keyboard focus; the lone tag of a task cannot be removed."""
     page = _open_page(browser, remote_url, *((390, 844) if touch else (1400, 900)), touch=touch)
     task_id = "a" * 32
 
@@ -3330,12 +3622,15 @@ def test_the_tags_row_shows_and_edits_the_tags_of_the_task(
         return [m["tags"] for m in posted]
 
     try:
+        # The task's text opens the transcript; the Task Info line
+        # follows it, folded, and the reader opens it.
+        _deliver(page, {"type": "setTaskText", "text": "Compare the two parsers"})
+        _deliver(page, {"type": "clear"})
+        header = page.locator("#output > .task-panel + #task-info > .tc-h")
         if touch:
-            page.locator("#meta-drawer-btn").tap()
-            page.wait_for_function(
-                "() => Math.abs(document.getElementById('meta-panel')"
-                ".getBoundingClientRect().right - innerWidth) < 1"
-            )
+            header.tap()
+        else:
+            header.click()
         page.evaluate(_LIST_ONE_CHAT_JS)
         # Held up: the shim's next failed attempt to reach a daemon would
         # report it down, which releases an edit that awaits its answer
@@ -3349,7 +3644,7 @@ def test_the_tags_row_shows_and_edits_the_tags_of_the_task(
         assert row["chips"] == ["work", "coding", "testing"] and len(row["removes"]) == 3
         rest = [name for name in ALL_TAGS if name not in row["chips"]]
         assert row["options"] == ["+ Add tag", *rest] and row["overflows"] is False
-        shown = shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL).split()
+        shown = shown_panel_fonts(page, _CHAT_SUMMARY, _DAY_LABEL, root="#task-info").split()
         assert {"meta-tag", "meta-tag-remove"} <= set(shown), shown
         if touch:
             assert min(row["removes"]) >= 24, row
@@ -3430,10 +3725,12 @@ def test_a_panel_row_is_boxed_like_a_chat_row(
     list that overflows scrolls at the panel's edge, and its rows are as
     wide as the rows of a list that does not overflow.  The rows of a
     pane of Connectors · Schedule · Spend are measured behind its tab,
-    in a window short enough (600px) for the 40 connectors to overflow
-    their body on either surface."""
+    in a window short enough (500px) for the 40 connectors to overflow
+    their body on either surface: the drawer's three rows of them need
+    88px, and a 600px window gives each of the three bodies that share
+    it 93px."""
     width, setup = _SURFACES[surface]
-    page = _open_page(browser, remote_url, width, height=600, global_sections=True)
+    page = _open_page(browser, remote_url, width, height=500, global_sections=True)
     try:
         page.evaluate(f"() => {{ {setup} }}")
         page.evaluate(_LIST_ONE_CHAT_JS)
@@ -3467,6 +3764,9 @@ def test_a_panel_row_is_boxed_like_a_chat_row(
 
 _MINIMUM_GEOMETRY_JS = """
 () => {
+  FIRST_BODY
+  STRIP_PLACE
+  const place = stripPlace();
   const panel = document.getElementById('meta-panel');
   const rect = id => document.getElementById(id).getBoundingClientRect();
   const list = document.getElementById('meta-schedule-body');
@@ -3476,8 +3776,7 @@ _MINIMUM_GEOMETRY_JS = """
   return {
     share,
     minimum: Math.min(5 * rem, share / 2),
-    infoHeight: rect('meta-section-info-body').height,
-    machinesHeight: rect('meta-machines-pane').height,
+    machinesHeight: firstBody().getBoundingClientRect().height,
     skillsHeight: rect('meta-skills-body').height,
     scheduleHeight: rect('meta-schedule-body').height,
     recommendationsHeight: rect('meta-recommendations-list').height,
@@ -3487,9 +3786,10 @@ _MINIMUM_GEOMETRY_JS = """
       && row.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom + 0.5,
     panelOverflows: panel.scrollHeight > panel.clientHeight + 1,
     // By how much the panel's content is taller than the panel, and
-    // how far above the panel's bottom edge the bottom strip ends.
+    // how far under the last section the bottom strip begins and how
+    // far over the panel's bottom edge it ends.
     overflow: panel.scrollHeight - panel.clientHeight,
-    stripGap: panel.getBoundingClientRect().bottom - rect('meta-footer').bottom,
+    stripGap: [place.over, place.under],
     // The shown sections' headers (the hidden workspace section has
     // none on screen).
     headerBottoms: Array.from(document.querySelectorAll(
@@ -3497,18 +3797,22 @@ _MINIMUM_GEOMETRY_JS = """
       .map(h => h.getBoundingClientRect().bottom),
   };
 }
-"""
+""".replace("FIRST_BODY", _FIRST_BODY_JS).replace("STRIP_PLACE", _STRIP_PLACE_JS)
 
 
 def _cron_jobs(count: int) -> dict[str, object]:
+    """``count`` jobs that have not run yet, as the daemon lists them:
+    a job's times are epoch milliseconds, 0 where it has none."""
+    next_run = int(datetime.datetime(2099, 1, 1, 9, tzinfo=datetime.UTC).timestamp() * 1000)
     return {
         "type": "cronJobs",
         "jobs": [
             {
                 "id": f"j{i}", "name": f"Job {i}", "schedule": "0 9 * * *",
                 "kind": "prompt", "what": f"task {i}", "enabled": True,
-                "running": False, "nextRunAt": "2099-01-01T09:00:00", "lastRunAt": "",
-                "lastStatus": "", "workDir": "",
+                "running": False, "nextRunAt": next_run, "lastRunAt": 0,
+                "lastStatus": "", "lastEndedAt": 0, "lastTaskId": "", "lastChatId": "",
+                "workDir": "",
             }
             for i in range(count)
         ],
@@ -3520,9 +3824,10 @@ def test_a_persisted_drag_cannot_hide_the_schedule(
 ) -> None:
     """The report behind this test: the Schedule, then a section of its
     own, stood as a header over an empty body on every page load and
-    "showed no scheduled tasks".  The Task Info separator had once been
-    dragged far down; that height persists, and a body under it used
-    to have no minimum, so the dragged body took its whole share.
+    "showed no scheduled tasks".  The separator of the panel's first
+    section (Task Info then, Machines now) had once been dragged far
+    down; that height persists, and a body under it used to have no
+    minimum, so the dragged body took its whole share.
     Every expanded body now keeps half of an equal share (at most
     5rem): the jobs (the Schedule is the tab of Connectors · Schedule ·
     Spend that this visitor left picked) stay on screen and scroll, the
@@ -3544,7 +3849,7 @@ def test_a_persisted_drag_cannot_hide_the_schedule(
         height=1300,
         global_sections=True,
         storage={
-            "kiss-meta-section-h:meta-section-info": "2000",
+            "kiss-meta-section-h:meta-users": "2000",
             "kiss-meta-section-tab:meta-apps": "meta-schedule-tab",
         },
     )
@@ -3558,21 +3863,21 @@ def test_a_persisted_drag_cannot_hide_the_schedule(
         _deliver(page, apps_status)
         _deliver(page, _spend_report())
         geo = page.evaluate(_MINIMUM_GEOMETRY_JS)
-        # Four equal shares of a 1300px panel (the four bodies that
-        # fold; Recommendations, with no task, is hidden): over 130px
+        # Three equal shares of a 1300px panel (the three bodies that
+        # fold; Recommendations, with no reply, is hidden): over 130px
         # each, so the minimum, half a share, is the 5rem cap, taller
-        # than a Schedule row whose detail line wraps once (as it does
-        # on this 240px panel).
+        # than a Schedule row (47px: a job's name over the outcome of
+        # its last run).
         assert geo["share"] > 130, geo
         assert geo["minimum"] == pytest.approx(65, abs=0.5), geo
-        # Machines, Skills and the Schedule each keep the minimum and
-        # Recommendations, with nothing to show, takes no room; Task
-        # Info has the rest, far less than the 2000px it asked for.
-        for key in ("machinesHeight", "skillsHeight", "scheduleHeight"):
+        # Skills and the Schedule each keep the minimum and
+        # Recommendations, hidden, takes no room;
+        # Machines has the rest, far less than the 2000px it asked for.
+        for key in ("skillsHeight", "scheduleHeight"):
             assert geo[key] == pytest.approx(geo["minimum"], abs=1), (key, geo)
         assert geo["recommendationsHeight"] == 0, geo
-        assert geo["infoHeight"] == pytest.approx(
-            4 * geo["share"] - 3 * geo["minimum"], abs=2,
+        assert geo["machinesHeight"] == pytest.approx(
+            3 * geo["share"] - 2 * geo["minimum"], abs=2,
         ), geo
         assert geo["firstRowInside"] is True and geo["scheduleScrolls"] is True, geo
         assert geo["panelOverflows"] is False, geo
@@ -3594,11 +3899,11 @@ def test_a_persisted_drag_cannot_hide_the_schedule(
         # A much shorter window: the share and the minimums shrink with
         # it (ResizeObserver), every header stays on screen, the bodies
         # still show something, and the panel still does not overflow.
-        # 500px: the parts that do not shrink (four header rows, two
+        # 400px: the parts that do not shrink (three header rows, two
         # tab strips, the status lines, the Skills search row, the
-        # separators and the tools footer, about 340px in all) leave
-        # the bodies about 40px each, never none.
-        page.set_viewport_size({"width": 1200, "height": 500})
+        # separators and the bottom strip, about 260px in all) leave
+        # the bodies about 47px each, never none.
+        page.set_viewport_size({"width": 1200, "height": 400})
         page.wait_for_function(
             "() => parseFloat(getComputedStyle(document.getElementById('meta-panel'))"
             ".getPropertyValue('--meta-body-share')) < 100"
@@ -3607,38 +3912,49 @@ def test_a_persisted_drag_cannot_hide_the_schedule(
         assert 0 < short["minimum"] < geo["minimum"], short
         assert short["scheduleHeight"] == pytest.approx(short["minimum"], abs=1), short
         assert short["panelOverflows"] is False, short
-        assert short["overflow"] == 0 and abs(short["stripGap"]) <= 0.5, short
-        assert all(bottom <= 500 for bottom in short["headerBottoms"]), short
+        assert short["overflow"] == 0, short
+        assert short["stripGap"] == pytest.approx([0, 0], abs=0.5), short
+        assert all(bottom <= 400 for bottom in short["headerBottoms"]), short
 
-        # A task update with a long error then shows in the Task Info
-        # body, where it scrolls, and its refresh button comes into
-        # that header row, which is as tall as its expand button
-        # already: the row, the share and the minimums stay as they
-        # are, and the panel still does not overflow.
+        # A task update with a long error then shows in the chat, in
+        # the task's Task Info line: the panel's three headers, the
+        # share and the minimums stay as they are, and the panel still
+        # does not overflow.
         _show_task_update(page, _LONG_REPORT, error="task-update agent failed: " + "x" * 800)
         crowded = page.evaluate(_MINIMUM_GEOMETRY_JS)
-        assert len(crowded["headerBottoms"]) == 4, crowded
+        assert len(crowded["headerBottoms"]) == 3, crowded
+        assert crowded["headerBottoms"] == short["headerBottoms"], (short, crowded)
         assert crowded["minimum"] == pytest.approx(short["minimum"], abs=0.5), (short, crowded)
         assert crowded["panelOverflows"] is False, crowded
-        assert crowded["overflow"] == 0 and abs(crowded["stripGap"]) <= 0.5, crowded
-        assert all(bottom <= 500 for bottom in crowded["headerBottoms"]), crowded
+        assert crowded["overflow"] == 0, crowded
+        assert crowded["stripGap"] == pytest.approx([0, 0], abs=0.5), crowded
+        assert all(bottom <= 400 for bottom in crowded["headerBottoms"]), crowded
         # Two recommendations on top of that (their card comes on
-        # show, a fifth section), the fullest this panel gets: the
+        # show, a fourth section), the fullest this panel gets: the
         # bodies still have a share and the strip still ends, whole, at
         # the panel's bottom edge.
         _deliver(page, _TWO_TASKS)
         full = page.evaluate(_MINIMUM_GEOMETRY_JS)
         assert 0 < full["recommendationsHeight"] <= full["share"] + 0.5, full
         assert 0 < full["minimum"] < crowded["minimum"], (crowded, full)
-        assert full["overflow"] == 0 and abs(full["stripGap"]) <= 0.5, full
+        assert full["overflow"] == 0, full
+        assert full["stripGap"] == pytest.approx([0, 0], abs=0.5), full
+        # Without a task again the section stays, with the line that
+        # says so in the card's place, and the strip still ends at the
+        # panel's bottom edge.
         _deliver(page, {"type": "recommendations", "generatedAt": 1, "tasks": []})
+        assert page.locator("#meta-recommendations-empty").is_visible()
+        noted = page.evaluate(_MINIMUM_GEOMETRY_JS)
+        assert noted["overflow"] == 0, noted
+        assert noted["stripGap"] == pytest.approx([0, 0], abs=0.5), noted
 
         # Double-clicking the separator forgets the dragged height:
         # the bodies have equal parts of the panel again, a share each
-        # (Recommendations, without a task again, is hidden).
-        # (The share with four sections in 1000px is about 180px: the
+        # (Recommendations is taken out of the panel for it).
+        page.evaluate("document.getElementById('meta-recommendations').hidden = true")
+        # (The share with three sections in 1000px is about 247px: the
         # tall window is back once it is above 100px, which the short
-        # window's 55px is well under.)
+        # window's 47px is well under.)
         page.set_viewport_size({"width": 1200, "height": 1000})
         page.wait_for_function(
             "() => parseFloat(getComputedStyle(document.getElementById('meta-panel'))"
@@ -3646,10 +3962,10 @@ def test_a_persisted_drag_cannot_hide_the_schedule(
         )
         _section_resizer(page).dblclick()
         reset = page.evaluate(_MINIMUM_GEOMETRY_JS)
-        assert reset["scheduleHeight"] == pytest.approx(reset["infoHeight"], abs=1), reset
-        assert reset["infoHeight"] == pytest.approx(reset["share"], abs=1), reset
+        assert reset["scheduleHeight"] == pytest.approx(reset["machinesHeight"], abs=1), reset
+        assert reset["machinesHeight"] == pytest.approx(reset["share"], abs=1), reset
         assert page.evaluate(
-            "() => localStorage.getItem('kiss-meta-section-h:meta-section-info')"
+            "() => localStorage.getItem('kiss-meta-section-h:meta-users')"
         ) is None
 
         # The dragged body has the same minimum: Arrow Up past it leaves
@@ -3661,14 +3977,14 @@ def test_a_persisted_drag_cannot_hide_the_schedule(
             page.keyboard.press("ArrowUp")
         floor = page.evaluate(_MINIMUM_GEOMETRY_JS)
         stored = page.evaluate(
-            "() => localStorage.getItem('kiss-meta-section-h:meta-section-info')"
+            "() => localStorage.getItem('kiss-meta-section-h:meta-users')"
         )
-        assert floor["infoHeight"] == pytest.approx(floor["minimum"], abs=1), floor
-        assert stored == str(round(floor["infoHeight"])), (stored, floor)
+        assert floor["machinesHeight"] == pytest.approx(floor["minimum"], abs=1), floor
+        assert stored == str(round(floor["machinesHeight"])), (stored, floor)
         assert resizer.get_attribute("aria-valuenow") == stored
         page.keyboard.press("ArrowDown")
-        assert page.evaluate(_MINIMUM_GEOMETRY_JS)["infoHeight"] == pytest.approx(
-            floor["infoHeight"] + 16, abs=1
+        assert page.evaluate(_MINIMUM_GEOMETRY_JS)["machinesHeight"] == pytest.approx(
+            floor["machinesHeight"] + 16, abs=1
         )
 
         # A pointer drag to the bottom of the window (past the cap) stops
@@ -3676,21 +3992,21 @@ def test_a_persisted_drag_cannot_hide_the_schedule(
         # below the start in the same drag leaves the body 50px taller
         # than it began (both moves stay inside the viewport so the
         # pointer events reach the page).
-        start = page.evaluate(_MINIMUM_GEOMETRY_JS)["infoHeight"]
+        start = page.evaluate(_MINIMUM_GEOMETRY_JS)["machinesHeight"]
         box = resizer.bounding_box()
         assert box is not None
         x = box["x"] + box["width"] / 2
         y = box["y"] + box["height"] / 2
         page.mouse.move(x, y)
         page.mouse.down()
-        page.mouse.move(x, 790, steps=8)
+        page.mouse.move(x, 950, steps=8)
         capped = page.evaluate(_MINIMUM_GEOMETRY_JS)
         assert capped["scheduleHeight"] == pytest.approx(capped["minimum"], abs=1), capped
-        assert start + 50 < capped["infoHeight"] < 790 - y - 50, (start, y, capped)
-        assert resizer.get_attribute("aria-valuemax") == str(round(capped["infoHeight"]))
+        assert start + 50 < capped["machinesHeight"] < 950 - y - 50, (start, y, capped)
+        assert resizer.get_attribute("aria-valuemax") == str(_page_round(capped["machinesHeight"]))
         page.mouse.move(x, y + 50, steps=4)
         page.mouse.up()
         back = page.evaluate(_MINIMUM_GEOMETRY_JS)
-        assert back["infoHeight"] == pytest.approx(start + 50, abs=2), (start, capped, back)
+        assert back["machinesHeight"] == pytest.approx(start + 50, abs=2), (start, capped, back)
     finally:
         page.close()

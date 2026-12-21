@@ -88,8 +88,9 @@ class TestHistoryCutWatermark(unittest.TestCase):
 
         stale = self._replies()[-1]
         self.assertEqual(stale["tasks"], ["deleted prompt"])
+        ((_user, cut),) = self.server._input_history_cuts
         self.assertLess(
-            stale["newest"], self.server._input_history_cut,
+            stale["newest"], cut,
             "a reply listing the deleted prompt advertised the deletion's cut",
         )
         # The page's refresh on ``tasks_updated``: the whole list again,

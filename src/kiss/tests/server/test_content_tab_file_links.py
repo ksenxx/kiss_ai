@@ -22,6 +22,8 @@ import shutil
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
@@ -31,7 +33,7 @@ from websockets.asyncio.client import connect
 
 import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
-from kiss.server import web_server
+from kiss.server import file_links, web_server
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import _generate_self_signed_cert
 from kiss.tests.persistence_helpers import close_db
@@ -201,6 +203,18 @@ async def _ws_request(harness: _ServerHarness, payload: dict) -> dict:
                 return reply
 
 
+def _http_get(
+    harness: _ServerHarness, url: str, headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    """GET *url* (a path) from the harness daemon: status, headers, body."""
+    request = urllib.request.Request(harness.base_url + url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, context=no_verify_ssl(), timeout=30) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+
+
 class TestOpenFileBackend:
     """Protocol-level tests for the ``openFile`` → ``fileContent``
     request/reply over a real ``wss://`` connection (no browser).
@@ -248,16 +262,30 @@ class TestOpenFileBackend:
         })
         assert reply["error"] == "Cannot display binary file: binary.bin"
         assert (reply["unsupported"], reply["path"], reply["name"]) == (True, path, "binary.bin")
-        assert "content" not in reply
+        assert (reply["size"], reply["mime"]) == (4, "application/octet-stream")
+        assert not {"content", "tooLarge", "noDownload"} & set(reply)
+        # Its link downloads the file's bytes.
+        status, headers, body = _http_get(harness, reply["url"] + "?download=1")
+        assert (status, body) == (200, b"\x00\x01\x02\x03")
+        assert headers["Content-Disposition"] == "attachment; filename*=UTF-8''binary.bin"
         # Past the text cap it keeps the sentence it had, and is flagged too.
         big = harness.work_dir / "big.bin"
         big.write_bytes(b"\0" * (web_server._OPEN_FILE_MAX_BYTES + 1))
         try:
             reply = self._request(harness, {"type": "openFile", "path": str(big)})
+            # Past what its link answers whole (sparse), it says so:
+            # the page then offers no download that could only fail.
+            with big.open("wb") as f:
+                f.truncate(web_server._FILE_LINK_WHOLE_MAX_BYTES + 1)
+            huge = self._request(harness, {"type": "openFile", "path": str(big)})
+            assert _http_get(harness, huge["url"] + "?download=1")[0] == 413
         finally:
             big.unlink()
         assert reply["error"] == f"File too large to display: {big}"
         assert (reply["unsupported"], reply["path"], reply["name"]) == (True, str(big), "big.bin")
+        assert (reply["size"], reply["tooLarge"]) == (web_server._OPEN_FILE_MAX_BYTES + 1, True)
+        assert "noDownload" not in reply
+        assert (huge["unsupported"], huge["tooLarge"], huge["noDownload"]) == (True, True, True)
 
     def test_download_serves_the_bytes_of_any_file(self, harness) -> None:
         """``download`` answers with the file's bytes, typed by its name, for the client to save.
@@ -350,6 +378,83 @@ class TestOpenFileBackend:
             )
             assert "too large" in reply["error"]
             assert "content" not in reply
-            assert "unsupported" not in reply
+            # Its tab says what it is: a text file too large to show.
+            assert (reply["unsupported"], reply["tooLarge"]) == (True, True)
+            assert (reply["size"], reply["mime"]) == (2_500_000, "text/plain")
+            # Its download is the file's own bytes: a /file/ answer is
+            # not compressed, whatever its type and whatever is accepted.
+            status, headers, body = _http_get(
+                harness, reply["url"] + "?download=1", {"Accept-Encoding": "gzip"},
+            )
+            assert (status, headers.get("Content-Encoding"), len(body)) == (200, None, 2_500_000)
         finally:
             big.unlink()
+
+    def test_video_streams_from_its_file_link(self, harness) -> None:
+        """A video's reply carries no bytes but a /file/ link that answers
+        ranges (206), the whole file, a download, and refuses the rest."""
+        clip = harness.work_dir / "clip.mp4"
+        data = bytes(range(256)) * 40
+        clip.write_bytes(data)
+        try:
+            reply = self._request(harness, {
+                "type": "openFile", "path": "clip.mp4", "workDir": str(harness.work_dir),
+                "tabId": "t-1",
+            })
+            url = reply.pop("url")
+            assert reply == {
+                "type": "fileContent", "path": str(clip), "name": "clip.mp4",
+                "tabId": "t-1", "binary": True, "mime": "video/mp4", "size": len(data),
+            }
+            assert url.startswith("/file/") and url.endswith("/clip.mp4")
+            status, headers, body = _http_get(harness, url, {"Range": "bytes=100-199"})
+            assert (status, body) == (206, data[100:200])
+            assert headers["Content-Range"] == f"bytes 100-199/{len(data)}"
+            assert headers["Content-Type"] == "video/mp4"
+            assert headers["Accept-Ranges"] == "bytes"
+            assert headers["X-Content-Type-Options"] == "nosniff"
+            assert headers["Content-Security-Policy"] == "sandbox"
+            # An open range runs to the end; a suffix range is the last bytes.
+            assert _http_get(harness, url, {"Range": "bytes=10000-"})[2] == data[10000:]
+            assert _http_get(harness, url, {"Range": "bytes=-5"})[2] == data[-5:]
+            assert _http_get(harness, url)[:3:2] == (200, data)
+            # The unit in any case, and an end past the file's is cut to it.
+            assert _http_get(harness, url, {"Range": "Bytes=0-" + "9" * 30})[2] == data
+            for bad in (
+                f"bytes={len(data)}-", "bytes=9-3", "bytes=0-1,4-5", "bytes=0-" + "9" * 5000,
+            ):
+                status, headers, _ = _http_get(harness, url, {"Range": bad})
+                assert (status, headers["Content-Range"]) == (416, f"bytes */{len(data)}"), bad[:20]
+            # A range unit the daemon does not know is ignored (RFC 9110, 14.2).
+            assert _http_get(harness, url, {"Range": "items=0-1"})[:3:2] == (200, data)
+            assert _http_get(harness, "/file/no-such-token/clip.mp4")[0] == 404
+            # A file gone since its link was issued is not found either.
+            clip.unlink()
+            assert _http_get(harness, url)[0] == 404
+            # A long film (sparse) is fetched in parts of at most 8 MiB,
+            # and never whole.
+            with clip.open("wb") as f:
+                f.truncate(web_server._FILE_LINK_WHOLE_MAX_BYTES + 1)
+            reply = self._request(harness, {"type": "openFile", "path": str(clip)})
+            url = reply["url"]
+            status, headers, body = _http_get(harness, url, {"Range": "bytes=0-"})
+            assert (status, len(body)) == (206, web_server._FILE_LINK_CHUNK_BYTES)
+            assert (_http_get(harness, url)[0], reply["noDownload"]) == (413, True)
+            # Only the most recent links are kept.
+            for _ in range(file_links.MAX_LINKS):
+                self._request(harness, {"type": "openFile", "path": str(clip)})
+            assert _http_get(harness, url, {"Range": "bytes=0-0"})[0] == 404
+            # A playlist or lyrics named like a sound file is text, and
+            # opens as text: only a binary file is played.
+            playlist = "#EXTM3U\nclip.mp4\n"
+            for name in ("list.m3u", "words.mp3"):
+                text = clip.with_name(name)
+                # newline="\n": as in _ServerHarness, openFile echoes the
+                # bytes on disk.
+                text.write_text(playlist, newline="\n")
+                reply = self._request(harness, {"type": "openFile", "path": str(text)})
+                text.unlink()
+                assert (reply.get("content"), "url" in reply) == (playlist, False), name
+                assert "version" in reply
+        finally:
+            clip.unlink(missing_ok=True)

@@ -55,7 +55,8 @@ const pageErrors = [];
  * them.  An exception the page leaves uncaught is recorded for
  * makeRunner.  The page is the desktop one (wide viewport: split
  * chat/content layout) unless `opts.narrow` is set, which builds the
- * mobile page where a content tab replaces the chat.
+ * mobile page where a content tab replaces the chat.  `opts.scripts`
+ * names further page scripts of chat.html to load (panelExpand.js).
  */
 function makePage(opts) {
   const wide = !(opts && opts.narrow);
@@ -66,7 +67,7 @@ function makePage(opts) {
       'marked.min.js',
       'contentContextMenu.js',
       'treeContextMenu.js',
-    ],
+    ].concat((opts && opts.scripts) || []),
     sourceUrl: 'ui-antipattern-main.js',
     mainSource: src => (MAIN_JS ? fs.readFileSync(MAIN_JS, 'utf8') : src),
     beforeScripts(w) {
@@ -171,13 +172,34 @@ function toastButton(el, label) {
   );
 }
 
-function toastInput(el) {
-  return el.querySelector('.kiss-notification-input');
+/**
+ * The question asked in place under *id* (main.js askInline /
+ * askInlineText), or null: it is in the row, the tab or the form of
+ * what it asks about, never in the notification area.
+ */
+function question(win, id) {
+  // Compared, not put in a selector: an id may carry quotes or a newline.
+  return (
+    all(win, '.inline-question').find(el => el.dataset.questionId === id) ||
+    null
+  );
+}
+
+function questionButton(el, label) {
+  return (
+    Array.from(el.querySelectorAll('.inline-question-btn')).find(
+      b => b.textContent.trim() === label,
+    ) || null
+  );
+}
+
+function questionInput(el) {
+  return el.querySelector('.inline-question-input');
 }
 
 /**
- * The notification id of the "already exists" question for *name* in the
- * folder *dest* on *machine* ('' is this machine), as main.js keys it.
+ * The id of the "already exists" question for *name* in the folder
+ * *dest* on *machine* ('' is this machine), as main.js keys it.
  */
 function overwriteId(machine, dest, name) {
   return 'fs-overwrite:' + JSON.stringify([machine, dest, name]);
@@ -455,7 +477,9 @@ module.exports = {
   menuItem,
   toast,
   toastButton,
-  toastInput,
+  question,
+  questionButton,
+  questionInput,
   overwriteId,
   openExplorer,
   explorerRow,

@@ -30,8 +30,8 @@ const {
 // a worktree, commit, cron or connector action, a sign-in step, a tunnel
 // switched or signed in again, the sign-in that waits there abandoned
 // (one another surface started since), a paid
-// transcription or task update, a file or model usage count, a click on
-// a suggestion), would
+// transcription, task update or model call of KISS Office, a file or
+// model usage count, a click on a suggestion), would
 // take back the folder or the model another surface picked for the
 // chat since, or
 // would refuse the second delivery of the very change the first one made (a
@@ -78,6 +78,8 @@ const ONCE_FRAMES = [
   {type: 'shareChat', tabId: 'chat-1', html: '<p>chat</p>'},
   {type: 'browserOpen', url: ''},
   {type: 'officeOpen', theme: 'dark'},
+  {type: 'connectOpen', theme: 'dark'},
+  {type: 'officeAi', op: 'chat', bridge: 'office-1', id: '1', request: {messages: []}},
   {type: 'browserNavigate', tab_id: 'browser-1', action: 'back', url: ''},
   {type: 'browserNavigate', tab_id: 'browser-1', action: 'forward', url: ''},
   {type: 'browserInput', tab_id: 'browser-1', event: {kind: 'key', key: 'a'}},
@@ -150,7 +152,8 @@ const GIVEN_UP_FRAMES = [...BATCHED_GIVEN_UP, ...HELD_GIVEN_UP];
 // Every other command of the page (media/api.js).  A second delivery
 // changes nothing: a read, a setting that names its value, a close or a
 // delete of what is already gone, an open the daemon re-attaches, a
-// Delete or a Force of a message the agent has read meanwhile.  These
+// Delete or a Force of a message the agent has read meanwhile, a sync
+// of the connectors with KISS Connect, which are then in step.  These
 // travel in the batch, which is re-sent until a pong confirms it.
 const REPLAYABLE = [
   'interruptTool',
@@ -169,6 +172,7 @@ const REPLAYABLE = [
   'setChatPinned',
   'getTaskTags',
   'setTaskTags',
+  'setTaskBudget',
   'deleteTask',
   'deleteChat',
   'getProjects',
@@ -197,9 +201,11 @@ const REPLAYABLE = [
   'getTaskTimeline',
   'getCronJobs',
   'getMachines',
+  'getMachineLoad',
   'getMachineWorkDirs',
   'getBrandLogos',
   'getAppsStatus',
+  'connectSync',
   'getSkills',
   'searchSkills',
   'getPackages',

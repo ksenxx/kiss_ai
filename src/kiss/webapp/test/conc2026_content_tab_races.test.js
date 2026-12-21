@@ -5,6 +5,8 @@
 
 'use strict';
 
+/* global require */
+
 // End-to-end (jsdom) tests for two content-tab races in media/main.js.
 //
 // CAND-1 (handleFileContent, ev.error path): a fileContent ERROR reply
@@ -21,13 +23,16 @@
 //   - an error reply for the SAME scope still clears it (the next link
 //     click must protect the edits again).
 //
-// CAND-2 (handleFileSaved conflict toast vs. tab close): the sticky
-// 'file-save-conflict-<tabId>' notification is never dismissed when its
-// content tab is closed; its 'Reload from disk' action then sends
-// openFile for the CLOSED tab's path and the reply opens a brand-new
-// content tab as a surprise side effect of a dead notification.
+// CAND-2 (handleFileSaved conflict question vs. tab close): the
+// 'file-save-conflict-<tabId>' question, then a sticky notification,
+// was never dismissed when its content tab was closed; its 'Reload from
+// disk' action then sent openFile for the CLOSED tab's path and the
+// reply opened a brand-new content tab as a surprise side effect of a
+// dead question.  The question is asked in the file's own view now,
+// under its Save bar, and leaves the page with it.
 // Post-fix behavior asserted here:
-//   - closing the conflicted content tab removes the toast from the DOM;
+//   - closing the conflicted content tab removes the question from the
+//     DOM;
 //   - after the tab is gone, the (dead) conflict actions must not open
 //     surprise content tabs.
 
@@ -45,7 +50,7 @@ const {
 const {findLinks} = require('./file_link_helpers');
 const {writeReport, reportRequests} = require('./subagent_tab_helpers');
 const {
-  toastButton,
+  questionButton,
   contentTabStrips,
   openDirtyContentTab,
   makeRunner,
@@ -65,10 +70,32 @@ function makePage() {
   return {win, posted, created};
 }
 
-function conflictToast(win) {
-  return win.document.querySelector(
-    '[data-notification-id^="file-save-conflict-"]',
+/**
+ * The open question of the file tab whose id starts with *prefix*
+ * ('close-dirty-', 'file-save-conflict-'), or null.  It is asked in
+ * the file's own view, right under its Save bar, never in the
+ * notification area.
+ */
+function tabQuestion(win, prefix) {
+  assert.strictEqual(
+    win.document.querySelector('[data-notification-id^="' + prefix + '"]'),
+    null,
+    'the notification area asks nothing',
   );
+  const asked = win.document.querySelector(
+    '.inline-question[data-question-id^="' + prefix + '"]',
+  );
+  if (!asked) return null;
+  assert.ok(
+    asked.previousElementSibling.classList.contains('content-save-bar') &&
+      asked.parentNode.classList.contains('content-tab-view'),
+    "the question is in the file's own view, under its Save bar",
+  );
+  return asked;
+}
+
+function conflictQuestion(win) {
+  return tabQuestion(win, 'file-save-conflict-');
 }
 
 /**
@@ -76,11 +103,9 @@ function conflictToast(win) {
  * window.confirm) with "Don't save".
  */
 function discardEditsAndClose(win) {
-  const toast = win.document.querySelector(
-    '[data-notification-id^="close-dirty-"]',
-  );
-  assert.ok(toast, 'closing a dirty tab must ask in-page first');
-  click(win, toastButton(toast, "Don't save"));
+  const asked = tabQuestion(win, 'close-dirty-');
+  assert.ok(asked, 'closing a dirty tab must ask in-page first');
+  click(win, questionButton(asked, "Don't save"));
 }
 
 const FILE_PATH = '/shared/notes.txt';
@@ -90,8 +115,8 @@ const FILE_PATH = '/shared/notes.txt';
 // a content tab for FILE_PATH owned by a1 whose editor holds unsaved
 // edits (ui_antipattern_harness.openDirtyContentTab), and — the only
 // user path that arms contentReloadRequested — a save that hit a disk
-// conflict, so the sticky conflict toast with the 'Overwrite' /
-// 'Reload from disk' actions is on screen.
+// conflict, so the conflict question with the 'Overwrite' /
+// 'Reload from disk' actions is on screen, under the file's Save bar.
 async function openDirtyConflictedTab(ctx) {
   const {win, posted, created} = ctx;
   await openDirtyContentTab(ctx);
@@ -113,9 +138,9 @@ async function openDirtyConflictedTab(ctx) {
     conflict: true,
     error: 'notes.txt changed on disk',
   });
-  const toast = conflictToast(win);
-  assert.ok(toast, 'the save conflict must raise its sticky toast');
-  return toast;
+  const asked = conflictQuestion(win);
+  assert.ok(asked, 'the save conflict must ask what to do, in the file tab');
+  return asked;
 }
 
 // CAND-1: a fileContent ERROR reply for the same path but a DIFFERENT
@@ -124,12 +149,12 @@ async function openDirtyConflictedTab(ctx) {
 async function testForeignScopeErrorMustNotSwallowReload() {
   const ctx = makePage();
   const {win, posted, created} = ctx;
-  const toast = await openDirtyConflictedTab(ctx);
+  const asked = await openDirtyConflictedTab(ctx);
 
   // The user chooses to reload from disk, dropping the edits: this arms
   // contentReloadRequested and sends openFile for the tab's own scope.
-  const reloadBtn = toastButton(toast, 'Reload from disk');
-  assert.ok(reloadBtn, "the toast must offer 'Reload from disk'");
+  const reloadBtn = questionButton(asked, 'Reload from disk');
+  assert.ok(reloadBtn, "the question must offer 'Reload from disk'");
   click(win, reloadBtn);
   const reloads = posted.filter(m => m && m.type === 'openFile');
   assert.strictEqual(
@@ -183,10 +208,10 @@ async function testForeignScopeErrorMustNotSwallowReload() {
 async function testSameScopeErrorStillClearsReloadFlag() {
   const ctx = makePage();
   const {win, posted, created} = ctx;
-  const toast = await openDirtyConflictedTab(ctx);
+  const asked = await openDirtyConflictedTab(ctx);
 
-  const reloadBtn = toastButton(toast, 'Reload from disk');
-  assert.ok(reloadBtn, "the toast must offer 'Reload from disk'");
+  const reloadBtn = questionButton(asked, 'Reload from disk');
+  assert.ok(reloadBtn, "the question must offer 'Reload from disk'");
   click(win, reloadBtn);
   const reload = posted.filter(m => m && m.type === 'openFile')[0];
 
@@ -240,11 +265,11 @@ async function testSameScopeErrorStillClearsReloadFlag() {
   win.close();
 }
 
-// CAND-2: closing the content tab must remove its sticky conflict
-// toast from the DOM (so its actions can never open a surprise content
-// tab for the dead tab), and the close itself must not ask the daemon
-// for the file again.
-async function testClosingTabRemovesConflictToast() {
+// CAND-2: closing the content tab must remove its conflict question
+// from the DOM (so its actions can never open a surprise content tab
+// for the dead tab), and the close itself must not ask the daemon for
+// the file again.
+async function testClosingTabRemovesConflictQuestion() {
   const ctx = makePage();
   const {win, posted} = ctx;
   await openDirtyConflictedTab(ctx);
@@ -268,10 +293,10 @@ async function testClosingTabRemovesConflictToast() {
     'the content tab must be gone after the confirmed close',
   );
   assert.strictEqual(
-    conflictToast(win),
+    conflictQuestion(win),
     null,
-    "closing the tab must dismiss its 'file changed on disk' toast — " +
-      'a sticky toast about a dead tab can never be resolved',
+    "closing the tab must take its 'file changed on disk' question " +
+      'along: a question about a dead tab can never be resolved',
   );
   win.close();
 }
@@ -420,7 +445,7 @@ function closeContentTabStrip(win) {
     win,
     win.document.querySelector('.chat-tab.content-tab .chat-tab-close'),
   );
-  return win.document.querySelector('[data-notification-id^="close-dirty-"]');
+  return tabQuestion(win, 'close-dirty-');
 }
 
 // W1 audit 2026-11-12: a save in flight means the disk is about to hold
@@ -458,7 +483,7 @@ async function testUndoDuringASaveKeepsTheTabDirty() {
   assert.ok(win.document.querySelector('.chat-tab-dirty'), 'and shows the dot');
   // The close waits for the save in flight.  Its reply makes the text
   // the user went back to the unsaved one, so the close asks again.
-  click(win, toastButton(question, 'Save and close'));
+  click(win, questionButton(question, 'Save and close'));
   assert.strictEqual(saves(posted).length, 1, 'one save at a time');
   send(win, {
     type: 'fileSaved',
@@ -467,11 +492,9 @@ async function testUndoDuringASaveKeepsTheTabDirty() {
     version: 'ver-2',
   });
   assert.strictEqual(contentTabStrips(win).length, 1, 'not on disk yet');
-  const again = win.document.querySelector(
-    '[data-notification-id^="close-dirty-"]',
-  );
+  const again = tabQuestion(win, 'close-dirty-');
   assert.ok(again, 'the close asks again');
-  click(win, toastButton(again, 'Save and close'));
+  click(win, questionButton(again, 'Save and close'));
   const second = saves(posted)[1];
   assert.strictEqual(second.content, 'v1 on disk');
   assert.strictEqual(second.version, 'ver-2', 'on top of the first save');
@@ -581,7 +604,7 @@ async function testReopenWithTheEditedBytesMovesTheSavedText() {
   assert.strictEqual(editor.getModel().getValue(), 'v1 on disk');
   const question = closeContentTabStrip(win);
   assert.ok(question, 'BUG - the tab closed on text the disk does not hold');
-  click(win, toastButton(question, 'Save and close'));
+  click(win, questionButton(question, 'Save and close'));
   const [save] = saves(posted);
   assert.strictEqual(save.content, 'v1 on disk');
   assert.strictEqual(save.version, 'ver-2', "over the other window's save");
@@ -727,8 +750,8 @@ async function testAnOpenAskedBeforeASaveSettlesNothingAfterIt() {
     testSameScopeErrorStillClearsReloadFlag,
   );
   await test(
-    'closing the tab removes its conflict toast',
-    testClosingTabRemovesConflictToast,
+    'closing the tab removes its conflict question',
+    testClosingTabRemovesConflictQuestion,
   );
   report('conc2026_content_tab_races');
 })();

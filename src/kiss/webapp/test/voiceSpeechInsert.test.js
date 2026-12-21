@@ -41,7 +41,7 @@ async function makePage() {
 }
 
 async function main() {
-  await test('voiceSpeech types only the translated text', async () => {
+  await test('voiceSpeech types only the transcribed text', async () => {
     const {page, win, inputEvents} = await makePage();
     const inp = win.document.getElementById('task-input');
     assert.strictEqual(inp.value, '');
@@ -58,7 +58,7 @@ async function main() {
     assert.strictEqual(inp.value, 'draft text and more');
   });
 
-  await test('voiceSpeech trims surrounding whitespace from the translation', async () => {
+  await test('voiceSpeech trims surrounding whitespace from the transcript', async () => {
     const {page, win} = await makePage();
     const inp = win.document.getElementById('task-input');
     dictate(page, '  Bonjour to you \n');

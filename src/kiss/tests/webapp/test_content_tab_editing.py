@@ -14,7 +14,10 @@ over the WebSocket, :meth:`RemoteAccessServer._handle_save_file`
 rewrites the file and replies ``fileSaved``, and the tab settles back
 to clean.  A file that changed on disk in the meantime is not
 overwritten silently: the daemon answers ``conflict`` and the client
-offers Overwrite / Reload.  Directory listings stay read-only.
+offers Overwrite / Reload.  That question, and the one a closing tab
+asks over unsaved edits, is asked in the file's own view, right under
+its Save bar, never in the notification area.  Directory listings
+stay read-only.
 
 These tests drive a REAL browser (Playwright Chromium) against a REAL
 :class:`RemoteAccessServer` over real ``wss://`` and the real
@@ -94,6 +97,41 @@ def _editor_text(page) -> str:
         "() => document.querySelector('#content-tab-area')"
         ".innerText.replace(/\\u00a0/g, ' ')",
     ))
+
+
+def _question(page, kind: str):
+    """Locator of the question *kind* (``close-dirty`` or
+    ``file-save-conflict``) of the file tab on screen, where main.js
+    asks it: a child of the tab's own view, right after its Save bar."""
+    tab_id = page.get_attribute(_EDITOR.strip(), "data-tab-id")
+    return page.locator(
+        f"{_EDITOR}> .content-save-bar + .inline-question[data-question-id='{kind}-{tab_id}']",
+    )
+
+
+def _wait_for_question(page, kind: str, buttons: list[str]) -> str:
+    """Wait for the question *kind* of the file tab on screen and return
+    its words.  It is the only question on the page, its buttons are
+    *buttons* in that order with the last one (the one that changes
+    nothing) focused, and the notification area, which only announces,
+    holds no toast of its id."""
+    question = _question(page, kind)
+    question.wait_for(timeout=10000)
+    question_id = question.get_attribute("data-question-id")
+    assert page.locator(".inline-question").count() == 1
+    assert page.locator(f".kiss-notification[data-notification-id='{question_id}']").count() == 0
+    assert question.locator(".inline-question-btn").all_inner_texts() == buttons
+    assert question.locator("[data-inline-cancel]").inner_text() == buttons[-1]
+    assert page.evaluate("() => document.activeElement.textContent.trim()") == buttons[-1]
+    return str(question.locator(".inline-question-text").inner_text())
+
+
+def _answer(page, kind: str, label: str) -> None:
+    """Press the button *label* of the question *kind* of the file tab
+    on screen and wait until the question is off the page."""
+    question = _question(page, kind)
+    question.get_by_role("button", name=label, exact=True).click()
+    question.wait_for(state="detached", timeout=10000)
 
 
 def _dismiss_toasts(page) -> None:
@@ -311,17 +349,18 @@ class TestContentTabEditing:
     def _make_conflict(self, page, harness, name: str, link_id: str) -> Path:
         """Open *name*, change it on disk behind the editor's back, type
         an edit and press Ctrl+S; returns the path.  The conflict
-        notification is left on screen for the caller."""
+        question is left open in the file's view for the caller."""
         path = _fresh_file(harness, name)
         _open_editor(page, str(path), link_id)
         path.write_text("rewritten_by_agent = True\n")
         _type_at_end(page, "mine = 1")
         page.wait_for_selector(_DIRTY_TAB, timeout=10000)
         page.keyboard.press("Control+s")
-        page.wait_for_selector(
-            ".kiss-notification-action:has-text('Overwrite')", timeout=10000,
+        message = _wait_for_question(
+            page, "file-save-conflict", ["Overwrite", "Reload from disk", "Keep editing"],
         )
-        assert page.locator(".kiss-notification-warning").count() == 1
+        assert "changed on disk" in message
+        assert message.endswith("Overwrite it with your edits, or reload it and lose them?")
         assert path.read_text() == "rewritten_by_agent = True\n"
         assert "changed on disk" in page.locator(_STATUS).inner_text()
         assert page.locator(_DIRTY_TAB).count() == 1
@@ -331,30 +370,33 @@ class TestContentTabEditing:
         page.set_viewport_size({"width": 360, "height": 800})
         # A phone stacks the surfaces (the layout switch hides the pane
         # once the media query fires): the file's link then brings its
-        # tab back (dispatched: the conflict toast the caller needs
-        # covers the link).
+        # tab back, with the question still open in it.
         page.wait_for_function(
             "() => !document.body.classList.contains('remote-desktop')",
             timeout=10000,
         )
-        page.dispatch_event("#" + link_id, "click")
+        page.click("#" + link_id)
         page.wait_for_function(
             "() => document.querySelector('#content-tab-area')"
             ".getBoundingClientRect().width > 0",
             timeout=10000,
         )
+        # Neither the bar's parts nor the question (its words wrap, its
+        # buttons too) reach past the pane's right edge.
         pushed_out = page.evaluate(
             """sel => {
                  const pane = document.querySelector('#content-tab-area')
                    .getBoundingClientRect().right;
                  const bar = document.querySelector(sel + '.content-save-bar');
-                 return [...bar.children]
+                 const question = bar.nextElementSibling;
+                 return [...bar.children, question, ...question.querySelectorAll('*')]
                    .filter(el => el.getBoundingClientRect().right > pane + 0.5)
                    .map(el => el.className);
                }""",
             _EDITOR,
         )
         assert pushed_out == []
+        assert _question(page, "file-save-conflict").is_visible()
         assert page.locator(_SAVE_BTN).is_visible()
         assert page.locator(_EDITOR + ".content-refresh-btn").is_visible()
         assert viewport is not None
@@ -369,7 +411,7 @@ class TestContentTabEditing:
         context, page, sent = _open_page(browser, harness)
         try:
             path = self._make_conflict(page, harness, "conflict_ow.py", "lnk-c1")
-            page.click(".kiss-notification-action:has-text('Overwrite')")
+            _answer(page, "file-save-conflict", "Overwrite")
             _wait_for_disk(path, "mine = 1")
             assert path.read_text() == _SOURCE + "mine = 1"
             page.wait_for_function(
@@ -386,7 +428,7 @@ class TestContentTabEditing:
         context, page, sent = _open_page(browser, harness)
         try:
             path = self._make_conflict(page, harness, "conflict_rl.py", "lnk-c2")
-            page.click(".kiss-notification-action:has-text('Reload from disk')")
+            _answer(page, "file-save-conflict", "Reload from disk")
             page.wait_for_function(
                 """() => {
                      const t = document.querySelector('#content-tab-area')
@@ -416,28 +458,24 @@ class TestContentTabEditing:
             _type_at_end(page, "unsaved = 1")
             page.wait_for_selector(_DIRTY_TAB, timeout=10000)
 
-            # The question is an in-page toast (not window.confirm), with
-            # "Keep editing" as the focused, safe default.
+            # The question is asked in the file's own view (not by
+            # window.confirm, not in the notification area), with "Keep
+            # editing" as the focused, safe default and "Don't save"
+            # marked as the choice that destroys something.
+            choices = ["Save and close", "Don't save", "Keep editing"]
             page.click(".chat-tab.content-tab .chat-tab-close")
-            toast = page.locator(".kiss-notification-warning")
-            toast.wait_for(timeout=10000)
-            assert toast.count() == 1
-            message = toast.inner_text()
-            assert "unsaved changes" in message
-            assert "edit_close.py" in message
-            assert page.evaluate(
-                "() => document.activeElement.textContent.trim()"
-            ) == "Keep editing"
-            page.click(".kiss-notification-action:has-text('Keep editing')")
-            page.wait_for_function(
-                "() => !document.querySelector('.kiss-notification-warning')",
-                timeout=10000,
-            )
+            message = _wait_for_question(page, "close-dirty", choices)
+            assert message == "'edit_close.py' has unsaved changes."
+            assert _question(page, "close-dirty").locator(
+                ".inline-question-btn-danger",
+            ).all_inner_texts() == ["Don't save"]
+            _answer(page, "close-dirty", "Keep editing")
             assert page.locator(".chat-tab.content-tab").count() == 1
             assert "unsaved = 1" in _editor_text(page)
 
             page.click(".chat-tab.content-tab .chat-tab-close")
-            page.click(".kiss-notification-action:has-text(\"Don't save\")")
+            _wait_for_question(page, "close-dirty", choices)
+            _answer(page, "close-dirty", "Don't save")
             page.wait_for_function(
                 "() => document.querySelectorAll('.chat-tab.content-tab').length === 0",
                 timeout=10000,
@@ -458,7 +496,7 @@ class TestContentTabEditing:
                 "() => document.querySelectorAll('.chat-tab.content-tab').length === 0",
                 timeout=10000,
             )
-            assert page.locator(".kiss-notification-warning").count() == 0, (
+            assert page.locator(".inline-question, .kiss-notification-warning").count() == 0, (
                 "no unsaved-changes question expected for a clean tab"
             )
         finally:

@@ -40,9 +40,11 @@ const {
   ofType,
   plain,
   PNG_B64,
+  recordTimers,
+  fireTimers,
 } = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {lastPoll, replyToPoll, pollCount, drawerOpen} = require('./remote_drawer_helpers');
+const {lastPoll, replyToPoll, pollCount} = require('./remote_drawer_helpers');
 const {shareWithTasks} = require('./share_helpers');
 const {
   openWindows,
@@ -50,6 +52,8 @@ const {
   MIN,
   makePage,
   startTask,
+  finishTask,
+  advance,
   tool,
   askCall,
   ask,
@@ -58,6 +62,7 @@ const {
   row,
   outOfSight,
   timeline,
+  taskInfo,
   inSight,
   sight,
   shape,
@@ -74,14 +79,6 @@ const NO_REPORT =
 const NEW_CARD = {when: 'Running for 2 min', bar: null, chips: [], report: NO_REPORT};
 // How often the page asks for the task update (META_INFO_POLL_MS).
 const POLL_MS = 5000;
-
-/** Let *ms* (whole seconds) pass on the page's clock, timers included. */
-function advance(page, ms) {
-  for (let t = 0; t < ms; t += 1000) {
-    page.now += 1000;
-    page.clock.tick(1000);
-  }
-}
 
 /**
  * Another task takes the page's first tab while the task there still
@@ -185,20 +182,13 @@ function settle(page, id) {
   });
 }
 
-/** End the task: its result and the terminal event. */
-function finishTask(page) {
-  send(page.win, {
-    type: 'result',
-    summary: '<p>done</p>',
-    success: true,
-    tabId: page.tabId,
-  });
-  send(page.win, {type: 'task_done', tabId: page.tabId});
-  send(page.win, {type: 'status', running: false, tabId: page.tabId});
-}
-
 function rows(root) {
   return Array.from(root.children, row);
+}
+
+/** A click on the header of the Task Info line on screen: it opens, or folds. */
+function toggleInfo(page) {
+  click(page.win, taskInfo(page).querySelector(':scope > .collapse-header'));
 }
 
 /**
@@ -217,12 +207,13 @@ function seen(page) {
 /**
  * The whole transcript on screen as it reads with every panel in
  * sight: each panel's row, and under a Trajectory panel or a digest
- * the rows it holds.  The Timeline line and the Live card are no part
- * of it.
+ * the rows it holds.  The lines of the chat (Task Info, Timeline,
+ * Artifacts) and the Live card are no part of it: where they stand
+ * is checked by `inSight`.
  */
 function outline(root) {
   return Array.from(root.children)
-    .filter(el => !el.matches('.compact-timeline, #compact-live'))
+    .filter(el => !el.matches('.chat-line, #compact-live'))
     .map(el => {
       const sub = el.querySelector(':scope > .trajectory-sub, :scope > .summary-sub');
       return sub ? [row(el), outline(sub)] : row(el);
@@ -264,17 +255,25 @@ function card(page) {
   };
 }
 
-/** Answer the page's last poll with a task update of *fields*. */
+/**
+ * Answer the page's last poll with a task update of *fields*.  The
+ * daemon names the task the update is of: `t1`, the one `settings`
+ * names, unless *fields* names another.
+ */
 function update(page, fields) {
   replyToPoll(
     page.win,
     lastPoll(page),
-    Object.assign({sig: 'sig-' + page.now, updatedAt: page.now}, fields),
+    Object.assign(
+      {sig: 'sig-' + page.now, updatedAt: page.now, taskId: 't1'},
+      fields,
+    ),
   );
 }
 
 test('the "..." menu ends in a Compact mode line that turns the mode on and off', () => {
-  const page = makePage();
+  // A new browser: the mode is on by default.
+  const page = makePage({stored: null});
   const {btn, win} = page;
   assert.strictEqual(win.document.getElementById('more-menu').lastElementChild, btn);
   assert.strictEqual(btn.getAttribute('role'), 'menuitemcheckbox');
@@ -282,14 +281,14 @@ test('the "..." menu ends in a Compact mode line that turns the mode on and off'
     btn.querySelector('.more-item-label').textContent,
     'Compact mode',
   );
-  assert.strictEqual(btn.getAttribute('aria-checked'), 'false', 'off at first');
+  assert.strictEqual(btn.getAttribute('aria-checked'), 'true', 'on at first');
   assert.strictEqual(win.localStorage.getItem(KEY), null);
-  click(win, btn);
-  assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
-  assert.strictEqual(win.localStorage.getItem(KEY), 'on');
   click(win, btn);
   assert.strictEqual(btn.getAttribute('aria-checked'), 'false');
   assert.strictEqual(win.localStorage.getItem(KEY), 'off');
+  click(win, btn);
+  assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
+  assert.strictEqual(win.localStorage.getItem(KEY), 'on');
 });
 
 test("the choice is the browser's: a later page starts with it, other windows follow", () => {
@@ -309,6 +308,8 @@ test('a browser that keeps no setting holds the choice for the page', () => {
   const page = makePage({url: null});
   const {btn, win} = page;
   assert.throws(() => win.localStorage.getItem(KEY), 'setup: no storage');
+  assert.strictEqual(btn.getAttribute('aria-checked'), 'true', 'on by default');
+  click(win, btn);
   assert.strictEqual(btn.getAttribute('aria-checked'), 'false');
   click(win, btn);
   assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
@@ -384,12 +385,13 @@ test('a running task reads as its Trajectory line, its current event and the Liv
   );
 
   // The end of the task: its text, its Trajectory and its result, as
-  // without the mode.
+  // without the mode.  The Task Info line stays, under the Trajectory.
   finishTask(page);
-  const all = rows(page.O);
+  const all = inSight(page);
   assert.strictEqual(all.length, 3);
-  assert.strictEqual(all[1], 'Trajectory 5 events');
-  assert.ok(page.O.children[2].classList.contains('rc'), 'the result follows');
+  assert.strictEqual(row(all[1]), 'Trajectory 5 events');
+  assert.ok(all[2].classList.contains('rc'), 'the result follows');
+  assert.strictEqual(taskInfo(page).previousElementSibling, traj);
   assert.strictEqual(trajectory(page), traj, 'the same Trajectory panel');
   assert.strictEqual(card(page), null, 'the card goes with the run');
   assert.ok(!page.O.classList.contains('compact-mode'));
@@ -410,6 +412,14 @@ test('the Live card tells the time, the estimate, the figures and the progress r
   // The card is painted with the run clock, every second.
   advance(page, 1000);
   assert.deepStrictEqual(card(page).chips, ['test-model', '1 step', '$0.50 of $5']);
+  // The budget is changed while the task runs: the daemon publishes
+  // the task's settings again, and the card follows at once.
+  send(win, {
+    type: 'task_settings',
+    tabId,
+    settings: {model: 'test-model', max_budget: 50, task_id: 't1'},
+  });
+  assert.deepStrictEqual(card(page).chips, ['test-model', '1 step', '$0.50 of $50']);
   send(win, {type: 'task_settings', tabId, settings: {task_id: 't1'}});
   send(win, {type: 'usage_info', tabId, total_tokens: 9, cost_usd: 1.25, total_steps: 3});
   advance(page, 1000);
@@ -480,7 +490,7 @@ test('without the mode a running task reads as before and polls nothing', () => 
     'open: Thinking',
   ]);
   assert.strictEqual(card(page), null);
-  assert.strictEqual(pollCount(page), 0, 'the closed Task Info panel polls nothing');
+  assert.strictEqual(pollCount(page), 0, 'the folded Task Info line polls nothing');
   assert.ok(!page.O.classList.contains('compact-mode'));
   // A summary call finds no Trajectory panel to settle.
   summary(page);
@@ -489,15 +499,21 @@ test('without the mode a running task reads as before and polls nothing', () => 
   finishTask(page);
   assert.deepStrictEqual(rows(page.O).slice(0, 2), ['open: Task', 'Trajectory 1 event']);
 
-  // With the Task Info panel open, a task that starts is asked for its
-  // update once.
+  // The Task Info line the reader opens asks for the running task's
+  // update once (how the line polls is in chatLines.test.js).
   const open = makePage();
-  click(open.win, open.win.document.getElementById('meta-drawer-btn'));
   startTask(open);
+  toggleInfo(open);
   assert.strictEqual(pollCount(open), 1);
-  // So is the task that starts in the tab after it.
+  toggleInfo(open);
+  // The task that starts in the tab after it has a line of its own,
+  // folded: its update is asked for once the reader opens that line.
   finishTask(open);
   startTask(open);
+  assert.ok(taskInfo(open).classList.contains('collapsed'));
+  advance(open, MIN);
+  assert.strictEqual(pollCount(open), 1);
+  toggleInfo(open);
   assert.strictEqual(pollCount(open), 2);
 });
 
@@ -914,8 +930,9 @@ test('the card goes with the tab on screen; a tab in the background is folded on
   assert.strictEqual(card(page).when, 'Running for 2 min');
   finishTask(page);
   api.switchToTab(tabId);
-  assert.strictEqual(rows(page.O)[1], 'Trajectory 2 events');
-  assert.ok(page.O.children[2].classList.contains('rc'), 'the result follows');
+  const ended = inSight(page);
+  assert.strictEqual(row(ended[1]), 'Trajectory 2 events');
+  assert.ok(ended[2].classList.contains('rc'), 'the result follows');
   assert.strictEqual(card(page), null);
   api.switchToTab(second);
   assert.strictEqual(card(page).when, 'Running for 2 min', 'the second runs on');
@@ -1111,8 +1128,9 @@ test('a Trajectory the user opened during the run is one line again at the end',
   // Nothing is left to fold at the end: the Thinking panel the agent
   // wrote nothing into is withdrawn.
   finishTask(page);
-  assert.strictEqual(rows(page.O)[1], 'Trajectory 2 events');
-  assert.ok(page.O.children[2].classList.contains('rc'), 'the result follows');
+  const ended = inSight(page);
+  assert.strictEqual(row(ended[1]), 'Trajectory 2 events');
+  assert.ok(ended[2].classList.contains('rc'), 'the result follows');
 });
 
 test('an event with no header is one line, and the result of a commit stands above the card', () => {
@@ -1207,19 +1225,6 @@ test('a task that replaces a running one starts with its own progress', () => {
   update(early, {content: 'The new task has begun.'});
   assert.strictEqual(card(early).report, 'The new task has begun.');
 
-  // The Task Info panel, without the mode, tells of the new task alike.
-  const plain = makePage();
-  const info = plain.win.document.getElementById('meta-info-content');
-  click(plain.win, plain.win.document.getElementById('meta-drawer-btn'));
-  startTask(plain);
-  const first = lastPoll(plain);
-  replaceTask(plain);
-  assert.strictEqual(pollCount(plain), 2);
-  replyToPoll(plain.win, first, {content: 'A late reply for the old task.'});
-  assert.strictEqual(info.textContent.trim(), '');
-  update(plain, {content: 'The new task has begun.'});
-  assert.strictEqual(info.textContent.trim(), 'The new task has begun.');
-
   // A page that caught up on a task already running (a reload: the
   // status says `attached`) saw no `clear` of it; the task that
   // replaces it is asked for anew all the same.  Its transcript has no
@@ -1278,6 +1283,52 @@ test('a task that replaces a running one starts with its own progress', () => {
   // Told first that the next task runs, the page asks once as well.
   startTask(real);
   assert.strictEqual(pollCount(real), 3);
+});
+
+test('without the mode the Task Info line tells of a task that replaces a running one alike', () => {
+  const plain = makePage();
+  const info = plain.win.document.getElementById('meta-info-content');
+  startTask(plain);
+  toggleInfo(plain);
+  const first = lastPoll(plain);
+  // The task that takes the tab has a line of its own, folded: the
+  // reader opens it, and the one request it makes is for that task.
+  replaceTask(plain);
+  assert.ok(taskInfo(plain).classList.contains('collapsed'));
+  const asked = pollCount(plain);
+  advance(plain, MIN);
+  assert.strictEqual(pollCount(plain), asked, 'folded, the line asks nothing');
+  toggleInfo(plain);
+  assert.strictEqual(pollCount(plain), asked + 1);
+  assert.notStrictEqual(lastPoll(plain).token, first.token);
+  replyToPoll(plain.win, first, {content: 'A late reply for the old task.'});
+  assert.strictEqual(info.textContent.trim(), '');
+  update(plain, {content: 'The new task has begun.'});
+  assert.strictEqual(info.textContent.trim(), 'The new task has begun.');
+  // Two requests in all: the one the first task's line made as it
+  // opened, and this one.  The `clear` that folded the line asked for
+  // nothing: no line was open to show the answer.
+  assert.strictEqual(pollCount(plain), 2);
+});
+
+test('without the mode the open Task Info line asks once for its task when its tab is back', () => {
+  const page = makePage();
+  const {win, tabId} = page;
+  startTask(page);
+  tool(page, 1);
+  toggleInfo(page);
+  // Another chat tab takes the screen: the line leaves with its tab,
+  // and nothing asks for the update of a task that is out of sight.
+  win._testApi.createNewTab();
+  const asked = pollCount(page);
+  advance(page, MIN);
+  assert.strictEqual(pollCount(page), asked);
+  // Back in the tab the line stands open, as the reader left it, and
+  // asks for its task's update once, as the Live card does.
+  win._testApi.switchToTab(tabId);
+  assert.ok(!taskInfo(page).classList.contains('collapsed'));
+  assert.strictEqual(pollCount(page), asked + 1);
+  assert.strictEqual(lastPoll(page).tabId, tabId);
 });
 
 test('a file shown in place of the chat takes the view and its poll with it', () => {
@@ -1391,36 +1442,37 @@ test('with its marks off, the transcript is the one the page has without the mod
   assert.deepStrictEqual(outline(compact.O), outline(plain.O));
 });
 
-test('in compact mode the Task Info panel leaves the progress to the Live card', () => {
+test('in compact mode the Task Info line leaves the progress to the Live card', () => {
   const page = makePage({stored: 'on'});
   const {win} = page;
   loadMainCss(win);
   const info = win.document.getElementById('meta-info');
   const refresh = win.document.getElementById('meta-info-refresh');
-  // Whether the style sheet leaves *el* its box (the panel around it
-  // is a closed drawer here).
-  const boxed = el => win.getComputedStyle(el).display !== 'none';
+  const list = win.document.getElementById('meta-list');
   assert.ok(win.document.body.classList.contains('compact-mode-on'));
   startTask(page);
   update(page, {content: 'Half of the files are read.'});
   assert.strictEqual(card(page).report, 'Half of the files are read.');
-  // The panel holds the same report, and the style sheet keeps it and
-  // its refresh button out.
+  // The line the reader opens holds the same report, and the style
+  // sheet keeps it and its refresh button out: the line opens to the
+  // list of the task's figures alone.
+  toggleInfo(page);
   assert.ok(info.classList.contains('visible'));
   assert.ok(!refresh.hidden);
-  assert.ok(!boxed(info));
-  assert.ok(!boxed(refresh));
-  // Without the mode the panel tells the progress again.
+  assert.ok(isDisplayed(win, list));
+  assert.ok(!isDisplayed(win, info));
+  assert.ok(!isDisplayed(win, refresh));
+  // Without the mode the line tells the progress again.
   click(win, page.btn);
   assert.ok(!win.document.body.classList.contains('compact-mode-on'));
-  assert.ok(boxed(info));
-  assert.ok(boxed(refresh));
+  assert.ok(isDisplayed(win, info));
+  assert.ok(isDisplayed(win, refresh));
+  assert.ok(isDisplayed(win, list));
   // With the mode it is the card that keeps the update polled: once
-  // the task is over nothing asks for one, though the panel is open.
+  // the task is over nothing asks for one, though the line is open.
   click(win, page.btn);
-  click(win, win.document.getElementById('meta-drawer-btn'));
-  assert.ok(drawerOpen(win), 'setup: the Task Info panel is open');
   finishTask(page);
+  assert.ok(!taskInfo(page).classList.contains('collapsed'), 'setup: the line is open');
   const polled = pollCount(page);
   advance(page, MIN);
   assert.strictEqual(pollCount(page), polled);
@@ -1677,6 +1729,7 @@ test('the result of a session that ended to continue is under the Trajectory lin
   send(stopped.win, {type: 'task_stopped', tabId: stopped.tabId});
   send(stopped.win, {type: 'status', running: false, tabId: stopped.tabId});
   assert.strictEqual(marks(stopped), 0);
+  assert.strictEqual(taskInfo(stopped).previousElementSibling, trajectory(stopped));
   assert.deepStrictEqual(outline(stopped.O), [
     'open: Task',
     [
@@ -1693,7 +1746,7 @@ test('a complex task goes into the mode with its first progress report, and the 
   startTask(page);
   tool(page, 1);
   // Until its settings arrive a task is not known to be complex: with
-  // the Task Info panel closed nothing asks for its update.
+  // the Task Info line folded nothing asks for its update.
   assert.strictEqual(pollCount(page), 0);
   settings(page, {model: 'test-model'});
   // Its settings do not call it simple: its update is asked for,
@@ -1718,7 +1771,7 @@ test('a complex task goes into the mode with its first progress report, and the 
   assert.deepStrictEqual(card(page).chips, ['test-model']);
   // The switch is this task's: the browser's setting is as it was, and
   // a tab opened beside it reads without the mode.
-  assert.strictEqual(win.localStorage.getItem(KEY), null);
+  assert.strictEqual(win.localStorage.getItem(KEY), 'off');
   win._testApi.createNewTab();
   assert.strictEqual(btn.getAttribute('aria-checked'), 'false');
   win._testApi.switchToTab(tabId);
@@ -1742,20 +1795,20 @@ test('a complex task goes into the mode with its first progress report, and the 
   startTask(page);
   assert.strictEqual(card(page), null);
   settings(page, {task_id: 't2'});
-  update(page, {content: 'The second task has started.'});
+  update(page, {content: 'The second task has started.', taskId: 't2'});
   assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
   assert.strictEqual(card(page).report, 'The second task has started.');
 });
 
 test('a simple task, and one the reader took out of the mode, stay as they are', () => {
   // A task the classifier called simple reads without the mode and
-  // asks for nothing; with the Task Info panel open its report is
-  // that panel's alone.
+  // asks for nothing; with the Task Info line open its report is
+  // that line's alone.
   const simple = makePage();
   startTask(simple);
   settings(simple, {simple: true});
   assert.strictEqual(pollCount(simple), 0);
-  click(simple.win, simple.win.document.getElementById('meta-drawer-btn'));
+  toggleInfo(simple);
   assert.strictEqual(pollCount(simple), 1);
   update(simple, {content: 'Nearly done.'});
   assert.strictEqual(simple.btn.getAttribute('aria-checked'), 'false');
@@ -1801,13 +1854,13 @@ test('a simple task, and one the reader took out of the mode, stay as they are',
 });
 
 test('a report that came before the settings takes a complex task into the mode with them', () => {
-  // A page that joins a running task with the Task Info panel open
-  // has its first poll answered before the transcript is replayed:
+  // The reader of a running task opens its Task Info line, and the
+  // poll that makes is answered before the task's settings are in:
   // the report is on hand when the settings say the task is complex.
   const page = makePage();
-  const {win, btn} = page;
+  const {btn} = page;
   startTask(page);
-  click(win, win.document.getElementById('meta-drawer-btn'));
+  toggleInfo(page);
   update(page, {content: 'Half of the files are read.'});
   assert.strictEqual(btn.getAttribute('aria-checked'), 'false');
   assert.strictEqual(card(page), null);
@@ -1818,7 +1871,7 @@ test('a report that came before the settings takes a complex task into the mode 
   // Settings that call the task simple leave it as it is.
   const simple = makePage();
   startTask(simple);
-  click(simple.win, simple.win.document.getElementById('meta-drawer-btn'));
+  toggleInfo(simple);
   update(simple, {content: 'Nearly done.'});
   settings(simple, {simple: true});
   assert.strictEqual(simple.btn.getAttribute('aria-checked'), 'false');
@@ -1857,7 +1910,7 @@ test('a report that arrives while a file is shown takes the chat into the mode',
 
 test('in the mobile layout every task starts in the mode', () => {
   // Whatever the browser kept: the setting is for the wider layout.
-  for (const stored of [undefined, 'off']) {
+  for (const stored of [null, 'off']) {
     const page = makePage({layout: 'mobile', stored});
     const {win, btn} = page;
     assert.ok(!win.document.body.classList.contains('remote-desktop'), 'setup: a narrow window');
@@ -2020,13 +2073,18 @@ test("the Timeline line opens to the chart of the task's sub-agents, drawn anew 
   const line = timeline(page);
   const hdr = timelineHeader(page);
   const body = line.querySelector('.compact-timeline-b');
-  // Folded, it is the line of a tool call after the current event's:
-  // no panel of the task, so no pass over the panels folds or copies it.
+  // Folded, it is the line of a tool call after the Task Info line,
+  // which follows the current event's: no panel of the task, so no
+  // pass over the panels folds or copies it.
   assert.strictEqual(row(line), 'Timeline');
-  assert.strictEqual(line.previousElementSibling, panelTitled(page, 'Thinking'));
+  assert.strictEqual(line.previousElementSibling, taskInfo(page));
+  assert.strictEqual(
+    taskInfo(page).previousElementSibling,
+    panelTitled(page, 'Thinking'),
+  );
   assert.strictEqual(hdr.className, 'tc-h collapse-header');
   assert.strictEqual(hdr.firstElementChild.className, 'tc-h-name');
-  assert.strictEqual(line.className, 'compact-timeline collapsed');
+  assert.strictEqual(line.className, 'chat-line compact-timeline collapsed');
   assert.strictEqual(hdr.getAttribute('role'), 'button');
   assert.strictEqual(hdr.getAttribute('aria-expanded'), 'false');
   assert.ok(!isDisplayed(win, body), 'folded: no chart in sight');
@@ -2212,54 +2270,841 @@ test('the Timeline line is the transcript on screen\'s: it goes with the tab, th
   assert.strictEqual(timelineAsks(page).length, 4);
 
   // So it is after Save chat's copy, which holds nothing of the line,
-  // and after a file was shown in the chat's place.
-  const msg = shareWithTasks(page, []);
+  // and after a file was shown in the chat's place.  What the folded
+  // prompt held left the page: the copy waits for the task, which the
+  // daemon sends again, and the line is open in that transcript too.
+  clickShare(page);
+  replayed(page, [
+    {type: 'prompt', text: 'do something'},
+    {type: 'tool_call', name: 'Read', path: 'named.txt'},
+  ]);
+  listed(page, [{task: 'do something', task_id: 't1', events: []}]);
+  const msg = shares(page)[0];
+  assert.ok(msg.html.includes('named.txt'));
   assert.ok(!msg.html.includes('Timeline'));
+  assert.strictEqual(row(timeline(page)), 'open: Timeline');
   assert.strictEqual(chart(page), '<svg>first tab</svg>');
-  assert.strictEqual(timelineAsks(page).length, 5);
+  // The line was stood twice, in the task's transcript and after the
+  // copy: its chart was asked for each time.
+  assert.strictEqual(timelineAsks(page).length, 6);
   send(win, {type: 'fileContent', name: 'a.md', path: '/w/a.md', content: '<h1>a</h1>', tabId});
   assert.strictEqual(timeline(page), null);
   advance(page, TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 5);
+  assert.strictEqual(timelineAsks(page).length, 6);
   api.switchToTab(tabId);
   assert.strictEqual(chart(page), '<svg>first tab</svg>');
-  assert.strictEqual(timelineAsks(page).length, 6);
+  assert.strictEqual(timelineAsks(page).length, 7);
 
   // A task that runs on another machine is asked of that machine.
   send(win, {type: 'tabMachine', tabId, machine: 'gpu-box'});
   advance(page, TIMELINE_MS);
   assert.strictEqual(lastTimelineAsk(page).machine, 'gpu-box');
-  assert.strictEqual(timelineAsks(page).length, 7);
+  assert.strictEqual(timelineAsks(page).length, 8);
 
   // While the daemon is away nothing is asked, nor while nobody looks
   // at the page: the first request after that asks again.
   send(win, {type: 'daemonStatus', connected: false});
   advance(page, 2 * TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 7);
+  assert.strictEqual(timelineAsks(page).length, 8);
   send(win, {type: 'daemonStatus', connected: true});
   advance(page, TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 8);
+  assert.strictEqual(timelineAsks(page).length, 9);
   setHidden(page, true);
   advance(page, 2 * TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 8);
+  assert.strictEqual(timelineAsks(page).length, 9);
   setHidden(page, false);
   advance(page, TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 9);
+  assert.strictEqual(timelineAsks(page).length, 10);
 
-  // A task that takes the tab starts with the line folded, and the
-  // end of a task takes the line with the card.
+  // A task that takes the tab starts with the line folded.
   replaceTask(page);
   assert.strictEqual(row(timeline(page)), 'Timeline');
   named(page, 't3');
   click(win, timelineHeader(page));
   assert.strictEqual(chart(page), LOADING);
   assert.strictEqual(lastTimelineAsk(page).taskId, 't3');
-  assert.strictEqual(timelineAsks(page).length, 10);
+  assert.strictEqual(timelineAsks(page).length, 11);
+  drawn(page, lastTimelineAsk(page), {svg: '<svg>as it ran</svg>'});
+
+  // The end of the task takes the card and leaves the line, open as
+  // it was, after the Task Info line of the task that is over.  It
+  // keeps the chart it had and asks for the last one at once.
   finishTask(page);
-  assert.strictEqual(timeline(page), null);
   assert.strictEqual(card(page), null);
+  assert.deepStrictEqual(shape(page), ['Trajectory 2 events', 'Resultdone']);
+  assert.strictEqual(row(timeline(page)), 'open: Timeline');
+  assert.strictEqual(chart(page), '<svg>as it ran</svg>');
+  assert.strictEqual(timelineAsks(page).length, 12);
+  assert.strictEqual(lastTimelineAsk(page).taskId, 't3');
+});
+
+test('the chart of a task that is over is asked for when its line is opened, and no more once it is in', () => {
+  const page = makePage({stored: 'on'});
+  const {win} = page;
+  startTask(page);
+  named(page, 't1');
+  finishTask(page);
+  // Folded, the line of the task that is over asks for nothing.
+  assert.strictEqual(row(timeline(page)), 'Timeline');
   advance(page, 2 * TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 10);
+  assert.deepStrictEqual(timelineAsks(page), []);
+
+  // Opened, it asks once.  An answer that does not come is asked for
+  // again half a minute later; the one that is in is the last chart
+  // of the task, and nothing is asked from then on.
+  click(win, timelineHeader(page));
+  assert.strictEqual(chart(page), LOADING);
+  assert.strictEqual(timelineAsks(page).length, 1);
+  advance(page, TIMELINE_MS);
+  assert.strictEqual(timelineAsks(page).length, 2);
+  drawn(page, lastTimelineAsk(page), {svg: '<svg>the whole task</svg>'});
+  assert.strictEqual(chart(page), '<svg>the whole task</svg>');
+  advance(page, 3 * TIMELINE_MS);
+  assert.strictEqual(timelineAsks(page).length, 2);
+
+  // The reader asks again by folding the line and opening it.  A
+  // chart that could not be drawn is asked for again half a minute
+  // later, as that of a task that runs is, until the daemon draws it.
+  click(win, timelineHeader(page));
+  click(win, timelineHeader(page));
+  assert.strictEqual(chart(page), '<svg>the whole task</svg>');
+  assert.strictEqual(timelineAsks(page).length, 3);
+  drawn(page, lastTimelineAsk(page), {error: 'Failed to draw the timeline: no disk'});
+  assert.strictEqual(chart(page), 'Failed to draw the timeline: no disk');
+  advance(page, TIMELINE_MS);
+  assert.strictEqual(timelineAsks(page).length, 4);
+  drawn(page, lastTimelineAsk(page), {svg: '<svg>drawn after all</svg>'});
+  assert.strictEqual(chart(page), '<svg>drawn after all</svg>');
+  advance(page, 2 * TIMELINE_MS);
+  assert.strictEqual(timelineAsks(page).length, 4);
+
+  // A line opened on a page nobody looks at asks once somebody does.
+  click(win, timelineHeader(page));
+  setHidden(page, true);
+  click(win, timelineHeader(page));
+  advance(page, TIMELINE_MS);
+  assert.strictEqual(timelineAsks(page).length, 4);
+  setHidden(page, false);
+  advance(page, TIMELINE_MS);
+  assert.strictEqual(timelineAsks(page).length, 5);
+  drawn(page, lastTimelineAsk(page), {svg: '<svg>seen at last</svg>'});
+  advance(page, 2 * TIMELINE_MS);
+  assert.strictEqual(timelineAsks(page).length, 5);
+
+  // The chart is drawn anew every half minute only while a task runs
+  // in the tab: the status of the next one comes before its transcript.
+  send(win, {type: 'status', running: true, tabId: page.tabId, startTs: page.now});
+  advance(page, TIMELINE_MS);
+  assert.strictEqual(timelineAsks(page).length, 6);
+});
+
+// ---- What the Trajectory line stands for leaves the page ----
+
+/**
+ * The gone panels among *root*'s children, each as what a `summary`
+ * call does with it: `fold` or `keep`, `moved` once a call moved it,
+ * `summary` for the panel of such a call, `answer` for the answer to
+ * an `/ask`, `asked` for an answered question and, for a message
+ * typed into the run, its text.  Each is empty and out of sight.
+ */
+function gone(page, root) {
+  return Array.from((root || page.O).querySelectorAll(':scope > [data-gone]'), el => {
+    assert.strictEqual(el.childNodes.length, 0, 'a gone panel holds nothing');
+    assert.ok(!isDisplayed(page.win, el), 'a gone panel is never shown');
+    return [
+      el.classList.contains('tc-summary') ? 'summary' : '',
+      el.classList.contains('ask-answer') ? 'answer' : '',
+      el.matches('.tc-question.tc-question-answered') ? 'asked' : '',
+      el.dataset.gone,
+      el.dataset.summaryPreserved ? 'moved' : '',
+      el.classList.contains('user-msg') ? JSON.stringify(el.dataset.rawText) : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+  });
+}
+
+/** The requests for a transcript (`resumeSession`) the page posted so far. */
+function resumes(page) {
+  return ofType(page.posted, 'resumeSession').map(plain);
+}
+
+/** The `getTaskEvents` requests the page posted so far. */
+function pieceAsks(page) {
+  return ofType(page.posted, 'getTaskEvents').map(plain);
+}
+
+/** What *panel* says while its events are away, or null. */
+function lazyNote(panel) {
+  const note = panel.querySelector(':scope > .lazy-note');
+  return note ? note.textContent : null;
+}
+
+/** Click the header of the Trajectory line of the transcript on screen. */
+function toggleTrajectory(page) {
+  click(page.win, trajectory(page).querySelector(':scope > .collapse-header'));
+}
+
+/** The daemon's replay of the task `t1` into the page's tab: *events*. */
+function replayed(page, events) {
+  send(page.win, {
+    type: 'task_events',
+    tabId: page.tabId,
+    task: 'do something',
+    task_id: 't1',
+    events,
+  });
+}
+
+// The events of the task `t1` so far, as the daemon recorded them.
+const T1_EVENTS = [
+  {type: 'prompt', text: 'do something'},
+  {type: 'tool_call', name: 'Read', path: 'named.txt'},
+  {type: 'tool_result', name: 'Read', content: 'data'},
+  {type: 'prompt', text: 'use tabs', steer: true, promptIds: ['s1']},
+  {type: 'tool_call', name: 'Read', path: 'f1.txt'},
+  {type: 'tool_result', name: 'Read', content: 'data'},
+  {type: 'tool_call', name: 'Read', path: 'f2.txt'},
+];
+
+test('what the Trajectory line stands for leaves the page; opening the line has the daemon send it', () => {
+  const page = makePage({stored: 'on'});
+  const {win, tabId, btn} = page;
+  loadMainCss(win);
+  startTask(page);
+  named(page, 't1');
+  send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
+  steer(page, 'use tabs', 's1');
+  tool(page, 1);
+  send(win, {type: 'tool_call', name: 'Read', path: 'f2.txt', tabId});
+  // The line counts what it counts for a task whose events all stay,
+  // and holds none of them: an empty panel keeps the place of each.
+  assert.deepStrictEqual(shape(page), [
+    'Trajectory 4 events',
+    'Read f2.txt',
+    '#compact-live',
+  ]);
+  assert.deepStrictEqual(gone(page), ['fold', 'fold', 'keep "use tabs"', 'fold']);
+  assert.deepStrictEqual(resumes(page), []);
+
+  // Opened, the line asks for the task of the tab again, whole, for
+  // this page alone, and says so until the answer is in.
+  toggleTrajectory(page);
+  assert.strictEqual(lazyNote(trajectory(page)), 'Loading\u2026');
+  assert.deepStrictEqual(resumes(page), [
+    {
+      type: 'resumeSession',
+      taskId: 't1',
+      tabId,
+      scoped: true,
+      lazy: true,
+      chatId: 'chat-' + tabId,
+    },
+  ]);
+  replayed(page, T1_EVENTS);
+  assert.deepStrictEqual(shape(page), [
+    'open: Trajectory',
+    'Prompt do something',
+    'Read named.txt',
+    'open: Message',
+    'Read f1.txt',
+    'Read f2.txt',
+    '#compact-live',
+  ]);
+  assert.strictEqual(lazyNote(trajectory(page)), null);
+  // While the line is open nothing leaves the page.
+  send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
+  tool(page, 3);
+  assert.deepStrictEqual(gone(page), []);
+  // A summary call then folds the steps as ever, the message below it.
+  summary(page);
+  assert.deepStrictEqual(gone(page), []);
+  // Folded again, it all does, and no request is made.
+  toggleTrajectory(page);
+  assert.deepStrictEqual(shape(page), [
+    'Trajectory 2 events',
+    'Thinking',
+    '#compact-live',
+  ]);
+  // The panel of the last tool call stays whole: a result still to
+  // come is written into it.
+  assert.deepStrictEqual(gone(page), ['keep moved "use tabs"']);
+  assert.strictEqual(resumes(page).length, 1);
+
+  // A line folded again before the answer is in stays folded.
+  toggleTrajectory(page);
+  toggleTrajectory(page);
+  assert.strictEqual(resumes(page).length, 2);
+  replayed(page, T1_EVENTS);
+  assert.deepStrictEqual(shape(page), [
+    'Trajectory 4 events',
+    'Read f2.txt',
+    '#compact-live',
+  ]);
+
+  // Without the mode the transcript shows every event: the page asks
+  // for them, once.
+  click(win, btn);
+  assert.strictEqual(resumes(page).length, 3);
+  assert.deepStrictEqual(resumes(page)[2], resumes(page)[0]);
+  tool(page, 4);
+  assert.strictEqual(resumes(page).length, 3);
+  replayed(page, T1_EVENTS);
+  assert.deepStrictEqual(gone(page), []);
+  assert.deepStrictEqual(shape(page), [
+    'Prompt do something',
+    'Read named.txt',
+    'open: Message',
+    'Read f1.txt',
+    'Read f2.txt',
+  ]);
+  // Nor does a task that takes the tab open its line for a request
+  // made of the one before it.
+  click(win, btn);
+  toggleTrajectory(page);
+  assert.strictEqual(resumes(page).length, 4);
+  replaceTask(page);
+  named(page, 't2');
+  send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
+  tool(page, 1);
+  assert.deepStrictEqual(shape(page), [
+    'Trajectory 3 events',
+    'Thinking',
+    '#compact-live',
+  ]);
+});
+
+test('a summary call whose steps left the page reads them from the daemon by its place among the calls', () => {
+  const page = makePage({stored: 'on'});
+  const {win, tabId} = page;
+  loadMainCss(win);
+  send(win, {type: 'status', running: true, tabId, startTs: page.now - 2 * MIN});
+  // What the daemon sends a page in the mode: a letter for each panel
+  // the line stands for (a step, a picture, an earlier summary call,
+  // what that call moved below itself, the messages typed since).
+  replayed(page, [
+    {
+      type: 'lazy_gone',
+      kinds: 'pksmUup',
+      steers: [
+        {type: 'prompt', steer: true, promptIds: ['s0']},
+        {type: 'prompt', steer: true, text: 'use tabs', promptIds: ['s1']},
+      ],
+    },
+    {type: 'tool_call', name: 'Read', path: 'f9.txt'},
+  ]);
+  assert.deepStrictEqual(shape(page), [
+    'Trajectory 7 events',
+    'Read f9.txt',
+    '#compact-live',
+  ]);
+  assert.deepStrictEqual(gone(page), [
+    'fold',
+    'keep',
+    'summary fold',
+    'keep moved',
+    'keep moved ""',
+    'keep "use tabs"',
+    'fold',
+  ]);
+  send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
+
+  // The call folds the steps since the one before it, which are with
+  // the daemon: its digest holds none, and is the second of the task.
+  send(win, {type: 'tool_call', name: 'summary', description: 'One file.', tabId});
+  assert.deepStrictEqual(shape(page), [
+    'Trajectory 6 events',
+    'summary (click to expand)',
+    '#compact-live',
+  ]);
+  // The message typed since stands below the call, as one in sight does.
+  assert.deepStrictEqual(gone(page), [
+    'fold',
+    'keep',
+    'summary fold',
+    'keep moved',
+    'keep moved ""',
+    'keep moved "use tabs"',
+  ]);
+  const call = panelTitled(page, 'summary');
+  assert.deepStrictEqual(digest(call), []);
+  click(win, call.querySelector(':scope > .collapse-header'));
+  const ask = pieceAsks(page)[0];
+  assert.deepStrictEqual(pieceAsks(page), [
+    {type: 'getTaskEvents', taskId: 't1', tabId, token: ask.token, seg: 1},
+  ]);
+  send(win, {
+    type: 'taskEventsPiece',
+    taskId: 't1',
+    seg: 1,
+    token: ask.token,
+    events: [
+      {type: 'tool_call', name: 'Read', path: 'f8.txt'},
+      {type: 'tool_result', name: 'Read', content: 'data'},
+      {type: 'tool_call', name: 'Read', path: 'f9.txt'},
+    ],
+  });
+  assert.deepStrictEqual(digest(call), ['Read f8.txt', 'Read f9.txt']);
+
+  // The task ends: its Trajectory panel counts the same events and
+  // holds what the line stood for, which is nothing.  Opened, it asks
+  // for the task; a task that ended comes as its Trajectory panel,
+  // which is then open and reads its events from the daemon.
+  finishTask(page);
+  assert.deepStrictEqual(shape(page), ['Trajectory 7 events', 'Resultdone']);
+  assert.strictEqual(
+    gone(page, trajectory(page).querySelector('.trajectory-sub')).length,
+    6,
+  );
+  toggleTrajectory(page);
+  assert.strictEqual(resumes(page).length, 1);
+  replayed(page, [
+    {type: 'trajectory', count: 7, lazy: {taskId: 't1', upto: 40}},
+    {type: 'result', summary: '<p>done</p>', success: true},
+  ]);
+  assert.deepStrictEqual(shape(page), ['open: Trajectory', 'Resultdone']);
+  assert.strictEqual(lazyNote(trajectory(page)), 'Loading\u2026');
+  assert.deepStrictEqual(plain(pieceAsks(page)[1]), {
+    type: 'getTaskEvents',
+    taskId: 't1',
+    tabId,
+    token: pieceAsks(page)[1].token,
+    upto: 40,
+  });
+});
+
+/**
+ * Play *events* of a running task into two pages in the mode: one
+ * whose task has its id, so that what its Trajectory line stands for
+ * leaves the page, and one whose task has none yet, which keeps every
+ * panel.  Both read the same after each event.
+ *
+ * @returns {Array<object>} The two pages, the one with the id first.
+ */
+function playedBothWays(events) {
+  const pages = [makePage({stored: 'on'}), makePage({stored: 'on'})];
+  for (const page of pages) {
+    loadMainCss(page.win);
+    startTask(page);
+  }
+  events.forEach((ev, i) => {
+    send(pages[0].win, Object.assign({tabId: pages[0].tabId, taskId: 't1'}, ev));
+    send(pages[1].win, Object.assign({tabId: pages[1].tabId}, ev));
+    assert.deepStrictEqual(seen(pages[0]), seen(pages[1]), 'after event ' + i);
+  });
+  return pages;
+}
+
+test('a task whose folded events left the page reads as one that keeps them all', () => {
+  // Two answers to the reader while a command runs: the first is the
+  // Trajectory line's and no step of the task, gone or not, so the
+  // command stays the current event when its output comes.
+  const asked = playedBothWays([
+    {type: 'tool_call', name: 'Bash', command: 'ls'},
+    {type: 'ask_answer', question: 'why?', text: '<p>because</p>', success: true},
+    {type: 'ask_answer', question: 'how far?', text: '<p>halfway</p>', success: true},
+    {type: 'system_output', text: 'one\ntwo\n'},
+  ]);
+  assert.deepStrictEqual(gone(asked[0]), ['fold', 'answer keep']);
+  assert.deepStrictEqual(seen(asked[0]).slice(0, 1), ['Trajectory 2 events']);
+
+  // Two calls made at once: both results are written into the panel
+  // of the last call, the second, a picture, after the first came:
+  // that panel stays whole, and so does the first call's, which
+  // counts as running until the task ends.
+  const twice = playedBothWays([
+    {type: 'tool_call', name: 'Read', path: 'a.txt'},
+    {type: 'tool_call', name: 'Read', path: 'b.txt'},
+    {type: 'tool_result', name: 'Read', content: 'data'},
+    {
+      type: 'tool_result',
+      name: 'Read',
+      content: 'saved',
+      images: [{path: '/w/shot.png', mime: 'image/png', b64: PNG_B64}],
+    },
+  ]);
+  assert.deepStrictEqual(gone(twice[0]), ['fold']);
+  twice.forEach(finishTask);
+  assert.deepStrictEqual(shape(twice[0]), shape(twice[1]));
+  assert.deepStrictEqual(shape(twice[0]), ['Trajectory 3 events', 'Resultdone']);
+});
+
+test('the letter of an answer or of an answered question stands for a panel that reads as one', () => {
+  const page = makePage({stored: 'on'});
+  const {win, tabId} = page;
+  loadMainCss(win);
+  send(win, {type: 'status', running: true, tabId, startTs: page.now - 2 * MIN});
+  // An answer and an answered question before a summary call, the
+  // ones that call moved below itself, and an answer since: the
+  // newest answer comes whole.
+  replayed(page, [
+    {type: 'lazy_gone', kinds: 'pqsAQa', steers: []},
+    {type: 'ask_answer', question: 'how far?', text: '<p>halfway</p>', success: true},
+    {type: 'tool_call', name: 'Bash', command: 'ls'},
+  ]);
+  assert.deepStrictEqual(gone(page), [
+    'fold',
+    'asked keep',
+    'summary fold',
+    'answer keep moved',
+    'asked keep moved',
+    'answer keep',
+  ]);
+  const view = ['Trajectory 6 events', 'Bash ls', 'open: Answer how far?', '#compact-live'];
+  assert.deepStrictEqual(seen(page), view);
+  // The answers are no steps of the task: the command is its current
+  // event, and stays so when its output comes, which its line tells.
+  send(win, {type: 'system_output', text: 'one\ntwo\n', tabId});
+  view[1] = 'Bash ls one two';
+  assert.deepStrictEqual(seen(page), view);
+  // The next summary call leaves the answer since the last one out of
+  // its digest, as it leaves one in sight.
+  send(win, {type: 'tool_result', name: 'Bash', content: 'done', tabId});
+  summary(page);
+  assert.deepStrictEqual(gone(page).slice(3), [
+    'answer keep moved',
+    'asked keep moved',
+    'answer keep moved',
+  ]);
+});
+
+// What the daemon sends a page in the mode of the task `t1` after its
+// first two events: a letter for each, and the last file read.
+const T1_COMPACT = [
+  {type: 'lazy_gone', kinds: 'pp', steers: []},
+  {type: 'tool_call', name: 'Read', path: 'f1.txt'},
+  {type: 'tool_result', name: 'Read', content: 'data'},
+];
+
+test('the line the reader opened is open in every replay of its task, until they fold it', () => {
+  const page = makePage({stored: 'on'});
+  const {win, tabId} = page;
+  const api = win._testApi;
+  const open = [
+    'open: Trajectory',
+    'Prompt do something',
+    'Read named.txt',
+    'open: Message',
+    'Read f1.txt',
+    'Read f2.txt',
+    '#compact-live',
+  ];
+  const shut = ['Trajectory 4 events', 'Read f2.txt', '#compact-live'];
+  startTask(page);
+  named(page, 't1');
+  send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
+  tool(page, 1);
+  toggleTrajectory(page);
+  assert.strictEqual(resumes(page).length, 1);
+  // A replay that comes first without what the line stands for (the
+  // one a reconnect asks for, or another page of the tab) does not
+  // take the reader's click: the task is asked for again, whole.
+  replayed(page, T1_COMPACT);
+  assert.deepStrictEqual(shape(page), [
+    'Trajectory 3 events',
+    'Thinking',
+    '#compact-live',
+  ]);
+  assert.strictEqual(resumes(page).length, 2);
+  // Each of the two answers finds the line open.
+  replayed(page, T1_EVENTS);
+  assert.deepStrictEqual(shape(page), open);
+  replayed(page, T1_EVENTS);
+  assert.deepStrictEqual(shape(page), open);
+  // A replay addressed to a tab this page has not changes nothing.
+  send(win, {type: 'task_events', tabId: 'no-such-tab', task_id: 't1', events: []});
+  assert.deepStrictEqual(shape(page), open);
+  assert.strictEqual(resumes(page).length, 2);
+
+  // Folded, with every event on the page: a later replay opens
+  // nothing and asks for nothing.
+  toggleTrajectory(page);
+  replayed(page, T1_COMPACT);
+  assert.deepStrictEqual(shape(page), [
+    'Trajectory 3 events',
+    'Thinking',
+    '#compact-live',
+  ]);
+  assert.strictEqual(resumes(page).length, 2);
+
+  // The replay of another task into the tab opens no line, and the
+  // click is spent: nor does a later replay of the first task.
+  toggleTrajectory(page);
+  assert.strictEqual(resumes(page).length, 3);
+  send(win, {
+    type: 'task_events',
+    tabId,
+    task: 'another task',
+    task_id: 't2',
+    events: T1_EVENTS,
+  });
+  assert.deepStrictEqual(shape(page), shut);
+  replayed(page, T1_EVENTS);
+  assert.deepStrictEqual(shape(page), shut);
+
+  // An answer that finds the tab off screen opens nothing: the tab
+  // comes back with its line folded, and stays so.
+  toggleTrajectory(page);
+  assert.strictEqual(resumes(page).length, 4);
+  api.createNewTab();
+  replayed(page, T1_EVENTS);
+  api.switchToTab(tabId);
+  assert.deepStrictEqual(shape(page), shut);
+  replayed(page, T1_EVENTS);
+  assert.deepStrictEqual(shape(page), shut);
+  assert.strictEqual(resumes(page).length, 4);
+});
+
+/** The exports (`shareChat`) the page posted so far. */
+function shares(page) {
+  return ofType(page.posted, 'shareChat');
+}
+
+/** Click the Share button of *page*. */
+function clickShare(page) {
+  click(page.win, page.win.document.getElementById('share-btn'));
+}
+
+/** The requests for the chat's tasks (`shareChatTasks`) the page posted so far. */
+function taskAsks(page) {
+  return ofType(page.posted, 'shareChatTasks');
+}
+
+/** The daemon's answer to the page's last request for the chat's tasks: *rows*. */
+function listed(page, rows) {
+  const req = taskAsks(page).pop();
+  send(page.win, {
+    type: 'share_tasks',
+    tabId: req.tabId,
+    chatId: req.chatId,
+    token: req.token,
+    tasks: rows,
+    truncated: false,
+  });
+}
+
+/** The daemon wrote the page of the export *page* sent last. */
+function saved(page) {
+  send(page.win, {
+    type: 'share_done',
+    tabId: page.tabId,
+    token: shares(page).pop().token,
+    ok: true,
+    path: '/w/reports/chat-a.html',
+  });
+}
+
+// What the daemon lists of the task `t1` to an export: here a row it
+// wrote before the task read its files.
+const T1_ROWS = [
+  {
+    task: 'do something',
+    task_id: 't1',
+    events: [{type: 'prompt', text: 'do something'}],
+  },
+];
+
+test('Save chat of a transcript whose events left the page copies the task the daemon sends again', () => {
+  const page = makePage({stored: 'on'});
+  const {win, tabId} = page;
+  const api = win._testApi;
+  loadMainCss(win);
+  startTask(page);
+  named(page, 't1');
+  send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
+  tool(page, 1);
+  // The panel of the last tool call stays whole.
+  assert.deepStrictEqual(gone(page), ['fold', 'fold']);
+  // The copy is of the screen, so the screen is whole first: the page
+  // asks for the task again, and for the chat's tasks only once the
+  // task is there.
+  clickShare(page);
+  assert.strictEqual(resumes(page).length, 1);
+  assert.strictEqual(taskAsks(page).length, 0);
+  // An answer without what the line stands for leaves the copy
+  // waiting: the task is asked for once more.
+  replayed(page, T1_COMPACT);
+  assert.strictEqual(resumes(page).length, 2);
+  assert.strictEqual(taskAsks(page).length, 0);
+  // The task is on the page: the chat's tasks are asked for.  Until
+  // the copy is made nothing leaves the page, whatever the task does.
+  replayed(page, T1_EVENTS.slice(0, 6));
+  assert.strictEqual(taskAsks(page).length, 1);
+  tool(page, 3);
+  assert.deepStrictEqual(gone(page), []);
+  assert.strictEqual(shares(page).length, 0);
+  // The copy is of the screen, not of the row, which the daemon wrote
+  // before the files were read.
+  listed(page, T1_ROWS);
+  assert.strictEqual(shares(page).length, 1);
+  const html = shares(page)[0].html;
+  assert.ok(['named.txt', 'f1.txt', 'f3.txt'].every(name => html.includes(name)));
+  assert.deepStrictEqual(html.match(/data-gone|compact-[a-z]+/g), null);
+  assert.strictEqual(resumes(page).length, 2);
+  // Once the daemon wrote the page, the screen reads as before: its
+  // line folded, and what the line stands for gone.
+  assert.deepStrictEqual(gone(page), []);
+  saved(page);
+  assert.deepStrictEqual(shape(page), [
+    'Trajectory 5 events',
+    'Thinking',
+    'Note: Chat page saved to /w/reports/chat-a.html',
+    '#compact-live',
+  ]);
+  assert.deepStrictEqual(gone(page), ['fold', 'fold', 'keep "use tabs"', 'fold']);
+
+  // An answer that finds the tab off screen ends the wait: the copy
+  // would be of a screen the reader left.  The button works again.
+  clickShare(page);
+  assert.strictEqual(resumes(page).length, 3);
+  api.createNewTab();
+  replayed(page, T1_EVENTS.slice(0, 6));
+  api.switchToTab(tabId);
+  assert.strictEqual(taskAsks(page).length, 1);
+  clickShare(page);
+  assert.strictEqual(resumes(page).length, 4);
+  replayed(page, T1_EVENTS.slice(0, 6));
+  listed(page, T1_ROWS);
+  assert.strictEqual(shares(page).length, 2);
+});
+
+test('Save chat that waits for the task asks for it once after a replay, whoever else asks', () => {
+  const page = makePage({stored: 'on'});
+  const {win, tabId} = page;
+  loadMainCss(win);
+  startTask(page);
+  named(page, 't1');
+  send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
+  tool(page, 1);
+  // The copy waits for the task; the reader opens the line, which
+  // asks on their click.
+  clickShare(page);
+  toggleTrajectory(page);
+  assert.strictEqual(resumes(page).length, 2);
+  // A replay without what the line stands for: the open line asks for
+  // the task, and the copy, which waits for the same answer, does not.
+  replayed(page, T1_COMPACT);
+  assert.strictEqual(resumes(page).length, 3);
+  replayed(page, T1_EVENTS.slice(0, 6));
+  listed(page, T1_ROWS);
+  assert.strictEqual(shares(page).length, 1);
+  saved(page);
+  // A click asks whatever was asked before it, whose answer may never
+  // come: so does the one on the button while the line's request is
+  // on its way.  The second answer changes nothing.
+  toggleTrajectory(page);
+  toggleTrajectory(page);
+  assert.strictEqual(resumes(page).length, 4);
+  clickShare(page);
+  assert.strictEqual(resumes(page).length, 5);
+  replayed(page, T1_EVENTS.slice(0, 6));
+  assert.strictEqual(taskAsks(page).length, 2);
+  replayed(page, T1_EVENTS.slice(0, 6));
+  assert.strictEqual(taskAsks(page).length, 2);
+  listed(page, T1_ROWS);
+  assert.strictEqual(shares(page).length, 2);
+});
+
+test('a copy starts over when the screen is not whole by the time the tasks are listed', () => {
+  const page = makePage({stored: 'on'});
+  const {win, tabId} = page;
+  loadMainCss(win);
+  // The two minutes an export waits for its answers (setShareInFlight).
+  const waits = recordTimers(win, 2 * MIN);
+  startTask(page);
+  named(page, 't1');
+  send(win, {type: 'tool_result', name: 'Read', content: 'data', tabId});
+  tool(page, 1);
+  clickShare(page);
+  replayed(page, T1_EVENTS.slice(0, 6));
+  assert.strictEqual(taskAsks(page).length, 1);
+  // A replay without what the line stands for lands before the tasks
+  // are listed (a reconnect's).  No copy is made of that screen: the
+  // task is asked for, then the chat's tasks, anew.
+  replayed(page, T1_COMPACT);
+  assert.strictEqual(resumes(page).length, 1);
+  listed(page, T1_ROWS);
+  assert.strictEqual(shares(page).length, 0);
+  assert.strictEqual(resumes(page).length, 2);
+  replayed(page, T1_EVENTS.slice(0, 6));
+  assert.strictEqual(taskAsks(page).length, 2);
+  assert.deepStrictEqual(gone(page), []);
+  // Nobody answers: the copy is given up.  What it kept on the page
+  // leaves it, and the button works again.
+  fireTimers(waits);
+  assert.deepStrictEqual(gone(page), ['fold', 'fold', 'keep "use tabs"']);
+  // The answer that comes after all finds a screen that is not whole
+  // either: the copy starts over, and is under way again, so that a
+  // click starts no second one.
+  listed(page, T1_ROWS);
+  assert.strictEqual(shares(page).length, 0);
+  assert.strictEqual(resumes(page).length, 3);
+  clickShare(page);
+  assert.strictEqual(resumes(page).length, 3);
+  replayed(page, T1_EVENTS.slice(0, 6));
+  assert.strictEqual(taskAsks(page).length, 3);
+  listed(page, T1_ROWS);
+  assert.strictEqual(shares(page).length, 1);
+});
+
+// The events of the task `t1` whose `summary` call recounted its first
+// file, as the daemon recorded them, and what it sends of them: the
+// call without the steps it folded, which a page reads from the daemon
+// by the call's place among the task's (`seg`).
+const T1_SUMMED = [
+  {type: 'prompt', text: 'do something'},
+  {type: 'tool_call', name: 'Read', path: 'early.txt'},
+  {type: 'tool_result', name: 'Read', content: 'early data'},
+  {type: 'tool_call', name: 'summary', description: 'One file.'},
+  {type: 'tool_result', name: 'summary', content: 'ok'},
+  {type: 'tool_call', name: 'Read', path: 'f1.txt'},
+];
+const T1_SUMMED_OUTLINE = [
+  Object.assign({lazy: {taskId: 't1', seg: 0}}, T1_SUMMED[3]),
+  T1_SUMMED[4],
+  T1_SUMMED[5],
+];
+
+// buildShareableHtml sends a task back to the daemon's panels once
+// (`!t.behind`).  The second time has no test: the task is built again
+// only when the screen has no panel left with the daemon, so its copy
+// has none that could miss its twin.
+test('Save chat reads from the daemon the steps of a summary that the listed task ends before', () => {
+  const page = makePage({stored: 'on'});
+  const {win, tabId} = page;
+  loadMainCss(win);
+  send(win, {type: 'status', running: true, tabId, startTs: page.now - 2 * MIN});
+  replayed(page, T1_SUMMED_OUTLINE);
+  assert.deepStrictEqual(gone(page), ['summary fold']);
+  // The listed task holds the call: its steps are taken from there,
+  // and the page asks the daemon for none.
+  clickShare(page);
+  replayed(page, T1_SUMMED_OUTLINE);
+  listed(page, [{task: 'do something', task_id: 't1', events: T1_SUMMED}]);
+  assert.strictEqual(shares(page).length, 1);
+  assert.ok(shares(page)[0].html.includes('early data'));
+  assert.deepStrictEqual(pieceAsks(page), []);
+  saved(page);
+  // A listed task that ends before the call (a row an older daemon
+  // writes behind its task) has none of them: they are asked of the
+  // daemon, as on a click on the call's panel, and the copy waits.
+  clickShare(page);
+  replayed(page, T1_SUMMED_OUTLINE);
+  listed(page, T1_ROWS);
+  assert.strictEqual(shares(page).length, 1);
+  const ask = pieceAsks(page)[0];
+  assert.deepStrictEqual(pieceAsks(page), [
+    {type: 'getTaskEvents', taskId: 't1', tabId, token: ask.token, seg: 0},
+  ]);
+  send(win, {
+    type: 'taskEventsPiece',
+    taskId: 't1',
+    seg: 0,
+    token: ask.token,
+    events: T1_SUMMED.slice(0, 3),
+  });
+  assert.strictEqual(shares(page).length, 2);
+  assert.ok(shares(page)[1].html.includes('early data'));
 });
 
 report('compactMode');

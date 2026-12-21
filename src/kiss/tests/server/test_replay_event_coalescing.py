@@ -155,7 +155,7 @@ class TestReplayCoalescing:
         assert adj[0]["tabId"] == "tab-2"
         assert adj[0]["task_id"] == first_id
         _assert_coalesced(adj[0]["events"])
-        # The row's span rides along (the Task Info panel's Time row of
+        # The row's span rides along (the Task Info line's Time row of
         # the neighbour), stripped of the global settings like a replay's.
         extra = json.loads(adj[0]["extra"])
         assert {k: extra[k] for k in span} == span

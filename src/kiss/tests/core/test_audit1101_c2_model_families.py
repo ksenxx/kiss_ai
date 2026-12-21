@@ -10,8 +10,10 @@ of "another family".  No code is patched: the credentials are set through
 the configuration the routing reads.
 
 Two configurations of one model are one worker exactly when its provider
-is asked for the same reasoning: the last test sends real turns to local
-endpoints and compares what they received with ``same_model_and_effort``.
+is asked for the same reasoning: the tests of the ``endpoints`` fixture
+send real turns to local endpoints and compare the model, the effort and
+the thinking those received with ``same_model_and_effort`` (the findings
+of the 2026-12-20 effort audit: F2 to F8).
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import itertools
+import json
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -29,6 +32,7 @@ import pytest
 from google.genai import types
 
 from kiss.core import config as config_module
+from kiss.core.models import model_info
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.codex_model import CodexModel
@@ -47,6 +51,7 @@ from kiss.core.models.model_info import (
     _configured_providers,
     _read_my_models,
     bedrock_model_id,
+    custom_model_config,
     delete_custom_model,
     model,
     registered_bedrock_model,
@@ -175,6 +180,15 @@ def _openai_reply(request: Request) -> Reply:
     )
 
 
+def _finish(result: str) -> str:
+    """Finish the task with *result*: the tool of a turn that has tools."""
+    return result
+
+
+_GEMINI_THINKING = ("thinking_level", "thinkingLevel", "thinking_budget", "thinkingBudget")
+"""The fields of a Gemini request's ``thinkingConfig`` that say how much to think."""
+
+
 class _Endpoints:
     """Local endpoints of the three API styles, each recording the requests it receives."""
 
@@ -183,25 +197,55 @@ class _Endpoints:
     ) -> None:
         self.anthropic, self.gemini, self.openai = anthropic, gemini, openai
 
-    def asked_for(self, name: str, config: dict[str, Any]) -> Any:
-        """Run one turn of *name* under *config*; return the reasoning its endpoint was asked for.
+    def route(self, responses_api: bool | None) -> dict[str, Any]:
+        """The configuration that sends a GPT to the local endpoint over one OpenAI API.
+
+        ``None``: no configuration, for a model whose provider's endpoint is the local one.
+        """
+        if responses_api is None:
+            return {}
+        url = self.openai.base_url
+        return {"base_url": url, "api_key": "k", "use_responses_api": responses_api}
+
+    def sent(self, name: str, config: dict[str, Any], tools: bool = False) -> tuple[Any, Any, Any]:
+        """Run one turn of *name* under *config*; return what its endpoint was asked for.
 
         The adapter is the one the model factory builds for the pair.
+        The answer is the model, the effort and the thinking beside it,
+        each read off the field of the API the request went to: the
+        ``reasoning`` of a Responses request, the ``reasoning_effort`` of
+        a Chat Completions one, which has no field for a budget.  A
+        Claude request without ``thinking`` asks for none; Gemini's
+        model is in its URL.
         """
         turn = model(name, model_config=config)
         try:
             turn.initialize("hi")
-            turn.generate()
+            if tools:
+                turn.generate_and_process_with_tools({"finish": _finish})
+            else:
+                turn.generate()
         finally:
             turn.client.close()  # type: ignore[attr-defined]
         if isinstance(turn, AnthropicModel):
-            return self.anthropic.requests[-1]["output_config"]["effort"]
+            body = self.anthropic.requests[-1]
+            thinking = body.get("thinking") or {"type": "disabled"}
+            effort = (body.get("output_config") or {}).get("effort")
+            return body["model"], effort, (thinking["type"], thinking.get("budget_tokens"))
         if isinstance(turn, GeminiModel):
-            thinking = self.gemini.requests[-1]["generationConfig"]["thinkingConfig"]
-            return thinking.get("thinking_level", thinking.get("thinking_budget"))
-        body = self.openai.requests[-1].body
-        # Chat Completions takes ``reasoning_effort``, the Responses API ``reasoning.effort``.
-        return body.get("reasoning_effort", (body.get("reasoning") or {}).get("effort"))
+            body = self.gemini.requests[-1].get("generationConfig", {}).get("thinkingConfig") or {}
+            asked = [body[field] for field in _GEMINI_THINKING if body.get(field) is not None]
+            return None, asked[0] if asked else None, None
+        request = self.openai.requests[-1]
+        if request.path.endswith("/responses"):
+            reasoning = request.body.get("reasoning") or {}
+            budget = (reasoning.get("enabled"), reasoning.get("max_tokens"))
+            return request.body["model"], reasoning.get("effort"), budget
+        return request.body["model"], request.body.get("reasoning_effort"), (None, None)
+
+    def asked_for(self, name: str, config: dict[str, Any]) -> Any:
+        """Return the reasoning effort one turn of *name* under *config* asks its endpoint for."""
+        return self.sent(name, config)[1]
 
 
 @pytest.fixture
@@ -221,6 +265,12 @@ def endpoints(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Endpoints]:
 
 _LOW = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
 
+
+def _gemini_body(**thinking: Any) -> dict[str, Any]:
+    """A configuration whose ``extra_body`` puts *thinking* in a Gemini request's body."""
+    return {"http_options": {"extra_body": {"generationConfig": {"thinkingConfig": thinking}}}}
+
+
 REASONING: dict[str, list[tuple[dict[str, Any], Any]]] = {
     "claude-opus-5-5": [
         ({}, "high"),
@@ -231,6 +281,8 @@ REASONING: dict[str, list[tuple[dict[str, Any], Any]]] = {
         ({"reasoning": {"effort": "low"}}, "high"),
         ({"reasoning_effort": None, "output_config": {"effort": None}}, "high"),
         ({"reasoning_effort": None, "output_config": {"effort": "low"}}, "low"),
+        ({"extra_body": {"output_config": {"effort": "low"}}}, "low"),
+        ({"reasoning_effort": "low", "extra_body": {"output_config": {"effort": "max"}}}, "max"),
     ],
     "gemini-3-flash-preview": [
         ({}, "HIGH"),
@@ -246,6 +298,29 @@ REASONING: dict[str, list[tuple[dict[str, Any], Any]]] = {
         ({"reasoning_effort": None, "thinking_config": {"thinking_level": None}}, "HIGH"),
         ({"reasoning_effort": "", "thinking_config": _LOW}, "LOW"),
         ({"reasoning_effort": None, "thinking_config": {"thinking_level": "low"}}, "LOW"),
+        ({"reasoning_effort": "XHIGH"}, "HIGH"),
+        ({"reasoning_effort": "Low"}, "LOW"),
+        ({"thinking_config": {"thinking_level": "xhigh"}}, "xhigh"),
+        ({"thinking_config": {"thinking_budget": "0512"}}, 512),
+        ({"thinking_config": {"thinkingBudget": 512.0}}, 512),
+        (_gemini_body(thinkingLevel="LOW"), "LOW"),
+        ({"http_options": {"extra_body": {"generationConfig": {"thinkingConfig": None}}}}, None),
+    ],
+    "gemini-4-neon": [
+        ({}, "HIGH"),
+        ({"reasoning_effort": "high"}, "HIGH"),
+        ({"reasoning_effort": "xhigh"}, "xhigh"),
+        ({"reasoning_effort": "max"}, "xhigh"),
+        ({"reasoning_effort": "low"}, "LOW"),
+        ({"reasoning_effort": "XHIGH"}, "xhigh"),
+        ({"thinking_config": {"thinking_level": "xhigh"}}, "xhigh"),
+    ],
+    "gemini-2.5-flash": [
+        ({}, None),
+        ({"thinking_config": {"thinking_budget": 2000}}, 2000),
+        (_gemini_body(thinkingBudget=2000), 2000),
+        (_gemini_body(thinkingLevel="LOW"), "LOW"),
+        ({"reasoning_effort": "low"}, "LOW"),
     ],
     "gpt-6-astra": [
         ({}, "high"),
@@ -259,14 +334,21 @@ REASONING: dict[str, list[tuple[dict[str, Any], Any]]] = {
 }
 """Per model, each configuration with the reasoning its provider is asked for under it.
 
-The catalog runs all three models at ``high``.  A provider's own spelling
+The catalog runs the models at ``high``, but ``gemini-2.5-flash``, which
+it lists no level for.  A provider's own spelling
 of the effort (``output_config.effort``, ``thinking_config``,
 ``reasoning.effort``) ranks between the portable ``reasoning_effort`` and
-the catalog's level, and means nothing to another provider's adapter;
-Gemini has no level above ``high``.  A null setting is none (to Gemini,
-an empty portable one too), except to the OpenAI adapters: they take a
-key that is there for the caller's choice and ask for no effort, which
-is the provider's default, unless the other spelling names a level.
+the catalog's level, and means nothing to another provider's adapter.
+Gemini runs a portable ``xhigh`` or ``max`` at the model's top level,
+however it is cased: ``high`` on ``gemini-3-flash-preview``, ``xhigh``
+on ``gemini-4-neon``.  A level in its own spelling goes out as given, an
+``xhigh`` to a model that lacks it too (audit F2); a budget is its
+number of tokens, however that is written (F7).  A null
+setting is none (to Gemini, an empty portable one too), except to the
+OpenAI adapters: they take a key that is there for the caller's choice
+and ask for no effort, which is the provider's default, unless the other
+spelling names a level.  What ``extra_body`` puts in the request stands
+for the adapter's field (F6), a null for a request that names no level.
 """
 
 
@@ -275,10 +357,19 @@ is the provider's default, unless the other spelling names a level.
     [
         ("claude-opus-5-5", None),
         ("gemini-3-flash-preview", None),
+        ("gemini-4-neon", None),
+        ("gemini-2.5-flash", None),
         ("gpt-6-astra", True),
         ("gpt-6-astra", False),
     ],
-    ids=["anthropic", "gemini", "openai-responses", "openai-chat-completions"],
+    ids=[
+        "anthropic",
+        "gemini",
+        "gemini-xhigh",
+        "gemini-no-level",
+        "openai-responses",
+        "openai-chat-completions",
+    ],
 )
 def test_one_effort_is_one_reasoning_asked_of_the_provider(
     name: str, responses_api: bool | None, endpoints: _Endpoints
@@ -289,18 +380,269 @@ def test_one_effort_is_one_reasoning_asked_of_the_provider(
     a provider's own setting was ignored (two sub-agents at native ``low``
     and ``high`` passed for one worker, native and portable ``low`` for
     two) and Gemini's ``xhigh`` and ``max``, both sent as ``high``, for
-    three.  ``gpt-6-astra`` goes through each of the two OpenAI APIs.
+    three.  Then ``xhigh`` and ``max`` were always ``high`` to Gemini,
+    which made ``gemini-4-neon`` at ``xhigh`` and at ``high`` one worker
+    though the first is sent ``xhigh``.  ``gpt-6-astra`` goes through
+    each of the two OpenAI APIs.  The 2026-12-20 audit added the
+    spellings the check and Gemini's adapter read apart (``XHIGH``, a
+    native ``xhigh``, a budget of ``"0512"``) and the efforts
+    ``extra_body`` puts in a request, which the check did not read at all.
     """
-    route: dict[str, Any] = {}
-    if responses_api is not None:
-        url = endpoints.openai.base_url
-        route = {"base_url": url, "api_key": "k", "use_responses_api": responses_api}
+    route = endpoints.route(responses_api)
     turns = [(route | config, asked) for config, asked in REASONING[name]]
     for config, asked in turns:
         assert endpoints.asked_for(name, config) == asked, config
     for (config_a, asked_a), (config_b, asked_b) in itertools.combinations(turns, 2):
         same = same_model_and_effort(name, name, config_a, config_b)
         assert same == (asked_a == asked_b), (config_a, config_b)
+
+
+_BUDGET = {"type": "enabled", "budget_tokens": 32000}
+_OFF = {"type": "disabled"}
+
+SENT: list[tuple[str, bool | None, int, list[dict[str, Any]]]] = [
+    (
+        "claude-sonnet-4-5",
+        None,
+        4,
+        [
+            {},
+            {"thinking": {"type": "enabled", "budget_tokens": 10000}},
+            {"thinking": _BUDGET},
+            {"extra_body": {"thinking": _BUDGET}},
+            {"thinking": _OFF},
+            {"thinking": None},
+            {"extra_body": {"thinking": _OFF}},
+            {"max_tokens": 1000},
+            {"max_tokens": 4096},
+            {"thinking": {"type": "enabled", "budget_tokens": 4095}},
+        ],
+    ),
+    (
+        "claude-opus-5-5",
+        None,
+        4,
+        [
+            {},
+            {"thinking": {"type": "adaptive"}},
+            {"thinking": _BUDGET},
+            {"extra_body": {"output_config": {"effort": "low"}}},
+            {"extra_body": {"model": "claude-sonnet-4-5"}},
+        ],
+    ),
+    (
+        "gpt-6-astra",
+        True,
+        6,
+        [
+            {},
+            {"extra_body": {"reasoning_effort": "low"}},
+            {"extra_body": {"reasoning": {"effort": "low"}}},
+            {"reasoning_effort": "low"},
+            {"reasoning": {"max_tokens": 4000}},
+            {"extra_body": {"reasoning": {"max_tokens": 4000}}},
+            {"reasoning": {"enabled": False}},
+            {"extra_body": {"model": "gpt-5.5"}},
+        ],
+    ),
+    (
+        "gpt-6-astra",
+        False,
+        3,
+        [
+            {},
+            {"extra_body": {"reasoning": {"effort": "low"}}},
+            {"reasoning": {"max_tokens": 4000}},
+            {"extra_body": {"reasoning_effort": "low"}},
+            {"reasoning_effort": "low"},
+            {"extra_body": {"model": "gpt-5.5"}},
+        ],
+    ),
+]
+"""Per model and OpenAI API: how many workers its configurations are, and the configurations.
+
+``claude-sonnet-4-5`` thinks on a budget of 10,000 tokens unless told
+otherwise, or on what ``max_tokens`` leaves it: one token less, and
+not at all on fewer than 1,024.  ``claude-opus-5-5`` thinks as much as
+it sees fit.  The SDKs lay ``extra_body`` over the request key by key,
+so its ``reasoning`` is the whole of a Responses request's, and no
+setting at all to Chat Completions, whose adapter also sends no
+``reasoning`` but the effort.
+"""
+
+
+@pytest.mark.parametrize(
+    ("name", "responses_api", "workers", "configs"),
+    SENT,
+    ids=["claude-budget", "claude-effort", "openai-responses", "openai-chat-completions"],
+)
+def test_one_worker_is_one_model_effort_and_thinking_in_the_request(
+    name: str,
+    responses_api: bool | None,
+    workers: int,
+    configs: list[dict[str, Any]],
+    endpoints: _Endpoints,
+) -> None:
+    """Two configurations are one worker exactly when their requests ask one model for the same.
+
+    The check read the effort alone, and off the configuration: a
+    thinking budget or switch was sent and not compared, so a child that
+    thinks on 32,000 tokens was refused as its caller's double (audit
+    F8), and the model and the effort ``extra_body`` lays over the
+    request went unread (F6).  A name with a stray space was sent as it
+    stood, to no model, and read as the model without it (F7).
+    """
+    route = endpoints.route(responses_api)
+    sent = [endpoints.sent(name, route | config) for config in configs]
+    assert len(set(sent)) == workers, sent
+    for a, b in itertools.combinations(range(len(configs)), 2):
+        same = same_model_and_effort(name, name, route | configs[a], route | configs[b])
+        assert same == (sent[a] == sent[b]), (configs[a], configs[b])
+    assert endpoints.sent(f"{name} ", route) == sent[0]
+    assert same_model_and_effort(f"{name} ", name, route, route)
+
+
+_R1 = "deepseek-ai/DeepSeek-R1-Distill-Llama-8B"
+
+
+def test_a_tool_turn_of_the_chat_adapter_asks_as_its_endpoint_takes_it(
+    endpoints: _Endpoints,
+) -> None:
+    """The effort of a run is the one its tool turns carry (audit F3).
+
+    The Chat Completions adapter sends a turn that has tools and an
+    effort to OpenAI's Responses API, and where ``use_responses_api``
+    forbids that, without the effort, which OpenAI refuses beside tools.
+    OpenRouter takes the two together, and a DeepSeek R1 model gets its
+    tools as text, in a request that has none and keeps its effort
+    there too.  The check read the effort of a request without
+    tools, so two runs that differ in an effort neither is sent passed
+    for two workers.  The local endpoint is each vendor's by its URL
+    (``openai_compatible_provider_for_base_url``).
+    """
+    root = endpoints.openai.base_url.removesuffix("/v1")
+    high: dict[str, Any] = {"api_key": "k", "reasoning_effort": "high"}
+    openai = high | {"base_url": f"{root}/api.openai.com/v1"}
+    chat_only = openai | {"use_responses_api": False}
+    turns: list[tuple[str, dict[str, Any], str, str | None]] = [
+        ("chat-model", openai, "responses", "high"),
+        ("chat-model", chat_only, "completions", None),
+        ("chat-model", high | {"base_url": f"{root}/openrouter.ai/api/v1"}, "completions", "high"),
+        (_R1, chat_only, "completions", "high"),
+    ]
+    for name, config, api, effort in turns:
+        low = config | {"reasoning_effort": "low"}
+        sent = endpoints.sent(name, config, tools=True)
+        request = endpoints.openai.requests[-1]
+        assert (request.path.rsplit("/", 1)[-1], sent[1]) == (api, effort)
+        as_text = "**finish**" in str(request.body.get("messages"))
+        assert as_text == (name == _R1) == ("tools" not in request.body)
+        one_worker = sent == endpoints.sent(name, low, tools=True)
+        assert same_model_and_effort(name, name, config, low) == one_worker == (effort is None)
+
+
+def test_a_gemini_xhigh_alias_is_one_worker_with_its_model_at_max(endpoints: _Endpoints) -> None:
+    """The catalog's ``gemini-4-neon-xhigh`` is sent ``xhigh``, as its model at ``max`` is.
+
+    A second alias on a name is none the catalog lists: the name has no
+    level of its own and tops out at ``high``, where the check read
+    ``xhigh`` off it (audit F7).  A thinking configuration the SDK
+    refuses sends nothing, whatever it holds.
+    """
+    max_effort = {"reasoning_effort": "max"}
+    assert endpoints.asked_for("gemini-4-neon-xhigh", {}) == "xhigh"
+    assert endpoints.asked_for("gemini-4-neon-high", {}) == "HIGH"
+    assert same_model_and_effort("gemini-4-neon-xhigh", "gemini-4-neon", None, max_effort)
+    assert not same_model_and_effort("gemini-4-neon-xhigh", "gemini-4-neon-high")
+    stacked = "gemini-4-neon-high-xhigh"
+    assert endpoints.asked_for(stacked, {}) is None
+    assert endpoints.asked_for(stacked, max_effort) == "HIGH"
+    assert same_model_and_effort(stacked, stacked, max_effort, {"reasoning_effort": "high"})
+    assert not same_model_and_effort(stacked, stacked, max_effort, None)
+    refused = [{"thinking_config": {"thinking_budget": budget}} for budget in ("some", "more")]
+    for config in refused:
+        with pytest.raises(ValueError, match="thinking_budget"):
+            endpoints.asked_for("gemini-4-neon", config)
+    assert same_model_and_effort("gemini-4-neon", "gemini-4-neon", *refused)
+
+
+def test_an_xhigh_alias_registered_since_the_start_counts_for_adapter_and_check_alike(
+    endpoints: _Endpoints, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A model's top level is read off the registry as it is now, by both.
+
+    ``gemini-3-flash-preview`` has no ``-xhigh`` alias in the catalog and
+    runs ``xhigh`` at ``high``.  With one added to ``MY_MODELS.json``
+    while the process runs, the check took ``xhigh`` for a level of the
+    model while the adapter, which knew the catalog as it was loaded,
+    went on sending ``high``.
+    """
+    name, xhigh = "gemini-3-flash-preview", {"reasoning_effort": "xhigh"}
+    high = {"reasoning_effort": "high"}
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
+    assert endpoints.asked_for(name, xhigh) == "HIGH"
+    assert same_model_and_effort(name, name, xhigh, high)
+    alias = {"alias_of": name, "thinking": "xhigh", "context_length": 1048576}
+    prices = {"input_price_per_1M": 0.5, "output_price_per_1M": 3.0}
+    (tmp_path / "MY_MODELS.json").write_text(json.dumps({f"{name}-xhigh": alias | prices}))
+    assert endpoints.asked_for(name, xhigh) == "xhigh"
+    assert not same_model_and_effort(name, name, xhigh, high)
+    assert endpoints.asked_for(f"{name}-xhigh", {}) == "xhigh"
+    assert same_model_and_effort(f"{name}-xhigh", name, None, xhigh)
+
+
+@pytest.mark.parametrize(
+    ("name", "asked", "run"),
+    [("cc/claude-opus-4-6", "xhigh", "high"), ("openrouter/openai/gpt-5.5", "max", "xhigh")],
+)
+def test_a_level_a_model_lacks_is_the_highest_it_has_below(name: str, asked: str, run: str) -> None:
+    """Claude Code and OpenRouter's OpenAI models run a level the model lacks lower (F4, F5).
+
+    Both take every level and say nothing: the catalog lists ``high`` and
+    ``max`` for ``cc/claude-opus-4-6`` and nothing above ``xhigh`` for
+    ``openrouter/openai/gpt-5.5``.  The check took the level asked for
+    another worker than the one it is run as.  No request shows it: the
+    lowering is the CLI's and OpenRouter's own, as the notes of
+    ``ClaudeCodeModel._effort_level`` and ``update_models.py`` record.
+    """
+    for key in ("reasoning_effort", "run_effort"):
+        assert same_model_and_effort(name, name, {key: asked}, {key: run})
+        assert same_model_and_effort(name, f"{name}-{run}", {key: asked})
+        assert not same_model_and_effort(name, name, {key: asked}, {key: "low"})
+    # A level stays itself on a model the catalog lists none for, and at a gateway,
+    # which is sent the name and the level as they are.
+    levels = ({"reasoning_effort": asked}, {"reasoning_effort": run})
+    unlisted = "cc/opus" if name.startswith("cc/") else "openrouter/openai/gpt-5.1"
+    assert not same_model_and_effort(unlisted, unlisted, *levels)
+    gateway = {"base_url": _GATEWAY, "api_key": "k"}
+    assert not same_model_and_effort(name, name, gateway | levels[0], gateway | levels[1])
+
+
+def test_the_model_a_request_names_is_the_one_asked(endpoints: _Endpoints) -> None:
+    """The model ``extra_body`` names is the worker: its default thinking and its levels count.
+
+    A request of ``claude-opus-4-5`` that names ``claude-opus-5-5``
+    carries the thinking budget of the first, where ``claude-opus-5-5``
+    thinks as it sees fit: the check held the budget against the default
+    of the model the run is named for and took the two for one worker.
+    OpenRouter lowers a level for the OpenAI model it is asked for (F5),
+    under whatever name and ``base_url`` the request reaches it: the
+    check lowered it by the name of the run, and only in a run without
+    a ``base_url`` (review of the 2026-12-20 fixes).
+    """
+    as_opus = {"extra_body": {"model": "claude-opus-5-5"}}
+    budget = endpoints.sent("claude-opus-4-5", as_opus)
+    adaptive = endpoints.sent("claude-opus-5-5", {})
+    assert (budget[:2], budget[2] == adaptive[2]) == (adaptive[:2], False)
+    assert not same_model_and_effort("claude-opus-4-5", "claude-opus-5-5", as_opus)
+    root = endpoints.openai.base_url.removesuffix("/v1")
+    at_max = {"base_url": f"{root}/openrouter.ai/api/v1", "api_key": "k", "reasoning_effort": "max"}
+    gpt, claude = "openrouter/openai/gpt-5.5", "openrouter/anthropic/claude-opus-5.5"
+    as_gpt = at_max | {"extra_body": {"model": "openai/gpt-5.5"}}
+    assert endpoints.sent(gpt, at_max) == endpoints.sent(claude, as_gpt)
+    for name, config in ((gpt, at_max), (claude, as_gpt)):
+        assert same_model_and_effort(name, gpt, config, {"reasoning_effort": "xhigh"})
+    assert not same_model_and_effort(claude, claude, at_max, at_max | {"reasoning_effort": "xhigh"})
 
 
 def test_the_codex_cli_reads_no_effort_but_the_portable_one() -> None:
@@ -386,6 +728,69 @@ def test_registered_gateway_names_are_told_apart_letter_for_letter() -> None:
         for name in names:
             delete_custom_model(name)
     assert same_model_and_effort("lab.a", "lab-a")  # names of no gateway: one unknown model
+
+
+def test_a_registered_model_is_its_gateways_only_in_a_run_that_goes_there(
+    endpoints: _Endpoints,
+) -> None:
+    """A ``MY_MODELS.json`` model is its gateway's in a run sent there, else the bundled one.
+
+    ``openai/gpt-6-astra`` registered with an endpoint runs there when
+    its run is given no configuration, or framework flags alone: the
+    launcher adds the entry's endpoint (``launch_model_config``).  A run
+    given a provider setting and no ``base_url`` is the factory's to
+    route, and that calls OpenAI with the bundled ``gpt-6-astra``.  The
+    check took the name for the gateway's model in every run.
+    """
+    name, bundled, low = "openai/gpt-6-astra", "gpt-6-astra", {"reasoning_effort": "low"}
+    assert save_custom_model(name, endpoint=endpoints.openai.base_url) is None
+    try:
+        own = custom_model_config(name)
+        assert own is not None
+        assert endpoints.sent(name, own)[0] == name
+        direct = model(name, low)
+        openai = model(bundled)
+        assert (direct.base_url, direct._api_model_name) == (openai.base_url, bundled)  # type: ignore[attr-defined]
+        for flags in (None, {"plain_io": True}):
+            assert same_model_and_effort(name, name, flags, own)
+            assert not same_model_and_effort(name, bundled, flags, flags)
+        assert same_model_and_effort(name, bundled, low, low)
+        assert not same_model_and_effort(name, name, low, own | low)
+    finally:
+        delete_custom_model(name)
+
+
+def test_a_gateways_model_is_told_by_the_gateway_its_run_is_sent_to(endpoints: _Endpoints) -> None:
+    """A registered model is its gateway's in a run sent to that gateway, an alias's run too.
+
+    ``gpt-6-astra`` registered with an endpoint lends it to the effort
+    aliases the catalog lists for the name (``custom_model_config``),
+    and a run of the name sent to another ``base_url`` is that gateway's
+    model, as ``openai/gpt-6-astra`` sent there is.  The check took the
+    alias for OpenAI's model, and the name for its own endpoint's
+    wherever the run went.  Its own endpoint is one however the URL is
+    spelled: the scheme in capitals and a final ``/`` reach the same
+    path (review of the 2026-12-20 fixes).
+    """
+    name, alias, own_url = "gpt-6-astra", "gpt-6-astra-high", endpoints.openai.base_url
+    elsewhere = {"base_url": own_url.removesuffix("/v1") + "/elsewhere/v1", "api_key": "k"}
+    assert save_custom_model(name, endpoint=own_url) is None
+    try:
+        own = custom_model_config(alias)
+        assert own is not None and own == custom_model_config(name)
+        assert endpoints.sent(alias, own) == endpoints.sent(name, own)
+        assert same_model_and_effort(alias, name)
+        path = endpoints.openai.requests[-1].path
+        respelled = own | {"base_url": own_url.replace("http://", "HTTP://") + "/"}
+        assert endpoints.sent(name, respelled) == endpoints.sent(name, own)
+        assert endpoints.openai.requests[-2].path == path
+        assert same_model_and_effort(name, name, respelled, own)
+        assert endpoints.sent(name, elsewhere) == endpoints.sent(f"openai/{name}", elsewhere)
+        assert endpoints.openai.requests[-1].path.startswith("/elsewhere/")
+        assert same_model_and_effort(name, f"openai/{name}", elsewhere, elsewhere)
+        assert not same_model_and_effort(name, name, elsewhere, own)
+    finally:
+        delete_custom_model(name)
 
 
 class _Watch:

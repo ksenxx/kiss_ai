@@ -19,6 +19,8 @@
 //   further, in a timer that assistive technology does not read out,
 //   and stops counting once the card has left the page; without one
 //   it counts nothing;
+// * a sign-in at Google's device page also links to Google's page that
+//   adds an account to the browser first;
 // * Cancel calls its host.
 //
 // test/signInCard.coverage.js requires that this suite runs every
@@ -90,6 +92,9 @@ function testPageAndCode() {
     [link.tagName, link.href, link.target, link.rel],
     ['A', PROMPT.completeUrl, '_blank', 'noopener noreferrer'],
   );
+  // The browser opens it, not the page's link handler (main.js).
+  assert.ok(link.hasAttribute('data-native-link'));
+  assert.strictEqual(card.querySelector('.sign-in-card-add-account'), null, 'not Google');
   const code = card.querySelector('.sign-in-card-code');
   assert.deepStrictEqual([code.tagName, code.textContent], ['CODE', 'WDJB-MJHT']);
 
@@ -103,8 +108,36 @@ function testPageAndCode() {
   assert.deepStrictEqual([plain.tagName, plain.textContent], ['SPAN', 'javascript:alert(1)']);
   assert.strictEqual(odd.querySelector('a, b'), null);
   assert.strictEqual(odd.querySelector('code').textContent, '<b>x</b>');
+
+  // An https address that is no address names no provider.
+  const broken = show(page, {url: 'https://', code: 'X'});
+  assert.strictEqual(broken.querySelector('.sign-in-card-add-account'), null);
   page.win.close();
   console.log('  ok - the page is a link only when https, to the page with the code; all of it text');
+}
+
+function testGoogleAddAccount() {
+  const page = newPage();
+  const card = show(page, {url: 'https://www.google.com/device', code: 'HKW-FPW-RRDD'});
+  const line = card.querySelector('.sign-in-card-add-account');
+  assert.strictEqual(
+    line.textContent,
+    'Signing in with an account this browser does not have yet? Add it first, then open the page above.',
+  );
+  const add = line.querySelector('a');
+  assert.deepStrictEqual(
+    [add.href, add.target, add.rel, add.hasAttribute('data-native-link')],
+    [
+      'https://accounts.google.com/AddSession?continue=https%3A%2F%2Fwww.google.com%2Fdevice',
+      '_blank',
+      'noopener noreferrer',
+      true,
+    ],
+  );
+  // It stands after the code and before the wait and Cancel.
+  assert.strictEqual(card.lastElementChild.previousElementSibling, line);
+  page.win.close();
+  console.log('  ok - a Google sign-in links to the page that adds an account first');
 }
 
 async function testCopyButtons() {
@@ -190,6 +223,7 @@ function testCancel() {
 
 async function main() {
   testPageAndCode();
+  testGoogleAddAccount();
   await testCopyButtons();
   testCountdown();
   testCancel();

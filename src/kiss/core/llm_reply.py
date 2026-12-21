@@ -46,7 +46,9 @@ class LLMReply:
             provider's, ``None`` when it gave none) — every key always
             present (:func:`zero_usage` lists them).  A call that wrote
             cache tokens for the provider's long lifetime also has
-            ``cache_write_long``, the part of ``cache_write`` they are.
+            ``cache_write_long``, the part of ``cache_write`` they are,
+            and one whose response names the upstream provider
+            OpenRouter served it from has ``provider``.
         step: The agent's step count after this call (1 for the first).
         budget_used: USD spent by the agent so far, this call included.
         total_tokens_used: Tokens the agent has used so far, this call

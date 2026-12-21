@@ -5,13 +5,13 @@
 """Made-up data of the showcase's ``panels`` area: the global sections of the right sidebar.
 
 Schedule, Skills · Extensions · Plugins, Connectors, Spend and
-Recommendations, and the machines that the chat header's drop-down
+Recommendations, and the machines that the bottom strip's drop-down
 lists.  Every row has the shape of the daemon reply that carries it
 (``src/kiss/server/sidebar_panels.py`` and the skill and package
 installers under ``src/kiss/agents/sorcar``); ``daemon_panels.js`` adds
 what a reply repeats of its command.
 
-The sections show the machine the chat header names, and in the
+The sections show the machine the bottom strip names, and in the
 showcase that is always Maya's laptop, which serves the page: the rows
 are the laptop's (see :func:`build`).
 """
@@ -42,11 +42,17 @@ def _job(
     job_id: str, name: str, schedule: str, kind: str, what: str, next_run: int, last_run: int,
     *, status: str = "ok", work_dir: str = "", enabled: bool = True, running: bool = False,
 ) -> dict[str, Any]:
-    """Return one row of ``sidebar_panels.cron_jobs_report``."""
+    """Return one row of ``sidebar_panels.cron_jobs_report``.
+
+    The outcome of the last run is recorded at the time the run began
+    (``lastEndedAt``), and the run names no chat (``lastTaskId``,
+    ``lastChatId``): the history of this world holds no scheduled task.
+    """
     return {
         "id": job_id, "name": name, "schedule": schedule, "kind": kind, "what": what,
         "enabled": enabled, "running": running, "nextRunAt": next_run, "lastRunAt": last_run,
-        "lastStatus": status, "workDir": work_dir,
+        "lastStatus": status, "lastEndedAt": last_run, "lastTaskId": "", "lastChatId": "",
+        "workDir": work_dir,
     }
 
 
@@ -158,12 +164,42 @@ CONNECTED = frozenset({
 })
 
 
+# The channels whose chats can hand tasks to the agent (auth_status.channel_status:
+# ``gateway``, the channel module has a ``_make_backend``).
+GATEWAYS = frozenset({
+    "bluebubbles", "dingtalk", "discord", "email", "feishu", "googlechat", "irc", "line",
+    "matrix", "mattermost", "msteams", "nextcloud", "ntfy", "phone", "qq", "signal", "simplex",
+    "slack", "sms", "synology", "telegram", "webhook", "weixin", "whatsapp", "zalo",
+})
+# Why a channel has one account on a machine (sidebar_panels.one_account); "" for the rest.
+ONE_ACCOUNT = {
+    "imessage": "iMessage works with the Messages of this Mac's user, so it has one account "
+    "on this machine.",
+    "whatsapp": "WhatsApp works with one paired phone, so it has one account on this machine.",
+}
+# Maya's Slack accounts: her store's workspace answers the #orders channel, and her
+# running club's workspace is signed in but takes no tasks.
+SLACK_ACCOUNTS = {"default": {"chats": ["#orders"], "error": ""}, "running-club": None}
+
+
 def _apps() -> list[dict[str, Any]]:
-    """Return the rows of ``auth_status.all_channel_statuses``: one status per channel."""
-    return [
-        {"name": name, "label": label, "authenticated": name in CONNECTED, "error": ""}
-        for name, label in CHANNELS
-    ]
+    """Return the rows of ``sidebar_panels.apps_status``: one app per channel.
+
+    A signed-in channel has the account ``default``; Slack has ``SLACK_ACCOUNTS``.
+    """
+    apps = []
+    for name, label in CHANNELS:
+        channels = SLACK_ACCOUNTS if name == "slack" else {"default": None}
+        accounts = [
+            {"name": account, "channel": channel}
+            for account, channel in channels.items() if name in CONNECTED
+        ]
+        apps.append({
+            "name": name, "label": label, "authenticated": name in CONNECTED, "error": "",
+            "gateway": name in GATEWAYS, "accounts": accounts,
+            "oneAccount": ONE_ACCOUNT.get(name, ""), "channel": channels.get("default"),
+        })
+    return apps
 
 
 # ---- Skills · Extensions · Plugins ----
@@ -569,7 +605,7 @@ def build() -> dict[str, Any]:
     Returns:
         ``registry``: the parts of the extensions and those of the plugins
         (``extension`` and ``plugin``: see :func:`_package_registry`).  The
-        other keys are what the sections and the chat header's machine
+        other keys are what the sections and the bottom strip's machine
         drop-down show of Maya's laptop, which serves the page: ``jobs``,
         ``machines`` and ``apps`` are the rows of the ``cronJobs``,
         ``machines`` and ``appsStatus`` replies, ``skills``,

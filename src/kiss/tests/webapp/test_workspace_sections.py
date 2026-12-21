@@ -7,9 +7,9 @@
 #   shadowed by test parameters of the same name)
 """End-to-end browser tests for the remote webapp's workspace views.
 
-The task-info panel on the right of the remote webapp carries one
+The side panel on the right of the remote webapp carries one
 collapsible section for the workspace, Apps · Explorer · Source
-Control, beside Task Info, Users, Skills · Extensions · Plugins and
+Control, beside Users, Skills · Extensions · Plugins and
 Connectors · Schedule · Spend.  It has a tab for each of its three
 views, and shows the view whose tab is picked; Apps is the one a page
 opens on:
@@ -85,19 +85,46 @@ _OPEN_TAB_COUNT_JS = (
     ".map(e => e.dataset.tabId)).size"
 )
 
+# transport.js hands every daemon frame to the app as a window ``message``
+# event, and the listener of an init script runs before the app's own:
+# once this one has counted a tab snapshot, the app has taken it in.
+# (test_sidebar_menus, which imports from this module, has the same script.)
+_COUNT_TAB_SNAPSHOTS_JS = """
+window.addEventListener('message', event => {
+  if (event.data && event.data.type === 'tabs_state') {
+    window.__tabSnapshots = (window.__tabSnapshots || 0) + 1;
+  }
+});
+"""
+
+
+def _wait_for_tab_snapshot(page) -> None:
+    """Wait until *page* has taken in the daemon's first tab snapshot.
+
+    A page boots with a placeholder chat of its own.  The snapshot that
+    answers its ``ready`` puts the registry's chat in its place when an
+    earlier test of the module left one there (a chat started from the
+    Chats panel is registered), so the chat the page keeps on screen is
+    known only then: on Windows the snapshot came after the other waits
+    of ``_open_page`` in every second or third run.
+    """
+    page.wait_for_function("() => window.__tabSnapshots > 0", timeout=30000)
+
 
 def _open_page(browser, harness, width: int = 1400):
     """Open the remote page in desktop mode and record sent WS frames.
 
     Returns ``(context, page, sent_frames)``; *sent_frames* is a live
     list of the JSON frames the page sent over its WebSocket.  The
-    profile has already seen the running version, so every task-info
-    section starts expanded (not the fresh-install layout).
+    profile has already seen the running version, so every section of
+    the side panel starts expanded (not the fresh-install layout), and
+    the page has the daemon's first tab snapshot.
     """
     context = browser.new_context(
         ignore_https_errors=True, viewport={"width": width, "height": 900},
     )
     mark_version_seen(context)
+    context.add_init_script(_COUNT_TAB_SNAPSHOTS_JS)
     page = context.new_page()
     sent_frames: list[dict] = []
 
@@ -129,6 +156,7 @@ def _open_page(browser, harness, width: int = 1400):
         "document.getElementById('meta-workdir').textContent.length > 1",
         timeout=30000,
     )
+    _wait_for_tab_snapshot(page)
     return context, page, sent_frames
 
 
@@ -184,7 +212,7 @@ def _show_view(page, view: str) -> None:
 
 
 def _assert_view_set_like_the_panel(page, names: list[str], rows: list[str]) -> None:
-    """The view on show is set like the rest of the task-info panel: its
+    """The view on show is set like the rest of the side panel: its
     text (elements of the classes *names*) as a Task Info row (which has
     a chat summary's font) or, what is secondary to it, at the size of a
     section's header; the fill of its rows (the selectors *rows*)
@@ -209,30 +237,39 @@ def _fold_section(page, section_id: str) -> None:
     page.wait_for_selector(f"#{section_id}.collapsed", state="attached")
 
 
-def test_workspace_section_sits_in_the_task_info_panel(browser, harness):
-    """The task-info panel stacks Task Info (the task's progress is the
-    top of its body, not a section of its own), Users (always there,
-    also on this daemon where nobody has signed in), Apps · Explorer ·
-    Source Control (the section with the id ``meta-explorer``), Skills
-    · Extensions · Plugins, Connectors · Schedule · Spend (the section
-    with the id ``meta-apps``) and Recommendations (hidden while it has
-    no task, as on this daemon); the history panel on the left holds
-    the Chats view alone, with no activity bar."""
+def test_workspace_section_sits_in_the_side_panel(browser, harness):
+    """The side panel stacks Users (always there, also on this daemon
+    where nobody has signed in), Apps · Explorer · Source Control (the
+    section with the id ``meta-explorer``), Skills · Extensions ·
+    Plugins, Connectors · Schedule · Spend (the section with the id
+    ``meta-apps``) and Recommendations (on show once the daemon has
+    answered, also with no task as on this daemon).  Task Info is none
+    of its sections: it is a line
+    of the chat, the task's progress the top of its body, folded at the
+    head of the welcome page while the chat shows no task.  The history
+    panel on the left holds the Chats view alone, with no activity bar."""
     context, page, frames = _open_page(browser, harness)
     try:
         assert page.locator("#activity-bar").count() == 0
+        page.wait_for_selector("#meta-recommendations", state="visible", timeout=30000)
         ids = page.eval_on_selector_all(
             "#meta-panel > .meta-section:not([hidden])",
             "els => els.map(e => e.id)",
         )
         assert ids == [
-            "meta-section-info", "meta-users", "meta-explorer", "meta-skills", "meta-apps",
+            "meta-users", "meta-explorer", "meta-skills", "meta-apps", "meta-recommendations",
         ]
-        assert page.locator("#meta-section-info-body > #meta-info").count() == 1
-        # Recommendations ends the stack, hidden: nothing is suggested yet.
+        assert page.locator("#meta-panel").locator("#meta-info, #meta-list").count() == 0
+        assert page.locator(
+            "#welcome > #task-info > #task-info-body > #meta-info"
+        ).count() == 1
+        assert page.locator("#task-info > .tc-h").is_visible()
+        assert page.locator("#task-info-body").is_hidden()
+        # Recommendations ends the stack and says that nothing is suggested yet.
         assert page.eval_on_selector(
             "#meta-panel > .meta-section:last-of-type", "el => [el.id, el.hidden]",
-        ) == ["meta-recommendations", True]
+        ) == ["meta-recommendations", False]
+        assert page.locator("#meta-recommendations-empty").is_visible()
         # The label span only: the toggle also carries the
         # uncommitted-file count (#scm-hdr-count) once the git status
         # arrives, which this harness's repo has.
@@ -377,7 +414,11 @@ def test_the_tabs_swap_the_views_and_the_section_folds_both(browser, harness):
 # of an app that brings its own picture), and what would be wrong with
 # it: a tile outside the grid's box (or, of a grid that scrolls down,
 # outside its two sides), an icon that reaches out of its tile at a
-# side or is not above the name, a name cut short.
+# side or is not above the name, a name cut short.  A row that the grid
+# scrolled to ("scrolledTo") may end a fraction of a pixel under the
+# box: the grid scrolls by whole pixels, and its rows overflow it by
+# no whole number of them (0.1px is left with the fonts of macOS,
+# 0.6px with those of Windows).
 _APP_TILES_JS = """
 () => {
   const grid = document.getElementById('meta-launcher').getBoundingClientRect();
@@ -390,6 +431,7 @@ _APP_TILES_JS = """
       icon: [icon.width, icon.height],
       inGrid: box.left >= grid.left - 0.5 && box.right <= grid.right + 0.5
         && box.top >= grid.top - 0.5 && box.bottom <= grid.bottom + 0.5,
+      scrolledTo: box.top >= grid.top - 0.5 && box.bottom < grid.bottom + 1,
       betweenSides: box.left >= grid.left - 0.5 && box.right <= grid.right + 0.5,
       iconInTile: icon.left >= box.left - 0.05 && icon.right <= box.right + 0.05,
       iconOverName: icon.bottom <= name.getBoundingClientRect().top + 0.5,
@@ -400,10 +442,10 @@ _APP_TILES_JS = """
 """
 
 # The boxes, top to bottom, of what stands above the list of the Chats
-# panel: the refresh row, the rows New, Projects and Settings, and the
-# search box.
+# panel: the row of the panel's expand button, the rows New, Projects
+# and Settings, and the search box.
 _CHATS_ROWS_JS = """
-() => ['.sidebar-refresh-row', '#new-chat-row', '#projects-row', '#settings-row',
+() => ['.sidebar-expand-row', '#new-chat-row', '#projects-row', '#settings-row',
        '.history-search-row'].map((selector) => {
   const box = document.querySelector('#sidebar ' + selector).getBoundingClientRect();
   return {top: box.top, bottom: box.bottom, left: box.left, width: box.width,
@@ -468,12 +510,12 @@ def test_apps_tab_is_a_grid_of_tiles_and_the_chats_rows_open_a_chat_and_the_sett
     browser, harness,
 ):
     """The apps are tiles of the Apps tab, laid out as a grid inside
-    the task-info panel, none of them in the strip under it.  A chat
+    the side panel, none of them in the strip that ends it.  A chat
     is started and the Settings sheet opened from the Chats panel,
-    whose rows New, Projects and Settings stand between its refresh
-    row and its search box.  On a tablet, where both panels are
+    whose rows New, Projects and Settings stand between the row of its
+    expand button and its search box.  On a tablet, where both panels are
     drawers, Settings leaves the Chats drawer for the sheet, and the
-    grid is in the task-info drawer."""
+    grid is in the side panel's drawer."""
     task_id = _seed_finished_chat(harness, "left-for-new")
     context, page, _ = _open_page(browser, harness)
     try:
@@ -486,19 +528,22 @@ def test_apps_tab_is_a_grid_of_tiles_and_the_chats_rows_open_a_chat_and_the_sett
         apps_tab.click()
         assert apps_tab.get_attribute("aria-selected") == "true"
         assert page.locator("#meta-launcher").is_visible()
-        # The apps are its tiles (Baby TV in the whole product only),
-        # none of them a button of the strip under the panel.
+        # The apps are its tiles (Connect, SDLC and Baby TV in the whole
+        # product only), none of them a line of the composer's "..." menu
+        # or a button of the panel's strip.
         tiles = page.evaluate(_APP_TILES_JS)
         apps = [["terminal-btn", "Terminal"], ["browser-btn", "Browser"], ["office-btn", "Office"]]
-        assert [[t["id"], t["name"]] for t in tiles] in (
-            apps, [*apps, ["simpleapp-btn", "Baby TV"]],
-        )
-        assert page.locator("#meta-footer").locator(
-            ".launcher-tile, #terminal-btn, #browser-btn, #office-btn, #simpleapp-btn",
+        private = [
+            ["connect-btn", "Connect"], ["sdlc-btn", "SDLC"], ["simpleapp-btn", "Baby TV"],
+        ]
+        assert [[t["id"], t["name"]] for t in tiles] in (apps, [*apps, *private])
+        assert page.locator("#more-menu, #meta-footer").locator(
+            ".launcher-tile, #terminal-btn, #browser-btn, #office-btn, #connect-btn, #sdlc-btn, "
+            "#simpleapp-btn",
         ).count() == 0
         # A grid: the tiles stand side by side, a 4px gap between two,
-        # all as wide as the first; each inside the grid's box, with its
-        # icon, a square of 2.25rem, above its name, which is not cut.
+        # all as wide as the first; each between the grid's sides, with
+        # its icon, a square of 2.25rem, above its name, which is not cut.
         first = tiles[0]
         first_row = [t for t in tiles if t["top"] == first["top"]]
         assert len(first_row) >= 3, tiles
@@ -508,31 +553,44 @@ def test_apps_tab_is_a_grid_of_tiles_and_the_chats_rows_open_a_chat_and_the_sett
         for tile in tiles:
             assert tile["width"] == pytest.approx(first["width"], abs=0.1), tile
             assert tile["icon"] == pytest.approx([29.25, 29.25], abs=0.05), tile
-            assert tile["inGrid"] and tile["iconOverName"] and not tile["nameCut"], tile
-        # In the Chats panel three rows stand between the refresh row
-        # and the search box, each directly under the one before and of
-        # its size.
+            assert tile["betweenSides"] and tile["iconOverName"] and not tile["nameCut"], tile
+        # The first row is inside the grid's box.  Four tiles fit a row
+        # of this window, so the fifth app of the whole product starts a
+        # second row, which the grid scrolls to, and the sixth is in it.
+        assert all(tile["inGrid"] for tile in first_row), tiles
+        for tile in tiles[len(first_row):]:
+            page.locator(f"#{tile['id']}").scroll_into_view_if_needed()
+            shown = {t["id"]: t for t in page.evaluate(_APP_TILES_JS)}
+            assert shown[tile["id"]]["betweenSides"] and shown[tile["id"]]["scrolledTo"], shown
+        page.locator(f"#{first['id']}").scroll_into_view_if_needed()
+        # In the Chats panel three rows stand between the row of the
+        # panel's expand button, which is alone in it, and the search
+        # box, each directly under the one before and of its size.
         assert page.eval_on_selector_all(
             "#sidebar .sidebar-nav-row", "els => els.map(e => [e.id, e.textContent.trim()])",
         ) == [["new-chat-row", "New"], ["projects-row", "Projects"], ["settings-row", "Settings"]]
-        refresh, new, projects, settings, search = page.evaluate(_CHATS_ROWS_JS)
-        assert refresh["bottom"] <= new["top"] and settings["bottom"] <= search["top"]
+        assert page.eval_on_selector_all(
+            "#sidebar .sidebar-expand-row > *", "els => els.map(e => e.className)",
+        ) == ["kiss-expand-btn"]
+        expand, new, projects, settings, search = page.evaluate(_CHATS_ROWS_JS)
+        assert expand["bottom"] <= new["top"] and settings["bottom"] <= search["top"]
         for above, under in ((new, projects), (projects, settings)):
             assert under["top"] == pytest.approx(above["bottom"], abs=0.1)
             for side in ("left", "width", "height"):
                 assert under[side] == pytest.approx(above[side], abs=0.1), side
-        # The keyboard reaches them in that order on its way from the
-        # refresh row to the search box.  The composer takes the
-        # keyboard back for ~300ms after a chat came on screen
-        # (focusInputWithRetry), here the chat the page opened with:
-        # that is waited out before the keyboard is followed.
+        # The keyboard reaches them in that order, and nothing else,
+        # on its way from the expand button to the search box.  The
+        # composer takes the keyboard back for ~300ms after a chat came
+        # on screen (focusInputWithRetry), here the chat the page
+        # opened with: that is waited out before the keyboard is
+        # followed.
         page.wait_for_timeout(500)
-        page.focus("#chats-refresh-btn")
+        page.focus("#sidebar .sidebar-expand-row > .kiss-expand-btn")
         stops: list[str] = []
         while stops[-1:] != ["history-search"] and len(stops) < 8:
             page.keyboard.press("Tab")
             stops.append(page.evaluate("document.activeElement.id"))
-        assert stops[-4:] == ["new-chat-row", "projects-row", "settings-row", "history-search"]
+        assert stops == ["new-chat-row", "projects-row", "settings-row", "history-search"]
         # Settings opens the Settings sheet and closes it again; closed
         # with its own button, the sheet hands the keyboard back to the
         # row.
@@ -581,7 +639,7 @@ def test_apps_tab_is_a_grid_of_tiles_and_the_chats_rows_open_a_chat_and_the_sett
         page.click("#settings-panel-close")
         page.wait_for_selector("#settings-panel:not(.open)", state="attached")
         assert page.evaluate("document.activeElement.id") == "menu-btn"
-        # The task-info drawer is wide enough for all the tiles in a row.
+        # The side panel's drawer is wide enough for all the tiles in a row.
         page.click("#meta-drawer-btn")
         page.wait_for_selector("#meta-panel.open")
         tiles = page.evaluate(_APP_TILES_JS)
@@ -592,7 +650,7 @@ def test_apps_tab_is_a_grid_of_tiles_and_the_chats_rows_open_a_chat_and_the_sett
 
 
 def test_apps_tiles_shrink_with_a_panel_dragged_narrow(browser, harness):
-    """The task-info panel can be dragged down to a strip narrower than
+    """The side panel can be dragged down to a strip narrower than
     an icon.  At every width on the way the grid spills nothing
     sideways and its tiles are between its two sides, each icon a
     square inside its tile and above the name: a tile, its icon and its
@@ -625,6 +683,134 @@ def test_apps_tiles_shrink_with_a_panel_dragged_narrow(browser, harness):
         assert widths[-1] == int(handle.get_attribute("aria-valuemin")) < 29, widths
     finally:
         context.close()
+
+
+# The Connectors tab as it is laid out: the boxes of its search box and
+# of its grid, the status line's text, every tile's app with its box,
+# in the grid's order (a tile that is not on show has an empty one),
+# and how its search row is set, then a Skills tab's: the row's two
+# sides, its height and how far under it the status line starts.
+_CONNECTORS_JS = """() => {
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return {left: r.left, top: r.top, right: r.right, bottom: r.bottom};
+  };
+  const rowSet = tab => {
+    const row = box(document.getElementById(`meta-${tab}-search`));
+    const line = box(document.getElementById(`meta-${tab}-status`));
+    return [row.left, row.right, row.bottom - row.top, line.top - row.bottom];
+  };
+  return {
+    search: box(document.getElementById('meta-apps-query')),
+    grid: box(document.getElementById('meta-apps-list')),
+    status: document.getElementById('meta-apps-status').textContent,
+    tiles: Array.from(
+      document.querySelectorAll('#meta-apps-list .app-tile'),
+      tile => ({app: tile.dataset.app, ...box(tile)})),
+    rows: [rowSet('apps'), rowSet('skills')],
+  };
+}"""
+
+
+def _tiles_on_show(shown: dict) -> list[tuple[str, float, float]]:
+    """The app of every tile of *shown* (see ``_CONNECTORS_JS``) that has
+    a box, and where its top left corner is in the grid.
+
+    In the grid, not in the window: the sections above the grid change
+    their heights when the Recommendations section comes up, a moment
+    after the page is up, and the grid then moves with all its tiles
+    (79px in a desktop window) between two looks at it.
+    """
+    grid = shown["grid"]
+    return [
+        (tile["app"], round(tile["left"] - grid["left"], 1), round(tile["top"] - grid["top"], 1))
+        for tile in shown["tiles"]
+        if tile["right"] > tile["left"] and tile["bottom"] > tile["top"]
+    ]
+
+
+def test_connectors_search_narrows_the_grid_to_the_tiles_it_names(browser, harness):
+    """The Connectors tab has a search box over its grid, set as a
+    Skills tab's, in the docked panel of a desktop window and in a
+    phone's drawer, while that tab is picked.  A connector's name
+    typed there leaves its tile alone in the grid, in the first cell,
+    the only tile the Tab key stops at; a text no connector has says
+    so on the status line; Escape, or the box's × on a phone, brings
+    every tile back and closes nothing: the settings, open beside the
+    panel, close with the next Escape."""
+    for width, opener in ((1280, _open_page), (390, _open_page_mobile)):
+        context, page, _ = opener(browser, harness, width=width)
+        try:
+            if width == 390:
+                # Before the drawer opens: see
+                # test_phone_drawer_holds_the_views_and_closes_on_file_open.
+                _dismiss_toasts(page)
+                page.click("#meta-drawer-btn")
+                page.wait_for_selector("#meta-panel.open")
+                # The drawer has slid in: nothing moves under the boxes.
+                page.wait_for_function(
+                    "document.getElementById('meta-panel').getAnimations().length === 0",
+                )
+            _show_section(page, "meta-apps")
+            _show_section(page, "meta-skills")
+            page.wait_for_selector("#meta-apps-list .app-tile", timeout=60000)
+            everything = page.evaluate(_CONNECTORS_JS)
+            search, grid = everything["search"], everything["grid"]
+            tiles = _tiles_on_show(everything)
+            assert len(tiles) == len(everything["tiles"]) > 3, everything
+            # The box is inside the window, over the grid, set as a
+            # Skills tab's, and goes with its tab.
+            assert search["right"] - search["left"] > 100, search
+            assert 0 <= search["left"] and search["right"] <= width, search
+            assert search["top"] < search["bottom"] <= grid["top"], everything
+            assert everything["rows"][0] == pytest.approx(everything["rows"][1], abs=0.05)
+            page.click("#meta-schedule-tab")
+            assert page.locator("#meta-apps-query").is_hidden()
+            page.click("#meta-apps-tab")
+            # Typed, a connector's name leaves its tile alone, where the
+            # first tile was, and the line goes on counting them all.
+            page.click("#meta-apps-query")
+            page.keyboard.type("SLack")
+            narrowed = page.evaluate(_CONNECTORS_JS)
+            assert _tiles_on_show(narrowed) == [("slack", *tiles[0][1:])], narrowed
+            assert narrowed["status"] == everything["status"]
+            # Tab goes from the box over its × to that tile and leaves the grid.
+            page.keyboard.press("Tab")
+            page.keyboard.press("Tab")
+            assert page.evaluate(
+                "document.activeElement.closest('.app-tile').dataset.app",
+            ) == "slack"
+            page.keyboard.press("Tab")
+            assert not page.evaluate(
+                "document.getElementById('meta-apps-list').contains(document.activeElement)",
+            )
+            # A text no connector has: no tile, and the line says so.
+            page.fill("#meta-apps-query", "no such connector")
+            nothing = page.evaluate(_CONNECTORS_JS)
+            assert _tiles_on_show(nothing) == [], nothing
+            assert nothing["status"] == "No connectors found"
+            assert page.locator("#meta-apps-status").is_visible()
+            # Cleared, the box brings every tile back to its place.
+            if width == 390:
+                page.click("#meta-apps-query-clear")
+                assert page.locator("#meta-panel.open").count() == 1
+            else:
+                page.click("#settings-row")
+                page.wait_for_selector("#settings-panel.open")
+                page.click("#meta-apps-query")
+                page.keyboard.press("Escape")
+                assert page.locator("#settings-panel.open").count() == 1
+            assert page.evaluate(
+                "[document.activeElement.id, document.activeElement.value]",
+            ) == ["meta-apps-query", ""]
+            cleared = page.evaluate(_CONNECTORS_JS)
+            assert _tiles_on_show(cleared) == tiles, cleared
+            assert cleared["status"] == everything["status"]
+            if width != 390:
+                page.keyboard.press("Escape")
+                page.wait_for_selector("#settings-panel:not(.open)", state="attached")
+        finally:
+            context.close()
 
 
 def test_explorer_lists_the_workspace_and_expands_folders(browser, harness):
@@ -1201,15 +1387,15 @@ def test_views_out_of_sight_catch_up_when_shown(browser, harness):
 
 
 def test_phone_drawer_holds_the_views_and_closes_on_file_open(browser, harness):
-    """On the phone layout the views live in the task-info drawer: its
+    """On the phone layout the views live in the side panel's drawer: its
     close button must not sit on top of the Explorer / Source Control
     refresh button, and opening a file closes the drawer so the tab
     shows."""
     context, page, frames = _open_page_mobile(browser, harness)
     try:
         # At phone width a notification toast sits at the top of the
-        # page; dismissing it once the drawer is open would land on the
-        # drawer's backdrop (which closes it), so it goes first.
+        # page, over the top of the open drawer and the buttons probed
+        # there, so it goes first.
         _dismiss_toasts(page)
         page.click("#meta-drawer-btn")
         page.wait_for_selector("#meta-panel.open", timeout=15000)
@@ -1263,6 +1449,7 @@ def _open_page_mobile(browser, harness, width: int = 390, height: int = 844):
         ignore_https_errors=True, viewport={"width": width, "height": height},
     )
     mark_version_seen(context)
+    context.add_init_script(_COUNT_TAB_SNAPSHOTS_JS)
     page = context.new_page()
     sent_frames: list[dict] = []
 
@@ -1281,13 +1468,14 @@ def _open_page_mobile(browser, harness, width: int = 390, height: int = 844):
     page.wait_for_function(
         "!document.body.classList.contains('remote-desktop')", timeout=15000,
     )
-    # The config reply (workspace) has landed once the docked task-info
-    # panel names a working directory instead of its placeholder dash.
+    # The config reply (workspace) has landed once the Task Info line
+    # names a working directory instead of its placeholder dash.
     page.wait_for_function(
         "(() => { const t = document.getElementById('meta-workdir').textContent;"
         " return t !== '' && t !== '\\u2014'; })()",
         timeout=15000,
     )
+    _wait_for_tab_snapshot(page)
     page.wait_for_timeout(500)
     return context, page, sent_frames
 
@@ -1297,8 +1485,8 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
     Explorer; Source Control says so instead of failing silently."""
     context, page, _ = _open_page(browser, harness)
     try:
-        # Give the chat another folder the way a user does, in the chat
-        # header's drop-down: both views browse the chat's folder.
+        # Give the chat another folder the way a user does, in the bottom
+        # strip's drop-down: both views browse the chat's folder.
         _set_work_dir(page, str(harness.plain_dir))
         _show_view(page, "explorer")
         page.wait_for_selector(
@@ -1356,12 +1544,14 @@ def test_views_report_a_plain_folder_without_git(browser, harness):
 
 def _open_workdir_picker(page) -> None:
     """Open the folder picker that changes the working directory: the
-    "Choose ..." entry of the chat header's working directory drop-down."""
-    # The label a browser matches is the one the drop-down shows: every
-    # entry between two left-to-right marks (main.js renderChatWorkDir),
-    # which keep "/" and "..." in place where a phone lays the shown
-    # path out right to left.
-    page.select_option("#chat-workdir", label="\u200eChoose ...\u200e")
+    "Choose ..." entry of the working directory drop-down of the strip
+    at the bottom of the window."""
+    # The button opens the list.  An entry reads as the option's label
+    # does: between two left-to-right marks (main.js renderChatWorkDir),
+    # which keep "/" and "..." in place where a path is laid out right
+    # to left.
+    page.click("#chat-workdir-wrap .strip-select-btn")
+    page.click('#chat-workdir-wrap .search-select-item:text-is("\u200eChoose ...\u200e")')
     page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
 
 
@@ -1377,10 +1567,10 @@ def _open_add_folder_picker(page) -> None:
 
 
 def _set_work_dir(page, work_dir: str) -> None:
-    """Give the chat on screen the folder *work_dir* through the chat
-    header's working directory drop-down ("Choose ..." opens the folder
-    picker, whose path box takes the directory) and wait for the docked
-    task-info panel to show it."""
+    """Give the chat on screen the folder *work_dir* through the bottom
+    strip's working directory drop-down ("Choose ..." opens the folder
+    picker, whose path box takes the directory) and wait for the Task
+    Info line to name it."""
     _open_workdir_picker(page)
     page.fill("#folder-picker .folder-picker-input", work_dir)
     # The top-right notification container may cover the picker's
@@ -1395,7 +1585,7 @@ def _set_work_dir(page, work_dir: str) -> None:
     )
 
 
-# Where the folder picker lies in the task-info panel: its box (none
+# Where the folder picker lies in the side panel: its box (none
 # before it first opens), the Explorer's tab strip over it and tree
 # under it, the panel's box, the share of the panel a body has
 # (--meta-body-share, which sets every body's minimum), and what would
@@ -1423,7 +1613,7 @@ _EXPLORER_PICKER_JS = """
 
 
 def _fold_sections_but(page, section_id: str) -> None:
-    """Fold every expanded section of the task-info panel except
+    """Fold every expanded section of the side panel except
     *section_id*, as a user does who needs the panel's height for one
     section."""
     others = page.evaluate(
@@ -1439,7 +1629,7 @@ def _fold_sections_but(page, section_id: str) -> None:
 
 def _turn_phone(page, width: int, height: int) -> None:
     """Give the window the size *width* x *height* and wait until the
-    task-info drawer, which is as tall as the window, has measured its
+    side panel's drawer, which is as tall as the window, has measured its
     bodies' share for it (main.js does so from a ResizeObserver, which
     the browser calls while it renders the next frame)."""
     page.set_viewport_size({"width": width, "height": height})
@@ -1454,10 +1644,11 @@ def test_folder_picker_taller_than_the_screen_scrolls_to_its_buttons(browser, ha
     """With a recent folder listed and its "New Folder" row open, the
     folder picker's rows are taller than a phone held sideways
     (568x320).  The picker is no dialog over the page: it opens in the
-    flow of the task-info drawer, at the top of the Explorer, whose
+    flow of the side panel's drawer, at the top of the Explorer, whose
     tree gives it its room.  With the other sections folded it has
-    what the headers leave and scrolls: the path box at its top and the
-    buttons at its bottom can all be brought under the pointer.  Cancel
+    what the headers leave, up to the half of the window a picker
+    stops at, and scrolls: the path box at its top and the buttons at
+    its bottom can all be brought under the pointer.  Cancel
     closes it, and the tree has its room and its share of the panel
     back, though the panel was laid out anew (the phone was turned)
     while the picker had them."""
@@ -1490,12 +1681,14 @@ def test_folder_picker_taller_than_the_screen_scrolls_to_its_buttons(browser, ha
         shown = page.evaluate(_EXPLORER_PICKER_JS)
         assert (shown["role"], shown["position"], shown["modal"]) == ("region", "static", 0)
         # Between the Explorer's tabs and its tree, across the panel,
-        # with the room the tree had.
+        # with the room the tree had: all of it up to half the window
+        # (160px), which the four headers of a released page's panel
+        # leave the tree 3px more than.
         assert shown["tabs"]["bottom"] <= shown["picker"]["top"] + 1
         assert shown["picker"]["bottom"] <= shown["tree"]["top"] + 1
         assert shown["picker"]["left"] >= shown["panel"]["left"]
         assert shown["picker"]["right"] <= shown["panel"]["right"] + 1
-        assert shown["picker"]["height"] >= before["tree"]["height"] - 2
+        assert shown["picker"]["height"] >= min(before["tree"]["height"], 320 / 2) - 2
         assert shown["tree"]["bottom"] <= before["tree"]["bottom"] + 1, "nothing is pushed down"
         assert page.evaluate(_UNREACHABLE_JS, [
             "#folder-picker .folder-picker-" + name

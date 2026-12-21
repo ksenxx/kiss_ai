@@ -16,7 +16,11 @@ of its path as ``model``.
 
 A scripted turn may carry ``thinking``, the text of its thinking block, and
 ``output_tokens``, what the reply is billed for (30 by default).  A turn that
-carries ``error`` is answered with a 400 of that message instead.  A turn
+carries ``error`` is answered with a 400 of that message instead, or with
+the ``status`` it names (a 429, a 529), or, when it carries ``begun`` too,
+with the start of its reply and then the error as an event of the stream;
+one that carries ``drop`` gets no reply: the connection ends; one that
+carries ``silent`` gets a reply with no event in it.  A turn
 that carries ``then`` (more turns from :func:`tool_use_message`) makes their
 calls in the same reply, after its own.  A turn that carries ``hold`` (a
 ``threading.Event``) is a reply the model takes its time over: its
@@ -134,6 +138,9 @@ def _stream_body(turn: dict[str, Any]) -> bytes:
         "stop_sequence": None,
         "usage": usage,
     }
+    start = _sse("message_start", {"type": "message_start", "message": message})
+    if "error" in turn:  # the reply breaks off after its start
+        return start + _sse("error", json.loads(_error_body(turn["error"])))
     calls: list[bytes] = []
     for at, call in enumerate([turn, *turn.get("then", [])], start=index):
         block = {"type": "tool_use", "id": call["id"], "name": call["name"], "input": {}}
@@ -162,7 +169,7 @@ def _stream_body(turn: dict[str, Any]) -> bytes:
         delta["context_management"] = {"applied_edits": turn["applied_edits"]}
     return b"".join(
         [
-            _sse("message_start", {"type": "message_start", "message": message}),
+            start,
             *(
                 _thinking_events(
                     turn["signature"], turn.get("thinking", "Considering the next call.")
@@ -235,8 +242,14 @@ class ScriptedHandler(BaseHTTPRequestHandler):
             self._reply(200, "application/json", _ping_body(usage))
             return
         turn = self.script[min(n_streamed, len(self.script)) - 1]
-        if "error" in turn:
-            self._reply(400, "application/json", _error_body(turn["error"]))
+        if turn.get("drop"):
+            self.close_connection = True
+            return
+        if turn.get("silent"):
+            self._reply(200, "text/event-stream", b"")
+            return
+        if "error" in turn and not turn.get("begun"):
+            self._reply(turn.get("status", 400), "application/json", _error_body(turn["error"]))
             return
         if self.cache is not None:
             # The check reads what the client sent, the cache what the model reads.

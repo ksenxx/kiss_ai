@@ -79,6 +79,9 @@ dependencies = [
     "brotli>=1.2.0",
     "harbor>=0.24.0",
     "websockets>=15.0",
+    # This machine's load (CPU, memory, disk I/O), which the Machines pane
+    # draws (kiss.server.machine_load).
+    "psutil>=7.2.2",
     # 50.0.0 closes PYSEC-2026-35/36/3552/3553/3554 and GHSA-537c-gmf6-5ccf.
     # 49.0+ publishes arm64-only macOS wheels, so Intel Macs stay on the
     # newest release with universal2 wheels (48.x) instead of falling back
@@ -159,6 +162,7 @@ dev = [
     # form (DoS) and HTTPEndpoint method-dispatch advisories.
     "starlette>=1.3.1",
     "types-qrcode>=8.2.0.20260518",
+    "types-psutil>=7.2.2.20261217",
     # The Matrix channel imports it lazily; the Matrix tests need it installed.
     "matrix-nio>=0.25.2",
 ]
@@ -206,6 +210,7 @@ server = [
     "cryptography>=48.0.1,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "vosk==0.3.44",
     "sounddevice>=0.5.0",
+    "psutil>=7.2.2",              # kiss.server.machine_load
     "flask>=3.0.0",               # needed: web_server.py top-level-imports kiss.viz_trajectory.server
 ]
 

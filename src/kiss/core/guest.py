@@ -187,6 +187,111 @@ def writable(path: str, work_dir: str) -> str:
 
 
 @singularity.takes_over("multiuser.guest")
+def browsable(path: str, work_dir: str = "") -> bool:
+    """Whether a door that shows files to a person may show or open *path* for whoever is current.
+
+    The doors are the Explorer, an opened or downloaded file, the file
+    picker and the list it keeps of a folder.  Where several users work
+    on one machine, each is shown their own folders and what was shared
+    with them: a guest nothing else (:func:`readable` is the wider rule
+    of what a guest's programs may read), the owner no folder of
+    another user.  An installation with one user has no other user's
+    folder to keep shut: here every path may be shown.
+
+    Args:
+        path: A file or a folder, which need not be there; its real
+            path decides.
+        work_dir: The folder a relative *path* is read in.
+
+    Returns:
+        Whether *path* may be shown or opened: always, in an
+        installation with one user.
+    """
+    return True
+
+
+@singularity.takes_over("multiuser.guest")
+def own(path: str) -> bool:
+    """Whether *path* is in a folder of whoever is current's own, not one somebody else handed on.
+
+    A door shows a user their own folders and what was shared with
+    them (:func:`browsable`).  What the daemon writes down of a folder
+    it showed (the list the file picker keeps of it) it writes down of
+    the user's own folders alone: the names in a folder that another
+    user shared or lent stay that user's, and go from this user's
+    lists when the share ends or the files are sealed or deleted.
+
+    Args:
+        path: A file or a folder, which need not be there; its real
+            path decides.
+
+    Returns:
+        Whether *path* is the current user's own: always, in an
+        installation with one user.
+    """
+    return True
+
+
+@singularity.takes_over("multiuser.guest")
+@contextmanager
+def one_look() -> Iterator[None]:
+    """Have every :func:`browsable` asked in the block answer for one moment.
+
+    A listing asks about each entry of a folder and a crawl about each
+    folder of a tree.  Where several users work on one machine, what a
+    user is shown besides their own folders is read once for the block
+    instead of once for each path.  An installation with one user has
+    nothing to read: here the block changes nothing.
+    """
+    yield
+
+
+@singularity.takes_over("multiuser.guest")
+def others_below(folder: str) -> list[str]:
+    """Return what lies in *folder*, at any depth, that belongs to another user of the machine.
+
+    What :func:`browsable` keeps shut for whoever is current, found
+    without asking about every path: a crawl of *folder* leaves these
+    out, a search does not enter them, and an action that takes
+    *folder* as a whole (a copy, a move, a deletion) is refused while
+    there are any.
+
+    Args:
+        folder: A folder, which need not be there; its real path decides.
+
+    Returns:
+        Their real paths: none, in an installation with one user.
+    """
+    return []
+
+
+@singularity.takes_over("multiuser.guest")
+def another_users(path: str, whole: bool = False) -> str:
+    """Return why a file tool or a file action of the owner's leaves *path* alone, else ``''``.
+
+    The owner's tools and file actions work anywhere on the machine but
+    in a folder of another user that was not shared with the owner
+    (:func:`browsable`).  A guest's are held to the guest's folders by
+    :func:`readable` and :func:`writable`, the rule of the sandbox,
+    which lets a guest's task read the installed programs as well: this
+    has nothing to add for a guest.  Nor for a path no file can have
+    (a NUL in it, or a character no name encodes), which is nobody's:
+    what is done with it fails by itself, and says why.
+
+    Args:
+        path: An absolute path; its real path decides.
+        whole: The action takes what is at *path* with all that is in
+            it (a copy, a move, a deletion): a folder that holds one of
+            another user (:func:`others_below`) is left alone as well.
+
+    Returns:
+        ``''`` (always, in an installation with one user, and for a
+        guest) or the refusal, a sentence without a full stop.
+    """
+    return ""
+
+
+@singularity.takes_over("multiuser.guest")
 def open_file(path: str | os.PathLike[str], flags: int, work_dir: str, mode: int = 0o666) -> int:
     """``os.open(path, flags, mode)`` for whoever is current.
 

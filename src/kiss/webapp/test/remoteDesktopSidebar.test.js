@@ -33,7 +33,6 @@ function testDesktopDocksSidebarOnLoad() {
   const {win, posted} = makePage({desktopMatches: true});
   const body = win.document.body;
   const sidebar = win.document.getElementById('sidebar');
-  const overlay = win.document.getElementById('sidebar-overlay');
   assert.ok(
     body.classList.contains('remote-desktop'),
     'desktop remote page must gain the remote-desktop body class',
@@ -41,10 +40,6 @@ function testDesktopDocksSidebarOnLoad() {
   assert.ok(
     sidebar.classList.contains('open'),
     'history sidebar must be docked open on desktop load',
-  );
-  assert.ok(
-    !overlay.classList.contains('open'),
-    'the dark overlay must stay hidden while the sidebar is docked',
   );
   assert.ok(
     getHistoryMsgs(posted).length >= 1,
@@ -116,10 +111,9 @@ function testNoMatchMediaNoCrash() {
   console.log('PASS missing window.matchMedia does not crash main.js');
 }
 
-function testEscapeAndOverlayDoNotUndock() {
+function testEscapeDoesNotUndock() {
   const {win} = makePage({desktopMatches: true});
   const sidebar = win.document.getElementById('sidebar');
-  const overlay = win.document.getElementById('sidebar-overlay');
   assert.ok(sidebar.classList.contains('open'));
   win.document.dispatchEvent(
     new win.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}),
@@ -128,13 +122,8 @@ function testEscapeAndOverlayDoNotUndock() {
     sidebar.classList.contains('open'),
     'Escape must not undock the desktop sidebar',
   );
-  overlay.dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
-  assert.ok(
-    sidebar.classList.contains('open'),
-    'overlay click must not undock the desktop sidebar',
-  );
   win.close();
-  console.log('PASS Escape / overlay click keep the docked sidebar open');
+  console.log('PASS Escape keeps the docked sidebar open');
 }
 
 function testHistoryClickKeepsDock() {
@@ -178,7 +167,6 @@ function testMenuAndCloseButtonsStillToggle() {
   const sidebar = win.document.getElementById('sidebar');
   const menuBtn = win.document.getElementById('menu-btn');
   const closeBtn = win.document.getElementById('sidebar-close');
-  const overlay = win.document.getElementById('sidebar-overlay');
   assert.ok(sidebar.classList.contains('open'));
   menuBtn.dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
   assert.ok(
@@ -188,10 +176,6 @@ function testMenuAndCloseButtonsStillToggle() {
   const before = getHistoryMsgs(posted).length;
   menuBtn.dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
   assert.ok(sidebar.classList.contains('open'), 'burger re-opens');
-  assert.ok(
-    !overlay.classList.contains('open'),
-    're-opening on desktop must not show the dark overlay',
-  );
   assert.ok(
     getHistoryMsgs(posted).length > before,
     're-opening must post a fresh getHistory',
@@ -226,7 +210,7 @@ testDesktopDocksSidebarOnLoad();
 testMobileKeepsDrawerClosed();
 testResizeAcrossBreakpoint();
 testNoMatchMediaNoCrash();
-testEscapeAndOverlayDoNotUndock();
+testEscapeDoesNotUndock();
 testHistoryClickKeepsDock();
 testHistoryClickStillClosesOnMobile();
 testMenuAndCloseButtonsStillToggle();

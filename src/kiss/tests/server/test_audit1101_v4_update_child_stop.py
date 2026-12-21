@@ -4,7 +4,7 @@
 # add your name here
 """End-to-end: Stop on a task-update child's nested tab stops ONLY the child.
 
-The task-info panel's update is a ``/ask`` child
+The Task Info line's update is a ``/ask`` child
 (:func:`kiss.server.task_update.run_task_update_sea`) run on its own
 thread.  The child's thread used to be bound to the parent task's very
 own stop event, so the registry state the printer bridge created for

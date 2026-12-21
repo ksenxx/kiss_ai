@@ -300,8 +300,8 @@ def _assert_on_screen(
     assert geo["right"] <= geo["vw"] - margin, (
         f"{label}: dropdown clipped at the right viewport edge: {geo!r}"
     )
-    assert geo["top"] >= 0 and geo["bottom"] <= geo["vh"], (
-        f"{label}: dropdown clipped vertically: {geo!r}"
+    assert geo["top"] >= 0 and geo["bottom"] <= geo["vh"] - margin, (
+        f"{label}: dropdown clipped vertically, or at the window's lower edge: {geo!r}"
     )
 
 

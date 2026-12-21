@@ -15,7 +15,11 @@ the ``process_response`` hook of its websockets listeners
   about 3 MB), which is what a browser far from the daemon waits for: behind
   a tunnel, or the s10s hub's relay from a phone.  Compressed bodies are kept
   by the sha256 of their bytes (:class:`GzipCache`), so a media file is
-  compressed once, not on every page load.
+  compressed once, not on every page load.  An answer that offers byte
+  ranges (``Accept-Ranges``: a ``/file/`` link's, a user's file of tens of
+  megabytes) goes out as it is: its ranges count the file's own bytes, and
+  compressing it would take seconds and push the app's assets out of the
+  cache.
 * A ``/media/<file>?v=<hash>`` asset, whose URL changes whenever its bytes do
   (``web_server._media_url``), may be kept by the browser for a year.  The
   page and every other answer stay ``no-store``.  The service worker's
@@ -139,6 +143,7 @@ async def speed_up_response(
     if (
         len(body) >= MIN_BYTES
         and "Content-Encoding" not in response.headers
+        and "Accept-Ranges" not in response.headers
         and content_type.startswith(COMPRESSIBLE_TYPES)
     ):
         add.append(("Vary", "Accept-Encoding"))  # on both forms, so no cache mixes them up

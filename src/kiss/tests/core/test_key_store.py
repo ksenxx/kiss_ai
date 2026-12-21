@@ -59,7 +59,7 @@ import pytest
 from kiss.core import config as config_module
 from kiss.core import key_store, pqc, user_config, user_context
 from kiss.core.brand import HOME_DIR
-from kiss.core.machine_keys import machine_keys, user_key
+from kiss.core.machine_keys import MachineKeys, machine_keys, user_key
 from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only
 
 SEALED, PLAIN = key_store.SEALED_FILE, key_store.PLAIN_FILE
@@ -370,6 +370,39 @@ def test_a_guests_store_is_sealed_to_the_guests_key_and_opens_nowhere_else(
     lone = tmp_path / "users" / "dave" / "store"  # no home above it has keys: a home itself
     key_store.write(lone, TEXT)
     assert key_store.read(lone) == TEXT and {"keys", "bin", PLAIN} < set(names(lone))
+
+
+def test_a_store_follows_its_machine_to_new_keys(home: Path) -> None:
+    """``renew`` carries a sealed store over to the keys that take the machine's place: the
+    text of a machine home is sealed to the new key, a guest's stays sealed to the guest's,
+    and both are signed with the new one.  A home without a sealed store has nothing to
+    carry, what the new keys signed already (a renewal that was cut short) is left alone,
+    and what the old keys did not sign, or do not open, is named and left as it is."""
+    old, new = machine_keys(home / "keys"), machine_keys(home / "keys.renewed")
+    guest, bare = (home / "users" / slug / "store" for slug in ("alice", "bob"))
+    for store in (guest, bare):
+        store.mkdir(parents=True)
+        assert key_store.renew(store, old, new) == "" and names(store) == []
+    key_store.write(home, TEXT)
+    key_store.write(guest, TEXT)
+    signs_only = MachineKeys(new.seal, old.sign)  # signed the store and opens nothing of it
+    not_opened = f"{home / SEALED}: the sealed object does not open with this key and context"
+    assert key_store.renew(home, signs_only, new) == not_opened
+    for store, slug in ((home, b""), (guest, b"alice")):
+        assert key_store.renew(store, old, new) == ""
+        carried = (store / SEALED).read_bytes()
+        assert pqc.verify(new.sign.public, *parts(store / SEALED), b"kiss-api-keys-sig|" + slug)
+        assert key_store.renew(store, old, new) == "" and (store / SEALED).read_bytes() == carried
+    # The guest's seed is sealed to the machine's key: the guests' stores carry it over.
+    seed_file, context = guest.parent / "store.key", b"kiss-store-key|alice"
+    seed = pqc.unseal(old.seal, seed_file.read_bytes(), context)
+    seed_file.write_bytes(pqc.seal(new.seal.public, seed, context))
+    os.rename(home / "keys", home / "keys.old")
+    os.rename(home / "keys.renewed", home / "keys")
+    assert key_store.read(home) == TEXT and key_store.read(guest) == TEXT
+    not_signed = f"{home / SEALED}: the keys that are replaced did not sign it"
+    assert key_store.renew(home, old, machine_keys(home / "keys.other")) == not_signed
+    assert key_store.read(home) == TEXT
 
 
 @pytest.mark.parametrize(

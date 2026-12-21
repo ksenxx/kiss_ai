@@ -177,7 +177,7 @@ class TestShareChatOverLocal(_LocalServerTestCase):
         self.assertIn(".ev.task-panel, .ev.user-msg {", page)  # main.css
         self.assertIn(".collapse-preview", page)  # main.css
         self.assertIn(".hljs", page)  # highlight theme
-        self.assertIn("--theme-editor-background: #0b0b0b", page)
+        self.assertIn("--theme-editor-background: #0b0f14", page)
         self.assertIn("renderShareTabBar", page)  # share.js
         # share.js's click delegation — a marker that appears in the
         # script only, never in this test's transcript body.
@@ -214,7 +214,7 @@ class TestShareChatOverLocal(_LocalServerTestCase):
         self.assertIn('<style id="hljs-style-light" media="not all">', page)
         # The light palette's overrides, keyed off the toggled class.
         self.assertIn("html.light-theme,\n    body.remote-chat.light-theme {", page)
-        self.assertIn("--theme-editor-background: #fafafa", page)
+        self.assertIn("--theme-editor-background: #f8fafc", page)
         # share.js's toggle logic (markers that appear in the script
         # only, never in this test's transcript body).
         self.assertIn("kissShareTheme", page)
@@ -561,13 +561,14 @@ class TestShareChatTasksOverLocal(_LocalServerTestCase):
             "a malformed taskId falls back to the whole-chat listing",
         )
 
-    def test_running_subagent_events_come_from_the_live_recording(
+    def test_running_task_events_come_from_the_live_recording(
         self,
     ) -> None:
-        # A still-running sub-agent's persisted events lag behind the
-        # asynchronous writer; the share must use the printer's live
-        # recording instead — the same safeguard the session replay
-        # applies.
+        # A still-running task's persisted events lag behind the
+        # asynchronous writer, be it the chat's own or a sub-agent's;
+        # the share must use the printer's live recording instead — the
+        # same safeguard the session replay applies.  The page fills
+        # what its screen has not loaded of the task from these events.
         parent = self._seed("chat-live", "parent task", "ls")
         sub = self._seed("chat-live", "sub task", "stale-cmd")
         th._save_task_extra({"parent_task_id": parent}, task_id=sub)
@@ -579,6 +580,15 @@ class TestShareChatTasksOverLocal(_LocalServerTestCase):
                 "name": "Bash",
                 "command": "live-cmd",
                 "taskId": sub,
+            }
+        )
+        printer.ensure_recording_for_task(parent)
+        printer.broadcast(
+            {
+                "type": "tool_call",
+                "name": "Bash",
+                "command": "parent-live-cmd",
+                "taskId": parent,
             }
         )
         event = self._tasks(chatId="chat-live")
@@ -593,6 +603,15 @@ class TestShareChatTasksOverLocal(_LocalServerTestCase):
             commands,
             ["live-cmd"],
             "the live recording replaces the lagging persisted events",
+        )
+        self.assertEqual(
+            [
+                e.get("command")
+                for e in event["tasks"][0]["events"]
+                if e.get("type") == "tool_call"
+            ],
+            ["parent-live-cmd"],
+            "and so it does for the chat's own running task",
         )
 
     def test_subagent_bytes_count_against_the_reply_budget(self) -> None:

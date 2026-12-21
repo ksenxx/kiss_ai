@@ -140,6 +140,7 @@ _HEADER_LINE_JS = r"""(expand) => {
   const hr = h.getBoundingClientRect();
   const hcs = getComputedStyle(h);
   const tr = h.querySelector('.history-chat-title').getBoundingClientRect();
+  const sub = h.querySelector(':scope > .sidebar-item-sub').getBoundingClientRect();
   const more = h.querySelector(':scope > .sidebar-item-more');
   const mr = more.getBoundingClientRect();
   const cr = chevron.getBoundingClientRect();
@@ -152,7 +153,8 @@ _HEADER_LINE_JS = r"""(expand) => {
     bottom: gr.bottom - hr.bottom,
     left: hr.left - lr.left,
     right: lr.right - hr.right,
-    paddingAroundTitle: hr.height - tr.height,
+    paddingAroundLines: hr.height - tr.height - sub.height,
+    subtitleAligned: sub.left === tr.left && sub.top >= tr.bottom && sub.height > 0,
     radii: [hcs.borderTopLeftRadius, hcs.borderTopRightRadius,
             hcs.borderBottomRightRadius, hcs.borderBottomLeftRadius],
     borders: [hcs.borderTopWidth, hcs.borderRightWidth,
@@ -178,10 +180,10 @@ _HEADER_LINE_JS = r"""(expand) => {
 
 
 @pytest.mark.parametrize("expand", [False, True])
-def test_chat_panel_header_is_one_inset_line(_browser, expand: bool) -> None:
-    """The header row is one line: the title and, at its right end, the
-    "Show details" chevron and the "…" button, two boxes of one size
-    that do not make the row taller.  The row's fill (pointer, chat on
+def test_chat_panel_header_has_two_inset_lines(_browser, expand: bool) -> None:
+    """The header keeps its subtitle under the title even when folded.
+    The "Show details" chevron and the "…" button at the right end of
+    the title line are two boxes of one size.  The row's fill (pointer, chat on
     screen) keeps 8px from the list's left and right edges - the room
     the list keeps for its scrollbar counted in - and 1px from the rows
     above and below, under an 8px corner.  The row's actions and the
@@ -200,9 +202,9 @@ def test_chat_panel_header_is_one_inset_line(_browser, expand: bool) -> None:
         assert probe["right"] == pytest.approx(8, abs=0.5), probe
         assert probe["radii"] == ["8px"] * 4, probe
         assert probe["borders"] == ["0px"] * 4, probe
-        # The row is as tall as its title's line and the 6px above and
-        # below it: the 24px button hangs over that padding.
-        assert probe["paddingAroundTitle"] == pytest.approx(12, abs=0.5), probe
+        # The 24px buttons add no space to the two lines and their padding.
+        assert probe["subtitleAligned"], probe
+        assert probe["paddingAroundLines"] == pytest.approx(12, abs=0.5), probe
         assert probe["moreOnTitleLine"] is True, probe
         assert probe["moreAfterTitle"] is True, probe
         assert probe["moreToFillEdge"] == pytest.approx(4, abs=0.5), probe

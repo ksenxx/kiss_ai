@@ -82,7 +82,8 @@ and sign-ins), so the **same plain-language prompts work everywhere**:
    of the chat box for you to edit and send instead of being sent at once; an answer
    to a pending question is always sent. Sorcar replies aloud in the
    language you spoke. The mic button below the chat box is something else: dictation
-   without a wake word, which types what you say at the cursor, in English.
+   without a wake word, which types what you say at the cursor, in the language you
+   say it in.
 3. **Your existing messaging apps.** Once a channel gateway is running (see
    [Always-on gateways](#always-on-gateways) below), any message you send to the bot
    in Telegram, Slack, Discord, email, WhatsApp, ... *is* a prompt: it becomes a
@@ -156,7 +157,11 @@ inline, but a channel tool takes a file path, so Sorcar writes every attachment 
 file of its own under `attachments/` in the task's scratch directory
 (`attachment-<random><ext>`, the extension taken from the MIME type, `.bin` when it has
 none) and names the saved paths in the prompt, for the files of the first message and
-for those added to a running task alike (`sorcar_agent.save_attachments`). Signal's and
+for those added to a running task alike (`sorcar_agent.save_attachments`). When a file
+is dragged in from the Explorer and the task runs on the file's machine (the page then
+sends the file's original path with it), its saved path in that note is followed by
+`(a copy of <path>)` and the note tells the model that a request about a file marked as
+a copy is about the original file at the path it names, not about the copy. Signal's and
 iMessage's `send_attachment`, Telegram's `send_photo` and `send_document` and WhatsApp's
 `send_whatsapp_file` take such a path:
 
@@ -422,7 +427,13 @@ tried in this order and the first that works is used:
    costs money or changes your account beyond this connection. If you are signed in
    already, a connection is made without a question.
    The Chrome tab it works in is also shown as a Browser tab on every KISS surface, so
-   you can follow it from another device (`kiss.agents.sorcar.chrome_mirror`).
+   you can follow it from another device (`kiss.agents.sorcar.chrome_mirror`). When
+   Chrome detaches the extension's debugger with reason `target_closed` (which Chrome
+   sends both when the tab closes and when it navigates to a browser-owned page no
+   extension can debug), `chrome_mirror` wraps the reason in `tab_mirror.Taken`, so the
+   mirror service keeps the Browser tab open and, while a surface shows it, tries to
+   re-attach instead of closing it at once, closing the tab only if re-attaching finds
+   it gone (`TabGoneError`).
 2. **A link in the chat**, when the daemon is watched only from a device that runs no
    daemon of its own (a phone, or a laptop on the web app through the tunnel) and the
    page is a web page whose sign-in does not end on a redirect to
@@ -456,8 +467,19 @@ tried in this order and the first that works is used:
    every click and key from the page until it is answered, which is what kept a Slack
    sign-in from completing there.
 
+A page that no connector opens goes the same way. With the browser tools on, the agent
+calls `open_in_user_browser(url)` for any other sign-in, consent or authorization page a
+task comes upon (an OAuth consent page, a device-code page, the link that `gh auth login`
+or `gcloud auth login` prints, a developer console where a token or API key is made)
+rather than only handing you the link, and the tool answers as a connector's sign-in
+does: where the page is and who completes it. The "Sign-in pages" rule of
+`src/kiss/SYSTEM.md` has the agent give you the link as text only when that answer says
+no browser could be opened; the answer itself also has the agent show the link after
+opening the page in your default browser, in case no window appeared, and give it when
+you say you cannot see the Browser tab. The tool takes an `http(s)` URL only.
+
 "Your" browser is the one of the machine you sit at. When the chat tab is bound to a
-registered machine (added with `/machine add`, picked in the chat header's machine
+registered machine (added with `/machine add`, picked in the bottom strip's machine
 drop-down), the task runs there, and that machine's
 daemon asks the daemon on your machine to open the page and to run the `use_my_chrome`
 calls (`kiss.server.user_browser`); a sign-in that ends with a redirect to
@@ -516,7 +538,10 @@ so you can finish by hand when no window appeared.
   (the agent clicks Allow in your Chrome or in the Browser tab, else you sign in and
   click it), and the tokens land in `~/.kiss/mcp_auth/<server>.<digest>.json`
   (one file per server name and URL, the file naming its URL), where later runs refresh
-  them. The flow
+  them. The command-line form says where the page went: `Sign in and click Allow in the
+  Browser tab that just opened.`, or that the page has opened in your browser, with the
+  URL to open if no window appeared, and it asks you to open the URL yourself only when
+  no browser could be opened. The flow
   waits up to ten minutes for you to click Allow (`_LOGIN_TIMEOUT`; the whole
   flow, handshake included, is bounded by that plus the minute of
   `CONNECT_TIMEOUT`) and then fails with `sign-in was not completed`; a flow that
@@ -578,7 +603,13 @@ so you can finish by hand when no window appeared.
   job that names the service (see [Schedules](#schedules-and-always-on-gateways)).
   Google Chat has two conditions of Google's own: the Chat API serves Google Workspace
   accounts only, and sending or changing anything needs a Chat app (name, avatar URL,
-  description) configured in the client's Cloud project; reading does not. Google Chat
+  description) configured in the client's Cloud project; reading does not. A
+  `post_message`, `update_message`, `delete_message` or `create_space` that Chat
+  refuses because that app is missing (`Google Chat app not found`) opens the app's
+  configuration page,
+  https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat, as
+  described above, and its answer carries `instructions` beside the error: configure
+  the app there, then repeat the call. Google Chat
   can instead act as a Chat bot via
   `authenticate_googlechat_service_account(service_account_json_path="")`, which reads a
   service-account JSON key file (copying it to `service_account.json` in the account's
@@ -592,7 +623,15 @@ so you can finish by hand when no window appeared.
   its login page). In your Chrome or in the Browser tab the agent creates the key there and
   reads it back; elsewhere it tells you the steps, and you create the key and paste
   it back. The agent never drives the portal in its own headless
-  browser, where you are signed in to nothing.
+  browser, where you are signed in to nothing. Overleaf's Git bridge needs a token of
+  its own: an `overleaf_git_clone` or `overleaf_git_sync` called without one answers
+  `git_token not configured` and opens https://www.overleaf.com/user/settings the same
+  way, where the Git authentication token is created (Git integration section, a
+  premium feature) and then passed to
+  `authenticate_overleaf(session_cookie=..., git_token=...)`.
+  `OverleafChannelBackend._git` passes that token through `GIT_CONFIG_*` environment
+  variables (never `.git/config`, the remote URL, or process arguments) in its own
+  process group with a 300 s timeout.
 
 Do interactive auth from a chat surface — the agent may need to ask you questions,
 and the chat panel is where you answer them.
@@ -981,21 +1020,46 @@ working tree. Files attached to a `/ask` message that the side channel answers t
 with the question to the
 answering run (the side channel passes them as the `attachments` of its
 `daemon_client.run` call), and the answering session's spend is charged to the task you
-asked about. The task-info panel's Task Progress update (`src/kiss/server/task_update.py`)
+asked about. The chat's **Task Info** progress update (`src/kiss/server/task_update.py`)
 is not this agent's answer: it is that of the bundled `/eta` agent
-(`src/kiss/agents/seas/eta/eta_sea.py`), a session of the same shape (one `task_context`
-call, then `finish`) that says what the task has done and ends with the time left, a
-range and a most likely value that the SEA corrects with how its earlier estimates of
-finished tasks turned out (or `Time left: unknown.` when no estimate is possible, as
+(`src/kiss/agents/seas/eta/eta_sea.py`), a session with the same two tools that normally
+needs one model call where `/ask` needs two: the SEA's `llm_call_hook` appends what
+`task_context` returns for the task to the first call's user message, so the agent calls
+`finish` at once, and the `task_context` tool is left for a prompt that came without that
+text, at the cost of a second call. Its `model_config` asks for low reasoning effort from
+a model that has levels of it (`run_effort`), for the provider's faster serving of the
+same model where there is one (`run_speed`: the Anthropic API's fast mode, and
+OpenRouter's fast tier for Claude models) and for no prompt cache of the session's own
+(`enable_cache: False`). The answer says what the task has done and ends with the time
+left, a range and a most likely value that the SEA corrects with how its earlier estimates of
+finished tasks turned out (`EtaSea.corrected` filters the calibration history with
+`own=access.caller_rows_sql()`; or `Time left: unknown.` when no estimate is possible, as
 while the task waits for the user); `/eta <task id>` typed into a chat gives the same
-answer. The daemon runs it when a page polls for the update of a running task: at the
-first poll, again once the last update is 5 minutes old (`UPDATE_INTERVAL_S`; after an
-estimate, already at half of the estimated time left, though not within a minute), and at
-once on the refresh button of the panel or, with the web app's Compact mode on, of the
-transcript's Live card; each run is charged to the task and capped at $1
-(`UPDATE_BUDGET_USD`), and none starts for a task that has ended or was stopped since
-the page looked. When the update carries an
-estimate, the panel, or the Live card, shows it and counts it down.
+answer. The daemon runs it for every running top-level task whether or not any page shows
+it, sweeping every 30 s (`_TASK_ETA_SWEEP_S` in `src/kiss/server/web_server.py`,
+`RemoteAccessServer._sweep_task_estimates`) and polling `TaskUpdateRunner.poll` on
+`AgentServer.task_updates`: a top-level task's first run starts with the first sweep or
+page poll that finds the task active under its own history row (a poll that comes earlier
+is answered with a placeholder, `starting_update`), the next run is due
+30 minutes (`UPDATE_INTERVAL_S`) after the last run ended (failed runs included), and the
+refresh button at the top right of the Task Info line's progress block or, with the web
+app's Compact mode on, of the transcript's Live card starts one at once unless one is in
+flight (`refresh: true`, honoured for a viewer who may drive the task).
+The sweep skips
+sub-agents' tasks and side channels, so a sub-agent's task still gets a run only when a
+page polls for it. Each run has a $1 budget (`UPDATE_BUDGET_USD`; it ends once that is
+spent) and what it spent is charged to the task,
+only one run per task is in flight at a time, and none starts for a task that has ended or
+was stopped. A page asks the daemon for the report (`getTaskUpdate`, every 5 s) only
+while the Task Info line is open outside Compact mode, while the transcript's Live card is
+on screen in Compact mode, or while a complex desktop task awaits its first report to
+switch into Compact mode; its poll mostly fetches the report the daemon already has, so a
+Task Info line opened late shows the latest report with its first poll. When the update
+carries an estimate, the Task Info line and the Live card count down to its most likely
+finish; past that the Live card drops the time left, and the Task Info line begins with
+`Less than a minute left` (followed by what is left of the range, such as `(up to 2 min)`)
+until the latest finish of the estimate's range has passed and reads
+`Taking longer than estimated` after it.
 No configuration or credentials are involved.
 
 > /ask Which files has this task modified so far, and why did the last test run fail?
@@ -1358,7 +1422,12 @@ What a prompt job's run is given, and what the scheduler does around it
   asking you to reconnect is delivered instead, so the job does not burn budget on a
   dead connector. The check is skipped for `in_chat` jobs (ones that run as a message
   in a new chat, where a person can finish an OAuth flow) and for prompts that are
-  themselves about signing in or reconnecting. Command jobs are not checked. For
+  themselves about signing in or reconnecting, except when such a job's own previous
+  run failed with a text naming that service (by its display name, its command or its
+  service id): that run is checked like any other prompt job (a success or an
+  unrelated failure restores the exemption for the next one), so a job that
+  says "stop instead of trying to authenticate" does not start a full agent every
+  hour only to report the same sign-out. Command jobs are not checked. For
   Google Chat a stored service-account key
   (`$KISS_HOME/third_party_agents/googlechat/service_account.json`, the Chat-bot
   path) that parses as a service-account key wins, as it does when the agent loads

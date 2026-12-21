@@ -3,6 +3,15 @@
    Koushik Sen (ksen@berkeley.edu)
    add your name here */
 
+/* --dropdown-gap (:root, below) is registered as a length: its
+   computed value is then a number of px, which main.js reads
+   (dropdownGap). */
+@property --dropdown-gap {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 16px;
+}
+
 :root {
   font-size: var(--theme-font-size);
   color-scheme: dark;
@@ -14,21 +23,21 @@
      palette; the fallbacks are its dark values.  Every name here that
      depends on the theme is re-derived on body.remote-chat in
      remote-codex.css (see its header comment). */
-  --bg: var(--theme-editor-background, #0b0b0b);         /* chat canvas */
-  --bg2: var(--theme-sideBar-background, #151515);        /* side panels */
-  --surface: var(--theme-sideBar-background, #151515);    /* sunken cards */
-  --surface2: var(--theme-input-background, #1f1f1f);     /* raised: composer, inputs */
-  --menu-bg: var(--theme-editorWidget-background, #1f1f1f);  /* menus, dialogs */
-  --code-bg: var(--theme-textCodeBlock-background, #151515);
-  --code-inline-fg: var(--theme-textPreformat-foreground, #fa8080);
+  --bg: var(--theme-editor-background, #0b0f14);         /* chat canvas */
+  --bg2: var(--theme-sideBar-background, #121820);        /* side panels */
+  --surface: var(--theme-sideBar-background, #121820);    /* sunken cards */
+  --surface2: var(--theme-input-background, #1a212b);     /* raised: composer, inputs */
+  --menu-bg: var(--theme-editorWidget-background, #1a212b);  /* menus, dialogs */
+  --code-bg: var(--theme-textCodeBlock-background, #121820);
+  --code-inline-fg: var(--theme-textPreformat-foreground, #5fd4e6);
 
   /* Text: emphasis, body, secondary, tertiary (labels, placeholders),
      and the icons' own step between body and secondary. */
   --fg-strong: var(--theme-tab-activeForeground, #fff);
-  --fg: var(--theme-editor-foreground, #f0efec);
-  --dim: var(--theme-descriptionForeground, #9c9a92);
-  --faint: var(--theme-input-placeholderForeground, #898781);
-  --icon: var(--theme-icon-foreground, #c3c2b7);
+  --fg: var(--theme-editor-foreground, #e7edf3);
+  --dim: var(--theme-descriptionForeground, #93a1b0);
+  --faint: var(--theme-input-placeholderForeground, #8391a0);
+  --icon: var(--theme-icon-foreground, #b8c4d0);
   --accent: var(--theme-textLink-foreground, #4d9fff);
 
   /* Hairlines, and the neutral fills of a row or button under the
@@ -42,11 +51,10 @@
   --hover-strong: var(--theme-toolbar-hoverBackground, #ffffff1a);
   --selected: var(--theme-list-inactiveSelectionBackground, #ffffff26);
 
-  /* The primary button: a near-white (dark) or near-black (light)
-     fill. */
-  --primary-bg: var(--theme-button-background, #efefef);
-  --primary-fg: var(--theme-button-foreground, #0b0b0b);
-  --primary-hover-bg: var(--theme-button-hoverBackground, #d7d7d7);
+  /* The primary button: a solid fill of the accent blue. */
+  --primary-bg: var(--theme-button-background, #4d9fff);
+  --primary-fg: var(--theme-button-foreground, #0b0f14);
+  --primary-hover-bg: var(--theme-button-hoverBackground, #7ab8ff);
 
   /* Scrollbar thumb: the foreground at two strengths - resting, and
      under the pointer or while dragged - so the bar reads on any
@@ -106,9 +114,20 @@
   --space-8: 32px;
   --space-10: 40px;
 
+  /* The room between the window's lower edge and a drop-down: under
+     the names of the strip along the bottom of a phone's window
+     (#bottom-strip), and under every list or menu that main.js cuts
+     or moves to keep it inside the window (dropdownGap).  A step of
+     the spacing scale, or the bottom safe-area inset (the home
+     indicator of a phone) where that is more. */
+  --dropdown-gap: max(var(--space-4), env(safe-area-inset-bottom, 0px));
+
   /* The chat column runs the full width of its pane; the transcript
      and the composer keep the same clear strip on each side, so the
-     tool lines and the composer's box share one left edge. */
+     tool lines and the composer's box share one left edge.  In a pane
+     under 640px the remote page's composer stands half as far from
+     the sides, as the box people write to each other in does
+     (remote-codex.css, #input-area). */
   --col-pad: var(--space-4);
 
   /* Corner radii: small and consistent, as in Claude Code Desktop. */
@@ -130,7 +149,6 @@
     0 2px 8px color-mix(in srgb, var(--shadow-color) 50%, transparent);
   --shadow-md: 0 4px 24px color-mix(in srgb, var(--shadow-color) 60%, transparent);  /* pickers, cards */
   --shadow-lg: 0 12px 40px var(--shadow-color);   /* menus, dialogs, toasts */
-  --scrim: rgb(0 0 0 / 50%);          /* backdrop behind a panel */
   --scrim-strong: rgb(0 0 0 / 70%);   /* backdrop behind a blocking modal */
 
   /* Stacking layers, lowest first.  The order is load-bearing: a new
@@ -142,8 +160,7 @@
   --z-popup: 50;          /* composer autocomplete */
   --z-menu: 100;          /* composer menus */
   --z-docked: 150;        /* docked side panels (remote desktop) */
-  --z-scrim: 199;         /* backdrop directly under a drawer */
-  --z-drawer: 200;        /* drawers and slide-in panels */
+  --z-drawer: 200;        /* the cards of the phone layout */
   --z-expanded: 250;      /* a panel that fills the window, over the drawers */
   --z-expanded-top: 251;  /* what stays in reach over such a panel */
   --z-dialog: 300;        /* dialogs over a drawer */
@@ -163,6 +180,10 @@
      the S6 block). */
   --expand-btn-size: 32px;
   --expand-close-size: 40px;
+
+  /* How tall a row of tabs is at least where a finger scrolls it
+     sideways (a phone or tablet: remote-codex.css). */
+  --tab-touch-h: 44px;
 
   /* Motion.  Durations collapse to 0 under prefers-reduced-motion. */
   --dur-fast: 0.1s;
@@ -191,15 +212,16 @@
      as in Claude Code Desktop: a grey wash of the canvas. */
   --bubble-user-tint: color-mix(in srgb, var(--fg) 7%, transparent);
 
-  /* Claude's clay orange: the working indicator only (the spark that
-     turns while the agent runs), the one warm hue of the UI. */
-  --brand-clay: #d97757;
+  /* The brand cyan: the working indicator only (the ring that turns
+     while the agent runs).  One value for both themes, at least 3:1
+     on the dark canvas and close to it on the light one. */
+  --brand-cyan: #0e9fc0;
 
   /* Text that says "running" (the status timer, a running job's
-     badge): the clay mixed toward the text colour, which keeps it
+     badge): the cyan mixed toward the text colour, which keeps it
      readable at small sizes on both themes.  Theme-dependent:
      remote-codex.css re-derives it on body.remote-chat. */
-  --running-fg: color-mix(in srgb, var(--brand-clay) 70%, var(--fg));
+  --running-fg: color-mix(in srgb, var(--brand-cyan) 70%, var(--fg));
   --paper: #fff;   /* white surfaces: confirm buttons, HTML previews */
   --ink: #000;     /* the dark half of --attention-ring */
   --attention-ring: color-mix(in srgb, var(--ink) 15%, transparent);
@@ -323,6 +345,13 @@ body {
   color: var(--dim);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+
+  /* A long notice (the list of what the guests' sandbox cannot
+     prevent) scrolls inside the toast, which stays on the screen with
+     its title, its buttons and its "Do not show this again" box. */
+  max-height: min(40vh, 20rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* "Do not show this" under a notice that offers it: a small muted
@@ -396,23 +425,96 @@ body {
   outline: none;
 }
 
-/* Destructive choice of a confirm toast (confirmAction({danger: true})). */
-.kiss-notification-action-danger {
+/* A question asked in place (main.js askInline / askInlineText): its
+   words, an optional line of text (an .explorer-input) and its
+   buttons, a hairline box on the field surface in the flow of what it
+   asks about.  The notification area announces and never asks. */
+.inline-question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface2);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-lg);
+  color: var(--fg);
+  font-size: var(--fs-base);
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: default;
+  user-select: text;
+}
+
+.inline-question-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* A question's buttons are the secondary button, as a toast's are;
+   the one that destroys something is in the error colour. */
+.inline-question-btn {
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  font-size: var(--fs-md);
+  font-weight: 500;
+  padding: var(--space-1) var(--space-2-5);
+}
+
+.inline-question-btn:hover {
+  background: var(--hover);
+  border-color: var(--border-hover);
+}
+
+.inline-question-btn:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.inline-question-btn-danger {
   color: var(--error);
   border-color: color-mix(in srgb, var(--error) 45%, transparent);
 }
 
-.kiss-notification-action-danger:hover,
-.kiss-notification-action-danger:focus-visible {
+.inline-question-btn-danger:hover {
   background: color-mix(in srgb, var(--error) 12%, transparent);
   border-color: var(--error);
 }
 
-/* Text field of a prompt toast (promptText), aligned with the message
-   text; the field itself is an .explorer-input. */
-.kiss-notification-field {
-  padding: 0 var(--space-3) var(--space-2) calc(var(--space-10) + var(--space-0-5));
+/* In an Explorer row the question goes under the entry's name: the
+   row wraps and grows to hold it, and the name keeps the first line
+   to itself. */
+.explorer-row:has(> .inline-question) {
+  flex-wrap: wrap;
+  height: auto;
+  cursor: default;
 }
+
+.explorer-row:has(> .inline-question) > .explorer-name {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.explorer-row > .inline-question {
+  flex: 0 0 100%;
+  margin: var(--space-0-5) 0 var(--space-1);
+}
+
+/* Under a commit of the graph, under a file tab's Save bar (the view
+   is a column: the question keeps its height, the editor the rest)
+   and under the Save / Cancel row of a custom-model edit. */
+.scm-commit-wrap > .inline-question { margin: var(--space-1) 0; }
+
+#content-tab-area .content-tab-view > .inline-question {
+  flex: 0 0 auto;
+  margin: var(--space-2) var(--space-3);
+}
+
+.custom-model-actions + .inline-question { margin-bottom: var(--space-3); }
 
 .kiss-notification-action-icon {
   width: 14px;
@@ -441,32 +543,34 @@ body {
   .kiss-notification { animation: none; }
 }
 
-/* The machine the chat's tasks run on and their working directory:
-   two drop-downs styled as plain text at the top of the chat pane, set
-   like Claude Code Desktop's breadcrumb - the body colour at the
-   medium weight from the chat column's left edge, the separator and
-   the chevrons in the faintest text step (main.js lists this daemon's
-   machine, from configData.machine, and the reachable registered
-   machines); the strip takes no room until it has a name.  A remote
-   pick carries a status dot: green while the machine answers the
-   daemon's pings, red once it is reported down.  Stays enabled while
-   the chat runs (the pick is where the next task goes).  The same
-   hairline as the tab rows parts it from the transcript.
+/* The strip along the bottom of the window: the machine the chat's
+   tasks run on, their working directory and the chat's project, three
+   drop-downs styled as plain text and set like a breadcrumb - small
+   text in the body colour from the window's left edge, the separators
+   and the chevrons in the faintest text step (main.js lists this
+   daemon's machine, from configData.machine, and the registered
+   machines).  A remote pick carries a status dot: green while the
+   machine answers the daemon's pings, red once it is reported down.
+   Stays enabled while the chat runs (the pick is where the next task
+   goes).  A hairline parts it from what is over it, its ground is the
+   side panels', and it keeps clear of a home indicator and of the
+   round corners of a phone held sideways.
 
-   "machine > directory" is ONE line at every width, a phone's
-   included: a grid column for each name and one for the ">" between
-   them.  The two names share the row: one that fits in its half is
-   shown whole and leaves the rest of the row to the other, a longer
-   one ellipsizes. */
-#chat-header {
+   "machine > directory · project" is ONE line at every width, a
+   phone's included: a grid column for each name and one for each
+   separator.  The names share the row: one that fits in its share is
+   shown whole and leaves the rest of the row to the others, a longer
+   one ellipsizes, so the strip is never wider than the window. */
+#bottom-strip {
   flex-shrink: 0;
   display: grid;
   grid-template-columns: max-content minmax(0, max-content) max-content minmax(0, max-content) max-content minmax(0, max-content);
   align-items: center;
   justify-content: start;
-  width: 100%;
-  padding: var(--space-1-5) var(--col-pad);
-  border-bottom: 1px solid var(--border);
+  min-width: 0;
+  padding: 0 calc(var(--space-3) + env(safe-area-inset-right, 0px)) env(safe-area-inset-bottom, 0) calc(var(--space-3) + env(safe-area-inset-left, 0px));
+  border-top: 1px solid var(--border);
+  background: var(--surface);
   font-size: var(--fs-base);
   font-weight: 500;
   color: var(--fg);
@@ -474,7 +578,7 @@ body {
 }
 
 /* The app's icon (the baby face) before the machine's name. */
-#chat-header-icon {
+#bottom-strip-icon {
   grid-column: 1;
   width: 1.25em;
   height: 1.25em;
@@ -485,7 +589,7 @@ body {
 #chat-machine-wrap { grid-column: 2; }
 
 /* The ">" between the two names, the same gap on either side. */
-#chat-header-sep { grid-column: 3; margin: 0 var(--space-1-5); color: var(--faint); font-weight: 400; }
+#bottom-strip-sep { grid-column: 3; margin: 0 var(--space-1-5); color: var(--faint); font-weight: 400; }
 
 #chat-workdir-wrap { grid-column: 4; }
 
@@ -498,29 +602,50 @@ body {
 
 #chat-project-wrap[hidden] { display: none; }
 
-/* Each drop-down is a span holding a label that shows the selected
-   entry (main.js renderChatHeaderLabel), the down chevron that marks
-   it as a drop-down, and the native select laid over both,
-   transparent.  A native select is as wide as its longest option; the
-   label is as wide as the one name it shows, so the chevron follows
-   the name directly, and a click on either opens the native list. */
-.chat-header-select {
-  position: relative;
+/* Each drop-down is a span holding the button that shows the entry in
+   use (main.js renderStripLabel) and opens the list, the list itself
+   (media/searchSelect.js puts it after the button) and the select
+   that holds the entries, never shown.  The button is as wide as the
+   one name it shows, so its chevron follows the name directly; it is
+   as tall as the strip, a line of text and the room over and under
+   it, so a press anywhere on the strip's height opens the list. */
+.strip-select {
   display: flex;
-  align-items: center;
   min-width: 0;
 }
 
-.chat-header-select-label {
+.strip-select-btn {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: var(--space-1) 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+/* On a phone or tablet the names stand clear of the window's lower
+   edge: the strip keeps --dropdown-gap under its line (the safe-area
+   inset it keeps everywhere, or the gap where that is more).  Each
+   button reaches down through that room, so a press under a name
+   opens its list too. */
+body.remote-mobile #bottom-strip { padding-bottom: var(--dropdown-gap); }
+
+body.remote-mobile .strip-select-btn {
+  margin-bottom: calc(-1 * var(--dropdown-gap));
+  padding-bottom: calc(var(--space-1) + var(--dropdown-gap));
+}
+
+.strip-select-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-/* The chevron: the span's ::after, a bordered square turned 45deg.
-   Its transform paints it over the select, so it takes no pointer
-   events: a click on it opens the native list. */
-.chat-header-select::after {
+/* The chevron: the button's ::after, a bordered square turned 45deg. */
+.strip-select-btn::after {
   content: '';
   flex: none;
   width: 0.4em;
@@ -529,56 +654,37 @@ body {
   border-right: 1.5px solid var(--faint);
   border-bottom: 1.5px solid var(--faint);
   transform: translateY(-20%) rotate(45deg);
-  pointer-events: none;
 }
 
-/* Phone widths: a path too long for its room loses its beginning,
-   not its last folder: the right-to-left direction puts the ellipsis
-   on the left (the label shows the option's label, fenced by
-   left-to-right marks in renderChatWorkDir, so the leading "/" stays
-   in front). */
-@media (width < 900px) {
-  #chat-workdir-wrap > .chat-header-select-label { direction: rtl; }
-}
-
-/* The select covers its span and as much as the header's padding
-   above and below it: a strip one line tall opens the list over its
-   whole height, a finger's target on a phone. */
-#chat-machine,
-#chat-workdir,
-#chat-project {
-  position: absolute;
-  top: calc(-1 * var(--space-1-5));
-  left: 0;
-  width: 100%;
-  height: calc(100% + 2 * var(--space-1-5));
-  font: inherit;
-  opacity: 0;
-  cursor: pointer;
-  appearance: none;
-}
+/* A path too long for its room loses its beginning, not its last
+   folder, in the strip and in the list: the right-to-left direction
+   puts the ellipsis on the left (both show the option's label, fenced
+   by left-to-right marks in renderChatWorkDir, so the leading "/"
+   stays in front). */
+#chat-workdir-wrap .strip-select-label,
+#chat-workdir-wrap .search-select-item { direction: rtl; text-align: left; }
 
 /* A locked drop-down (the folder of a chat in a project, which runs
    in its project's default folder: main.js renderChatWorkDir) offers
    nothing to pick: no chevron, no hand. */
-.chat-header-select:has(> select:disabled)::after { display: none; }
+.strip-select-btn:disabled { cursor: default; }
 
-#chat-workdir:disabled { cursor: default; }
+.strip-select-btn:disabled::after { display: none; }
 
-/* The select's own focus ring is as transparent as the select: the
-   span wears the keyboard-focus ring in its place. */
-.chat-header-select:has(> select:focus-visible) {
+.strip-select-btn:focus-visible {
   outline: 1px solid var(--ring-focus);
-  outline-offset: 1px;
+  outline-offset: -1px;
 }
 
+/* @@singularity:drive-home-css@@ */
+
 /* A remote pick is led by a status dot: green, and red once the
-   daemon has reported the pick down. */
+   daemon has reported the pick down (main.js marks the select). */
 #chat-machine-wrap:has(> .remote) { color: var(--status-ok); }
 #chat-machine-wrap:has(> .remote.down) { color: var(--status-fail); }
-#chat-machine-wrap:has(> .remote) > .chat-header-select-label { color: var(--fg); }
+#chat-machine-wrap:has(> .remote) .strip-select-label { color: var(--fg); }
 
-#chat-machine-wrap:has(> .remote)::before {
+#chat-machine-wrap:has(> .remote) > .strip-select-btn::before {
   content: '';
   flex: none;
   width: 6px; height: 6px; margin-right: var(--space-1-5);
@@ -586,17 +692,72 @@ body {
   background: currentcolor;
 }
 
-#chat-machine option,
-#chat-workdir option,
-#chat-project option { color: var(--fg); background: var(--bg); font-weight: 400; }
-
 /* The machine drop-down (and its chevron) takes no room until a name
    is known (the directory one always offers at least "Choose ..."). */
-#chat-machine:empty,
 #chat-machine-wrap:has(> #chat-machine:empty) { display: none; }
 
 /* A stacked surface showing a content tab in place of the chat. */
-body.content-tab-open #chat-header { display: none; }
+body.content-tab-open #bottom-strip { display: none; }
+
+/* The list of a drop-down (media/searchSelect.js): a search box and,
+   under it, the entries.  A fixed box that the script puts over its
+   button, inside the window; its width is the same whatever it holds,
+   a phone's whole width but for a margin on either side.  It stands
+   over the docked panels and over a chat that fills the window. */
+.search-select {
+  position: fixed;
+  z-index: var(--z-context);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  box-sizing: border-box;
+  width: min(420px, calc(100vw - 2 * var(--space-2)));
+  padding: var(--space-1);
+  background: var(--menu-bg);
+  border: 1px solid var(--border-widget);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-lg);
+  color: var(--fg);
+  font-size: var(--fs-lg);
+  font-weight: 400;
+}
+
+.search-select[hidden] { display: none; }
+
+.search-select-search {
+  flex: none;
+  width: 100%;
+  background: var(--surface2);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-md);
+  color: var(--fg);
+  font: inherit;
+  padding: var(--space-1-5) calc(var(--space-2) - 1px);
+}
+
+.search-select-search:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.search-select-search::placeholder { color: var(--faint); }
+
+.search-select-list { flex: 1 1 auto; min-height: 0; overflow: hidden auto; }
+
+.search-select-item {
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-md);
+  color: var(--icon);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.search-select-item:hover,
+.search-select-item.marked { background: var(--selected); color: var(--fg-strong); }
+.search-select-item[aria-selected="true"] { color: var(--fg-strong); font-weight: 500; }
+
+.search-select-item[aria-disabled] { color: var(--faint); cursor: default; background: none; }
+
+.search-select-none { flex: none; padding: var(--space-1-5) var(--space-2); color: var(--faint); }
+
+.search-select-none[hidden] { display: none; }
 
 /* The tab rows (renderTabBar).  There is no row of chat tabs: the
    chat on screen is the one picked in the Chats panel.  #tab-bar, the
@@ -604,10 +765,12 @@ body.content-tab-open #chat-header { display: none; }
    appears when it has more than one tab; while a stacked surface
    shows a content tab it lists the open file, browser and terminal
    tabs instead, a single one included.  #content-tab-bar is the
-   content pane's own row in the desktop remote webapp's split layout
-   (remote-codex.css); hidden everywhere else, like the grips that
-   move that layout's panes (.pane-grip) and the handles that size
-   them (.pane-handle). */
+   content pane's own row: it lists those tabs in the desktop remote
+   webapp's split layout (remote-codex.css) and wherever the pane
+   fills the window, and its last item is the button that makes the
+   pane do so (the S6 block at the end).  The grips that move the
+   split layout's panes (.pane-grip) and the handles that size them
+   (.pane-handle) are hidden everywhere else. */
 #tab-bar,
 #content-tab-bar {
   display: flex;
@@ -617,7 +780,22 @@ body.content-tab-open #chat-header { display: none; }
   overflow: hidden;
 }
 
-#content-tab-bar { display: none; }
+/* Never too short for the pane's button, which takes none of the
+   row's height (the S6 block). */
+#content-tab-bar {
+  display: none;
+  min-height: calc(var(--expand-btn-size) + var(--space-1-5));
+}
+
+/* The content pane (#content-pane: that row and, under it, the area
+   of the tabs' views) has no box of its own: the two are items of
+   #app's column or of its grid, like the rows of the chat.  The pane
+   is on the page while a content tab is: beside the chat in the split
+   layout (body.content-pane-open), in the chat's place on a stacked
+   surface (body.content-tab-open). */
+#content-pane { display: contents; }
+
+body:not(.content-pane-open, .content-tab-open) #content-pane { display: none; }
 
 .pane-grip,
 .pane-handle { display: none; }
@@ -1007,6 +1185,8 @@ a.sign-in-card-url { color: var(--accent); text-decoration: underline; }
 
 /* @@singularity:allowed-users-css@@ */
 
+/* @@singularity:user-key-css@@ */
+
 /* The logo of a sign-in provider in its button: a symbol of chat.html
    #brand-logos, in the brand's own colours on either theme.  The
    sprite itself takes no room in the page. */
@@ -1109,8 +1289,8 @@ a.sign-in-card-url { color: var(--accent); text-decoration: underline; }
   --status-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 3.5l9 9M12.5 3.5l-9 9' fill='none' stroke='black' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E");
 }
 
-/* A running tab's ring is Claude's clay, the working colour. */
-.chat-tab-spinner { color: var(--brand-clay); }
+/* A running tab's ring is the brand cyan, the working colour. */
+.chat-tab-spinner { color: var(--brand-cyan); }
 .chat-tab-ok { color: var(--status-ok); }
 .chat-tab-fail { color: var(--status-fail); }
 
@@ -1214,7 +1394,9 @@ body.remote-chat #tab-bar .chat-tab.subagent-tab.active {
 /* The task's own text opens every task of the thread, and a message
    the user typed into the running task (.user-msg) is the user's
    words too.  Both are Claude Code Desktop's user bubble: a neutral
-   wash with no outline and one 10px corner all round, as wide as its
+   wash under a subtle hairline (the panel border colour, a faint line
+   that sets the bubble off the canvas in both themes) and one 10px
+   corner all round, as wide as its
    text (at most 85% of the chat column) and set against the column's
    right edge.  The rest of the transcript runs from the column's left
    edge (see .ev below), so the thread reads as a conversation: the
@@ -1223,6 +1405,8 @@ body.remote-chat #tab-bar .chat-tab.subagent-tab.active {
 .ev.task-panel, .ev.user-msg {
   width: fit-content; min-width: 120px; max-width: 85%;
   margin: var(--space-4) 0 var(--space-3) auto;
+  border: 1px solid;
+  border-color: var(--border);
   border-radius: var(--radius-xl);
   background: var(--bubble-user-tint);
   overflow: hidden;
@@ -1333,10 +1517,10 @@ body.remote-chat #tab-bar .chat-tab.subagent-tab.active {
   border-color: var(--error);
 }
 
-/* The task's info rows on a saved page: the Task Info panel's rows
+/* The task's info rows on a saved page: the Task Info line's rows
    (Tokens, Cost, Steps, Time, Machine, Workdir, Max budget, Date,
-   Base model, Chat id, Task id, Parent task, Agent), one per line,
-   labelled like the panel's. */
+   Model, Chat id, Task id, Parent task, Agent), one per line,
+   labelled like the line's. */
 .task-panel-info {
   margin: 0 var(--space-3) var(--space-2);
   padding-top: var(--space-1-5);
@@ -1386,6 +1570,14 @@ body.remote-chat.remote-desktop #output {
   min-height: 100%;
 }
 
+/* At its head stands the Task Info line of a chat with no task yet
+   (syncTaskInfo in main.js), set as a line of a transcript is: over
+   the page's width, its text from the left.  The logo and the
+   greeting keep the middle of the room under it: the room left over
+   is halved between the line's bottom margin and the tagline's. */
+#welcome > .task-info { align-self: stretch; margin-bottom: auto; text-align: start; }
+#welcome > .task-info ~ p { margin-bottom: auto; }
+
 /* The logo is transparent art in two colourings: navy wordmark for
    the light theme, light wordmark for the dark one.  Both are in the
    page; the theme toggle (body.remote-chat.light-theme) shows exactly
@@ -1393,8 +1585,9 @@ body.remote-chat.remote-desktop #output {
    pane where it has not (a phone), and smaller in a short window, so
    that the greeting under it stays in sight: its height (840 x 657
    art, so width / 1.28) is at most the window's height less the
-   330px the input box, the greeting and the paddings take. */
-.welcome-logo { display: block; width: min(560px, 100%, calc((100vh - 330px) * 1.28)); height: auto; margin-bottom: 18px; }
+   368px the input box, the greeting, the folded Task Info line, the
+   paddings and the strip along the window's bottom take. */
+.welcome-logo { display: block; width: min(560px, 100%, calc((100vh - 368px) * 1.28)); height: auto; margin-bottom: 18px; }
 .welcome-logo-dark { display: none; }
 
 body.remote-chat:not(.light-theme) .welcome-logo-light { display: none; }
@@ -1407,14 +1600,16 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
    greeting does not jump when the machine's arrive. */
 #welcome.logos-pending .welcome-logo { visibility: hidden; }
 
-#welcome h2 { font-size: var(--fs-2xl); font-weight: 600; color: var(--fg); margin-bottom: var(--space-1); }
-#welcome p { font-size: var(--fs-base); color: var(--dim); margin-bottom: var(--space-3); }
+/* The greeting: the page's own heading and tagline, not what the
+   Task Info line at its head holds. */
+#welcome > h2 { font-size: var(--fs-2xl); font-weight: 600; color: var(--fg); margin-bottom: var(--space-1); }
+#welcome > p { font-size: var(--fs-base); color: var(--dim); margin-bottom: var(--space-3); }
 
 #remote-url,
 #tunnel-machine-url { width: 100%; margin-bottom: var(--space-2-5); }
 
-/* "Settings of <machine>": the settings sheet is for the chat
-   header's remote machine (see renderSettingsMachine in main.js). */
+/* "Settings of <machine>": the settings sheet is for the bottom
+   strip's remote machine (see renderSettingsMachine in main.js). */
 .settings-machine {
   width: 100%; margin-bottom: var(--space-2-5);
   font-size: var(--fs-base); font-weight: 600; color: var(--green);
@@ -1500,12 +1695,13 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
    the panel's ::before, a rounded wash that starts below the header,
    so the line itself does not move when the panel opens.  `isolation`
    keeps the wash behind the panel's own content only.  The Trajectory
-   panel, the prompts, the /ask answer and compact mode's Timeline line
-   share the line and the card.
+   panel, the prompts, the /ask answer and the lines of the chat
+   (.chat-line: Task Info, Timeline, Artifacts) share the line and the
+   card.
    --panel-h-row is the header's one-line height; --panel-h names the
    open panel's header as the anchor of its own card (the scope keeps
    a panel nested in the card out of it). */
-.tc, .trajectory, .system-prompt, .prompt, .ask-answer, .compact-timeline {
+.tc, .trajectory, .system-prompt, .prompt, .ask-answer, .chat-line {
   --panel-h-row: calc(1.5 * var(--fs-base) + 2 * var(--space-0-5));
 
   position: relative;
@@ -1515,14 +1711,14 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 }
 
 .tc:not(.collapsed), .trajectory:not(.collapsed), .system-prompt:not(.collapsed),
-.prompt:not(.collapsed), .ask-answer:not(.collapsed), .compact-timeline:not(.collapsed) {
+.prompt:not(.collapsed), .ask-answer:not(.collapsed), .chat-line:not(.collapsed) {
   margin: var(--space-1) 0 var(--space-2-5);
   padding-bottom: var(--space-1);
 }
 
 .tc:not(.collapsed)::before, .trajectory:not(.collapsed)::before,
 .system-prompt:not(.collapsed)::before, .prompt:not(.collapsed)::before,
-.ask-answer:not(.collapsed)::before, .compact-timeline:not(.collapsed)::before {
+.ask-answer:not(.collapsed)::before, .chat-line:not(.collapsed)::before {
   content: '';
   position: absolute; z-index: var(--z-behind);
   inset: calc(var(--panel-h-row) + var(--space-1)) 0 0;
@@ -1537,7 +1733,7 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 @supports (anchor-scope: --panel-h) {
   .tc:not(.collapsed)::before, .trajectory:not(.collapsed)::before,
   .system-prompt:not(.collapsed)::before, .prompt:not(.collapsed)::before,
-  .ask-answer:not(.collapsed)::before, .compact-timeline:not(.collapsed)::before {
+  .ask-answer:not(.collapsed)::before, .chat-line:not(.collapsed)::before {
     top: calc(anchor(--panel-h bottom, var(--panel-h-row)) + var(--space-1));
   }
 }
@@ -1576,7 +1772,7 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 .tc:not(.collapsed) > .tc-h, .trajectory:not(.collapsed) > .trajectory-h,
 .system-prompt:not(.collapsed) > .system-prompt-h, .prompt:not(.collapsed) > .prompt-h,
 .ask-answer:not(.collapsed) > .ask-answer-h,
-.compact-timeline:not(.collapsed) > .tc-h { margin-bottom: var(--space-1); anchor-name: --panel-h; }
+.chat-line:not(.collapsed) > .tc-h { margin-bottom: var(--space-1); anchor-name: --panel-h; }
 
 /* The user's bubble: its label ("Task", "Message") is the same line a
    step smaller, inset like the bubble's text. */
@@ -1630,6 +1826,12 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
   margin-left: calc(2 * var(--space-3) + 1px); margin-right: var(--space-3);
 }
 
+/* A gone panel (mkGonePanel in main.js) keeps the place of an event
+   whose content left the page for the daemon: it is empty and never
+   shown, with the mode or without it, in the open or in a finished
+   task's Trajectory panel. */
+.ev[data-gone] { display: none !important; }
+
 /* A panel that holds no event of its own is its header alone when
    opened, with no card around an empty body. */
 #output.compact-mode > .compact-trajectory:has(> .trajectory-sub:empty)::before { content: none; }
@@ -1657,7 +1859,7 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 }
 
 /* The answer to the reader's last `/ask` (.compact-answer) reads
-   whole between the Timeline line and the Live card, wherever it
+   whole between the lines of the chat and the Live card, wherever it
    stands among the events: while there is one, the transcript is a
    column whose parts keep their size, with the answer and the card
    last.  The margins of a column's parts do not collapse as a
@@ -1668,22 +1870,56 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 #output.compact-mode > .compact-answer { order: 1; margin-bottom: var(--space-0-5); }
 #output.compact-mode > .compact-live { order: 2; }
 
-/* The Timeline line (mkCompactTimeline in main.js) stands after the
-   line of the current event: a tool call's line that opens to the
+/* A line of the chat (mkChatLine in main.js): a tool call's line
+   that opens to a body in the card, folded until its reader opens
+   it.  The Task Info line of a task opens to the task's progress and
+   the list of its figures and settings; the Timeline line and the
+   Artifacts line stand after it: in the view of a running task,
+   before the Live card, and after a task that is over. */
+.chat-line > .tc-h { cursor: pointer; user-select: none; }
+
+.chat-line-b { padding: var(--space-1) var(--space-3) var(--space-1-5); }
+.chat-line.collapsed > .chat-line-b { display: none; }
+.chat-line-b > .lazy-note { margin: 0; }
+
+/* The Artifacts line (syncCompactArtifacts in main.js) opens to the
+   pictures the task's tool calls made, oldest first, one under the
+   other: each a copy of the transcript's picture (.tr-img, capped in
+   height until clicked) over the line that says what made it. */
+.compact-artifacts-b { display: flex; flex-direction: column; gap: var(--space-3); }
+
+.compact-artifact {
+  display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-1);
+  min-width: 0; max-width: 100%; margin: 0;
+}
+
+.compact-artifact-cap {
+  color: var(--dim); font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+/* While the daemon still holds the pictures (a task that was over
+   when its chat was opened), the open line says so in their place,
+   as the note of a panel does (.lazy-note): the text is the body's
+   data-note, for the body's children are the pictures alone. */
+.compact-artifacts-b[data-note]::before {
+  content: attr(data-note);
+  color: var(--dim); font-size: var(--fs-sm);
+}
+
+/* The Timeline line (mkCompactTimeline in main.js) opens to the
    chart of the task's sub-agents, or to a note where there is none.
    The chart is 1000 px wide as drawn: it takes the width of the card,
    up to its own, and no less than its text needs to stay readable; a
    narrower card scrolls it sideways. */
-.compact-timeline > .tc-h { cursor: pointer; user-select: none; }
-
-.compact-timeline-b { padding: var(--space-1) var(--space-3) var(--space-1-5); overflow-x: auto; }
-.compact-timeline.collapsed > .compact-timeline-b { display: none; }
-.compact-timeline-b > .lazy-note { margin: 0; }
+.compact-timeline-b { overflow-x: auto; }
 
 .compact-timeline-img {
   display: block; width: 100%; min-width: 640px; max-width: 1000px; height: auto;
   border-radius: var(--radius-md);
 }
+
+/* @@singularity:discovery-graph-css@@ */
 
 /* An event with no header to fold to (a note, a warning, an error, a
    line of output, the result of a commit) is one line while it is a
@@ -1749,8 +1985,8 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 
 /* The refresh button, at the right of the head: Task Info's ghost
    icon button (.meta-section-refresh, sized by --meta-hdr-row, which
-   the task-info panel alone defines), which turns while the report
-   is written anew. */
+   is set here: the card stands outside the side panel that defines
+   it), which turns while the report is written anew. */
 .compact-live-refresh {
   --meta-hdr-row: 20px;
 
@@ -1957,7 +2193,7 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
   padding: var(--space-1) 0; color: var(--dim);
   font-size: var(--fs-base);
 }
-.launch-phase > .status-spinner { color: var(--brand-clay); }
+.launch-phase > .status-spinner { color: var(--brand-cyan); }
 
 .tr .rl { font-size: var(--fs-md); font-weight: 500; font-family: var(--font-ui); margin-bottom: var(--space-1); }
 .tr .rl.fail { color: var(--red); }
@@ -2138,9 +2374,9 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
 .llm-panel.collapsed { margin: var(--space-0-5) 0; }
 
 /* The composer's wait spinner: the shared ring (see .status-spinner)
-   in Claude's clay, the working colour, faded in while a task runs. */
+   in the brand cyan, the working colour, faded in while a task runs. */
 #wait-spinner {
-  color: var(--brand-clay);
+  color: var(--brand-cyan);
   transition: opacity var(--dur-slow); opacity: 0;
 }
 
@@ -2205,7 +2441,7 @@ body.remote-chat:not(.light-theme) .welcome-logo-dark { display: block; }
   display: none; position: absolute; inset: 0; z-index: var(--z-float);
   pointer-events: none; align-items: center; justify-content: flex-start;
   font-family: inherit; font-size: calc(var(--fs-base) * 1.8);
-  font-weight: 600; color: var(--brand-clay);
+  font-weight: 600; color: var(--brand-cyan);
   padding: var(--space-0-5) var(--space-4) var(--space-0-5) var(--space-0-5);
   animation: kiss-listening-blink 1s step-start infinite;
 }
@@ -2268,6 +2504,15 @@ body.remote-mobile #input-drawer-btn::after { content: ''; position: absolute; i
 #input-area.drawer-folded #input-footer > :not(#footer-tools),
 #input-area.drawer-folded #footer-tools > :not(#input-drawer-btn) { display: none !important; }
 
+/* On a phone (a touch device in a window narrower than the desktop
+   page's) either fold leaves the button alone, floating over the
+   transcript's lower right corner (remote-codex.css): the transcript
+   ends that button (36px) and the gap on either side of it further
+   up, so that its last lines are read clear of it. */
+body.remote-chat.remote-mobile:not(.remote-desktop) #app > #output:has(~ #input-area.drawer-collapsed) {
+  padding-bottom: calc(36px + 2 * var(--space-2));
+}
+
 /* A tab showing a file or another non-chat view keeps the
    composer's BUTTON ROW: New chat, the mic and ... (more actions)
    stay reachable whatever the tab shows (a mic that is on can always
@@ -2320,6 +2565,60 @@ body.remote-chat #input-container.drag-over:focus-within {
   background: var(--hover);
 }
 
+/* While something the chat takes is dragged over the window
+   (media/dragDrop.js), the composer says where it goes: its frame
+   turns to the accent, dashed, and words in place of its text say
+   what a drop does (main.js, showDropHint).  The words let the
+   pointer through, so the drop lands on what is under them.  A drop
+   anywhere on the chat goes to the composer, which fills in while
+   the pointer is over the chat (drag-over, above). */
+body.remote-chat #input-container.drop-ready,
+body.remote-chat #input-container.drop-ready:focus-within {
+  border-color: var(--accent);
+  border-style: dashed;
+}
+
+.drop-hint {
+  display: none; position: absolute; inset: 0; z-index: var(--z-float);
+  pointer-events: none; align-items: center; justify-content: center;
+  color: var(--accent); font-size: var(--fs-md); font-weight: 600;
+}
+
+#input-container.drop-ready .drop-hint { display: flex; }
+
+/* The words stand in for the text, the placeholder and the ghost
+   suggestion, which would be drawn in the same place. */
+#input-container.drop-ready #task-input,
+#input-container.drop-ready #task-input::placeholder { color: transparent; }
+#input-container.drop-ready #ghost-overlay { visibility: hidden; }
+
+/* What a drag of several things shows under the pointer
+   (media/dragDrop.js): the browser takes its picture of this pill,
+   which is in the page for that moment alone, off screen. */
+.kiss-drag-label {
+  position: fixed; top: -1000px; left: -1000px;
+  padding: var(--space-1) var(--space-2-5);
+  border: 1px solid var(--accent); border-radius: var(--radius-lg);
+  background: var(--menu-bg); color: var(--fg-strong);
+  font-size: var(--fs-md); white-space: nowrap;
+}
+
+/* What a drag out of a preview shows at the pointer, which the page
+   moves itself (main.js, movePreviewDrag): the picture, small, or the
+   address of the link.  It takes no pointer: what is under it is
+   what the drag is over. */
+.kiss-drag-label.following {
+  top: 0; left: 0; z-index: var(--z-toast);
+  margin: var(--space-3) 0 0 var(--space-3);
+  max-width: 20rem; overflow: hidden; text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.kiss-drag-label.following img {
+  display: block; max-width: 6rem; max-height: 6rem;
+  border-radius: var(--radius-sm);
+}
+
 body.remote-chat.ask-answering #input-container,
 body.remote-chat.ask-answering #input-container:focus-within {
   border-color: color-mix(in srgb, var(--red) 60%, transparent);
@@ -2334,8 +2633,10 @@ body.remote-chat.ask-answering #input-container:focus-within {
 /* A long draft scrolls inside the box instead of pushing the
    composer off the window.  The ghost overlay shares the cap and the
    scrollbar gutter, so both wrap lines at the same width, and follows
-   the textarea's scrollTop (syncGhostScroll in main.js). */
+   the textarea's scrollTop (syncGhostScroll in main.js).  A block:
+   as a word of a line it would keep that line's descent under it. */
 #task-input {
+  display: block;
   width: 100%; background: transparent; border: none; color: var(--fg);
   font-size: var(--fs-base); line-height: 1.5;
   resize: none; outline: none;
@@ -2384,7 +2685,13 @@ body.ask-answering #input-autocomplete-btn { right: var(--space-6); }
 .kiss-ta-btn:hover,
 .search-clear-btn:hover { color: var(--fg); background: var(--hover-strong); }
 
-#input-actions { display: flex; gap: var(--space-2); align-items: center; flex-shrink: 0; }
+/* The model picker, the wait spinner, Send and Stop.  The group may
+   shrink below its natural width: in a chat pane narrower than the
+   model button's viewport-relative cap allows for (a split layout
+   with wide side panels) the model name truncates (#model-name), so
+   the spinner and Stop stay inside the composer instead of running
+   over the neighbouring panel.  The round buttons keep their size. */
+#input-actions { display: flex; gap: var(--space-2); align-items: center; min-width: 0; }
 
 #send-btn,
 #input-drawer-btn {
@@ -2544,7 +2851,7 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
 /* The "Default model" and "Default working directory" buttons of a
    settings form (the Settings sheet, a project's panel): one widget
    (wirePickField in main.js).  The button looks like the text boxes
-   of the form it is in, ends in the chevron of the chat header's
+   of the form it is in, ends in the chevron of the bottom strip's
    drop-downs and opens the picker's list under itself (#model-dropdown
    moves into the button's wrapper, .pick-field). */
 .pick-field-btn {
@@ -2756,6 +3063,10 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
 .kiss-ta-list.kiss-ta-above { top: auto; bottom: 100%; }
 .kiss-ta-list.kiss-ta-end { left: auto; right: 0; }
 
+/* The chats: a drawer that slides in from the left over the chat.  The
+   remote sheet (remote-codex.css) widens it into a card that fills
+   the screen on the phone layout (the cards: #card-cover below), and
+   makes it a pane of the desktop's grid. */
 #sidebar {
   position: fixed;
   left: 0;
@@ -2765,11 +3076,13 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
   transform: translateX(-100%);
 
   /* Hidden once the slide out ends, which takes the closed drawer's
-     controls out of the Tab order; opening shows it at once (.open). */
+     controls out of the Tab order; opening shows it at once (.open).
+     The shadow of the card's edge (remote-codex.css) lasts as long. */
   visibility: hidden;
   transition:
     transform var(--dur-slow) var(--ease),
-    visibility 0s linear var(--dur-slow);
+    visibility 0s linear var(--dur-slow),
+    box-shadow 0s linear var(--dur-slow);
   z-index: var(--z-drawer);
   padding: var(--space-4);
 
@@ -2790,11 +3103,10 @@ body.remote-chat #dictate-btn.active.dictate-hearing { color: var(--red); animat
    --meta-hdr-row is the height of a section header's icon buttons,
    and of the header row they sit in (see .meta-section-hdr below).
    --meta-pad-x is the panel's horizontal padding, for the children
-   that span it (the section bodies, .meta-section-body, and the
-   bottom strip, #meta-footer); every rule that changes the padding
-   resets it too.  --meta-bleed is how far a row's fill reaches out of
-   the panel's column on each side, and --meta-gutter the room a body
-   keeps for its scrollbar. */
+   that span it (the section bodies, .meta-section-body); every rule
+   that changes the padding resets it too.  --meta-bleed is how far a
+   row's fill reaches out of the panel's column on each side, and
+   --meta-gutter the room a body keeps for its scrollbar. */
 #meta-panel {
   --meta-hdr-row: 14px;
   --meta-pad-x: var(--space-4);
@@ -3083,9 +3395,10 @@ body.meta-section-resizing {
 
 /* A section header's action buttons (refresh, add), ghost icon
    buttons at the right of the toggle.  A refresh button turns, in the
-   working colour, while its data is being fetched; Task Info's, which
-   asks for the task's progress, is disabled meanwhile (a second press
-   cannot start a second task-update run). */
+   working colour, while its data is being fetched; the one of a
+   task's progress (in the Task Info line, in the Live card) is
+   disabled meanwhile (a second press cannot start a second
+   task-update run). */
 .meta-info-hdr { justify-content: space-between; }
 
 /* The Apps tab of the workspace section has nothing to reload: while
@@ -3137,7 +3450,7 @@ body.meta-section-resizing {
 .meta-section-refresh[hidden] { display: none; }
 
 .meta-section-refresh.spinning svg {
-  color: var(--brand-clay);
+  color: var(--brand-cyan);
   animation: status-spin 1s linear infinite;
 }
 
@@ -3212,7 +3525,8 @@ body.meta-section-resizing {
 .meta-info-pending { color: var(--faint); }
 
 /* The task's progress (its status line, the time left, the report) is
-   the first thing in the Task Info body, over the list of the task's
+   the first thing in the body of the Task Info line of the tab's own
+   task (#task-info in chat.html), over the list of the task's
    properties; main.js gives it `visible` while the running task has
    an update to show.  A hairline parts it from the list, as a
    separator parts two sections: a report may end in a list of its
@@ -3221,9 +3535,8 @@ body.meta-section-resizing {
 
 /* In compact mode (the body's class, renderCompactSetting in main.js)
    the task's progress is told by the Live card in the transcript: the
-   Task Info panel leaves it out, and its refresh button with it. */
-body.compact-mode-on #meta-info,
-body.compact-mode-on #meta-info-refresh { display: none; }
+   Task Info line leaves it out, and its refresh button with it. */
+body.compact-mode-on #meta-info { display: none; }
 
 #meta-info {
   margin-bottom: var(--space-2);
@@ -3231,13 +3544,45 @@ body.compact-mode-on #meta-info-refresh { display: none; }
   border-bottom: 1px solid var(--border-soft);
 }
 
+/* The button that asks for the progress anew stands at the block's
+   top right corner, beside the status line. */
+#meta-info-refresh {
+  --meta-hdr-row: 20px;
+
+  float: right;
+  margin-left: var(--space-2);
+}
+
 /* Its status line is the body's first line: it has no header right
    above it to tuck under. */
 #meta-info-status { margin-top: 0; }
 
+/* The report's text is set like the rows of the list under it
+   (.meta-item), and so like a chat's summary in the Chats sidebar. */
+#meta-info-content {
+  font-size: var(--fs-base);
+  line-height: 1.35;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+/* The report is Markdown (.md-body) set as the line's text, not as a
+   reply: a heading is a label over its part of the report, as a
+   sidebar's header (.sidebar-hdr) is over its list; bold text and a
+   table's header are the medium weight, and code is the label's
+   size. */
+#meta-info-content :is(h1, h2, h3, h4, h5, h6) {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  color: var(--faint);
+}
+
+#meta-info-content :is(strong, b, th) { font-weight: 500; }
+#meta-info-content code { font-size: var(--fs-md); }
+
 /* Schedule and Users rows (every surface).  A row is a name with an
-   optional badge, over a dim second line (a job's schedule and next
-   run; a user's row has none).
+   optional badge, over dim lines of its own (a job's last run, and
+   its details while it is unfolded; a user's row has none).
    The task-info panel is set like the Chats sidebar (.history-chat-header
    and .history-day-sep): a row's text has a chat summary's size, weight
    and line height, what is secondary to it (a second line, a badge, a
@@ -3288,18 +3633,77 @@ body.compact-mode-on #meta-info-refresh { display: none; }
 
 .sched-row.paused { opacity: 0.6; }
 
-/* The row buttons (edit, run, pause, copy, delete) sit right-justified
-   on the name line; they take the line's own gap, not the task panels'
-   margin.  The name stretches, so the first button starts the group at
-   the right edge. */
-.sched-row .sidebar-item-copy,
-.sched-row .sidebar-item-edit,
-.sched-row .sidebar-item-delete,
+/* A Schedule row (main.js scheduleRow).  Its name line ends in the
+   fold button and the "…" button of the row's menu (edit, run, pause,
+   copy, delete), both always in sight, as the fold button of a
+   Machines row.  While the row is unfolded the job's prompt or
+   command follows, verbatim (its line breaks kept, a long word
+   broken, a long text scrolling in a dozen lines), over its next run
+   and the time its last run ended.  The last line, folded or not,
+   says how the last run ended: a green tick or a red cross and the
+   outcome, then the link to the run's chat, a text button in the
+   accent colour that is underlined under the pointer and the keyboard
+   focus as a link is.  The link's padding makes it taller to press
+   than its text; its margins take that height back from the line. */
+.sidebar-panel-list .sidebar-item-more { opacity: 1; color: var(--faint); }
+
+.sidebar-panel-list .sidebar-item-more:hover { color: var(--fg); }
+
+.sched-details {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sched-details[hidden] { display: none; }
+
+.sched-what {
+  max-height: calc(12 * 1.35em);
+  overflow: hidden auto;
+  font-size: var(--fs-md);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sched-last {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-1-5);
+}
+
+.sched-last-mark { color: var(--status-ok); }
+
+.sched-last-mark.status-cross { color: var(--status-fail); }
+
+.sched-last-chat {
+  margin: calc(-1 * var(--space-1)) 0;
+  padding: var(--space-1) 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.sched-last-chat:hover,
+.sched-last-chat:focus-visible { text-decoration: underline; }
+
+.sched-last-chat:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* The row buttons of the Skills panes (delete, add) sit
+   right-justified on the name line; they take the line's own gap, not
+   the task panels' margin.  The name stretches, so the first button
+   starts the group at the right edge. */
 .skill-row .sidebar-item-delete,
 .skill-found-row .sidebar-item-edit { margin-left: 0; }
 
-/* A disabled row button (a running job's Run, the + of a skill being
-   checked) is dimmed and keeps its
+/* A disabled row button (a running job's Run in the row's menu, the +
+   of a skill being checked) is dimmed and keeps its
    resting look under the pointer. */
 .sched-row .sidebar-item-edit:disabled,
 .skill-found-row .sidebar-item-edit:disabled {
@@ -3322,6 +3726,23 @@ body.compact-mode-on #meta-info-refresh { display: none; }
   padding-inline: 0;
   overflow: visible;
 }
+
+/* The line that says why there is no task to show (the reply's
+   error, else that none is suggested yet) stands in the cards'
+   place: it has their column between the step buttons, which are
+   away then and keep their room, and the empty list has none. */
+#meta-recommendations-status,
+#meta-recommendations-empty {
+  flex: 1 1 0px;
+  min-width: 0;
+  margin: 0 0 var(--space-1-5);
+}
+
+/* The line that there is none yet shows whole in a narrow panel too:
+   it has the command to tap. */
+#meta-recommendations-empty { max-height: none; }
+
+#meta-recommendations-list:empty { display: none; }
 
 /* A step button fills the padding beside the cards, as tall as they
    are.  With a single task there is nothing to step to (main.js
@@ -3432,12 +3853,13 @@ body.compact-mode-on #meta-info-refresh { display: none; }
   }
 }
 
-/* The Recommendations section is pinned to the bottom strip: main.js
+/* The Recommendations section is pinned to the panel's bottom: main.js
    (pinMetaSectionsToBottom) marks the separator over it, or its
    header when no section shows above it, and that element's auto top
-   margin takes the free height the strip's would, so the empty room
-   opens above the section.  The separator's own top margin becomes a
-   border as high, which stays when there is no free height left. */
+   margin takes the free height the strip's would (#meta-footer), so
+   the empty room opens above the section.  The separator's own top
+   margin becomes a border as high, which stays when there is no free
+   height left. */
 #meta-panel .meta-pin-start { margin-top: auto; }
 
 #meta-panel .meta-section-resizer.meta-pin-start {
@@ -3553,7 +3975,7 @@ body.compact-mode-on #meta-info-refresh { display: none; }
 }
 
 .sidebar-panel-badge.running {
-  background: color-mix(in srgb, var(--brand-clay) 12%, transparent);
+  background: color-mix(in srgb, var(--brand-cyan) 12%, transparent);
   color: var(--running-fg);
 }
 
@@ -3727,8 +4149,8 @@ button.app-tile-main { cursor: pointer; }
 /* An app a task is connecting: its tile in the working colour,
    pulsing while the task is under way. */
 .app-tile.connecting .app-logo {
-  border-color: var(--brand-clay);
-  background: color-mix(in srgb, var(--brand-clay) 12%, transparent);
+  border-color: var(--brand-cyan);
+  background: color-mix(in srgb, var(--brand-cyan) 12%, transparent);
   color: var(--running-fg);
   animation: blink-pending 1.5s ease-in-out infinite;
 }
@@ -3862,7 +4284,10 @@ button.app-tile-main { cursor: pointer; }
    button, inside the box at the right (where that field has its clear
    button, .search-clear-btn).  The row keeps its height over the
    scrolling body, which holds the picked tab's pane: what the search
-   found and, under the status line, the list of what is there. */
+   found and, under the status line, the list of what is there.  The
+   Connectors tab has the same row (#meta-apps-search): its box
+   narrows the grid of tiles as the text is typed, so it has that
+   clear button and no search button. */
 .skills-search {
   position: relative;
   margin-bottom: var(--space-1-5);
@@ -3918,11 +4343,12 @@ button.app-tile-main { cursor: pointer; }
    colour (as a turning refresh button does). */
 .skills-search-btn:disabled {
   cursor: default;
-  color: var(--brand-clay);
+  color: var(--brand-cyan);
 }
 
 /* The status line sits in the body here, over the list it counts;
-   it has no header right above it to tuck under. */
+   it has no header right above it to tuck under.  The Connectors
+   line, under its search row, has none either. */
 .meta-info-status.skills-status { margin-top: 0; }
 
 /* What the search found: a label line (what was searched for, or
@@ -4338,21 +4764,55 @@ a.sidebar-panel-name:focus-visible {
   white-space: nowrap;
 }
 
-/* The task-info list: a hidden row (the Parent task row of a
-   non-subagent task) stays hidden despite remote-codex.css's
-   `display: list-item`, and a label ("Chat id:") never wraps — the
-   long id value after it breaks instead (overflow-wrap: anywhere). */
+/* The list of a task's properties in the body of its Task Info line
+   in the chat (.chat-line-b, which holds the padding): under the
+   task's progress in the line of the tab's own task, alone in the
+   line of another task of the thread. */
+.meta-list {
+  list-style: disc outside;
+  margin-block: 0;
+  padding-left: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--space-2-5) / 2);
+}
+
+/* The rows are set like a chat's summary in the Chats sidebar
+   (.history-chat-header): its size and line height at the regular
+   weight, and its colour for the value; the label before it steps
+   back as a label of that sidebar does. */
+.meta-item {
+  display: list-item;
+  font-size: var(--fs-base);
+  line-height: 1.35;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.meta-item::marker { color: var(--faint); }
+
+/* A hidden row (the Parent task row of a non-subagent task) stays
+   hidden despite the row's `display: list-item`, and a label
+   ("Chat id:") never wraps — the long id value after it breaks
+   instead (overflow-wrap: anywhere). */
 .meta-item[hidden] { display: none !important; }
-.meta-item .meta-label { white-space: nowrap; }
+
+.meta-item .meta-label {
+  color: var(--faint);
+  margin-right: var(--space-1-5);
+  white-space: nowrap;
+}
 
 /* An id that inserts itself into the message box (main.js,
-   armMetaId): a text button, underlined under the pointer and the
-   keyboard focus as a link is. */
+   armMetaId): a text button in the accent colour, underlined under
+   the pointer and the keyboard focus as a link is. */
 .meta-item [data-insert-id],
 .meta-example-cmd {
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
+
+.meta-item [data-insert-id] { color: var(--accent); }
 
 .meta-item [data-insert-id]:hover,
 .meta-item [data-insert-id]:focus-visible,
@@ -4452,17 +4912,111 @@ a.sidebar-panel-name:focus-visible {
   }
 }
 
-/* The dimming backdrop behind the two drawers of a phone -- history
-   sidebar, task info: one rule, two ids.  The settings and the
-   promptlets open in the flow of the page and have none. */
-#sidebar-overlay,
-#meta-overlay {
-  position: fixed; inset: 0; background: var(--scrim);
-  z-index: var(--z-scrim); opacity: 0; pointer-events: none; transition: opacity var(--dur-slow) var(--ease);
+/* The Max budget row of the task-info list (main.js,
+   renderMetaBudget): its value is a text button, underlined under the
+   pointer and the keyboard focus as an id of the list is, and dimmed
+   while the daemon has not answered a change.  A press turns it into
+   a box of a chip's height for the amount, and a note under the two,
+   in the row while it says something, says why an amount was not
+   taken. */
+.meta-budget-value {
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
-#sidebar-overlay.open,
-#meta-overlay.open { opacity: 1; pointer-events: auto; }
+.meta-budget-value:hover,
+.meta-budget-value:focus-visible { text-decoration: underline; }
+
+.meta-budget-value[aria-busy="true"] {
+  opacity: 0.5;
+  text-decoration: none;
+  cursor: progress;
+}
+
+.meta-budget-box {
+  box-sizing: border-box;
+  width: 9ch;
+  max-width: 100%;
+  height: 20px;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  background: var(--surface2);
+  color: var(--fg);
+  font: inherit;
+  vertical-align: middle;
+}
+
+.meta-budget-value:focus-visible,
+.meta-budget-box:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.meta-budget-note {
+  display: block;
+  color: var(--error);
+}
+
+/* Under a finger the box is as tall as a chip is. */
+@media (hover: none) {
+  .meta-budget-box { height: 28px; }
+}
+
+/* The cards of the phone layout (main.js, "The cards follow the
+   finger"): the chats (#sidebar) and the task info (#meta-panel,
+   remote-codex.css) each fill the screen and slide over the chat.
+   The chat and the open file share one place in the page, so the
+   cover is the card for whichever of the two a swipe turns to.  It
+   wears that one's name, on one line at mid height by the edge that
+   comes in first, and comes in over the one on view from the right,
+   or from the left (.from-left), until it fills the screen (.turning);
+   then the page under it changes and the cover fades (.leaving).  It
+   takes no taps: what is under it is in reach at once. */
+#card-cover {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-drawer);
+  align-content: center;
+  padding: 0 var(--space-6);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  background: var(--bg);
+  box-shadow: var(--shadow-md);
+  color: var(--dim);
+  font-size: var(--fs-xl);
+  pointer-events: none;
+  visibility: hidden;
+  transform: translateX(100%);
+  transition:
+    transform var(--dur-slow) var(--ease),
+    visibility 0s linear var(--dur-slow);
+}
+
+#card-cover.from-left { text-align: right; transform: translateX(-100%); }
+#card-cover.turning { transform: none; visibility: visible; transition-delay: 0s; }
+
+#card-cover.leaving {
+  transform: none;
+  opacity: 0;
+  transition:
+    opacity var(--dur-slow) var(--ease),
+    visibility 0s linear var(--dur-slow);
+}
+
+/* A card that a finger holds stands where the finger has it (its
+   inline transform, main.js holdCard): in view, and without a slide. */
+:is(#sidebar, #meta-panel, #card-cover).card-dragged {
+  transition: none !important;
+  visibility: visible;
+  will-change: transform;
+}
 
 /* A remote machine's settings sheet (renderSettingsMachine in main.js):
    this daemon's URLs and its Update / Reset Server / Update Models
@@ -4474,8 +5028,8 @@ a.sidebar-panel-name:focus-visible {
 #settings-panel.for-machine #cfg-server-reset-btn,
 #settings-panel.for-machine #cfg-update-models-btn { display: none; }
 
-/* The settings panel: a row of the chat pane under the chat header,
-   in the flow of the page.  It pushes the transcript down and covers
+/* The settings panel: a row at the top of the chat pane, in the
+   flow of the page.  It pushes the transcript down and covers
    nothing (#app places the row: remote-codex.css), takes at most 60%
    of the window's height and gives room back when the window is
    short.  The panel itself does not scroll: its section does (below).
@@ -4752,74 +5306,53 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
   min-width: 0;
 }
 
-/* The strips at the bottom of the two side panels: the one under the
-   Chats list (chat.html #sidebar-footer: the user name at the left,
-   the appearance and text size buttons at the right) and its twin
-   under the task-info panel (#meta-footer: the two buttons that act
-   on the chat's machine and folder).  A strip is the last item of its
-   panel's column and does not grow, so it stays at the bottom while
-   the list above it scrolls; the task-info panel's is pushed there
-   when every section above it is folded.  It reaches the panel's
-   edges (a hairline across the panel, 8px under the buttons instead
-   of the panel's 16px) and clips for itself: a docked desktop panel
-   does not (remote-codex.css).  The name takes the width of its text,
-   so a short one shares the row with the buttons; a panel too narrow
-   for the name and the buttons side by side gives the buttons a row
-   of their own, and a narrower one wraps them. */
-#sidebar-footer { --strip-pad-x: var(--sidebar-pad-x); }
-#meta-footer { --strip-pad-x: var(--meta-pad-x); }
-
-#sidebar-footer,
+/* The strip at the bottom of the right sidebar (chat.html
+   #meta-footer: the button that reloads the app at its left end, the
+   appearance and text size buttons at its right end).  It is the
+   last item of the panel's column and does not grow, so it stays at
+   the bottom while the sections above it scroll; its auto top margin
+   keeps it there while every section above it is folded, unless a
+   pinned section holds that room (.meta-pin-start).  It reaches the
+   panel's edges (a hairline across the panel, 8px under the buttons
+   instead of the panel's 16px) and clips for itself. */
 #meta-footer {
   flex: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-1);
-  margin: auto calc(-1 * var(--strip-pad-x)) calc(-1 * var(--space-4));
-  padding: var(--space-2) var(--strip-pad-x) calc(var(--space-2) + env(safe-area-inset-bottom, 0px));
+  gap: var(--space-0-5);
+  margin: auto calc(-1 * var(--meta-pad-x)) calc(-1 * var(--space-4));
+  padding: var(--space-2) var(--meta-pad-x) calc(var(--space-2) + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--border-soft);
   overflow: hidden;
 }
 
-#sidebar-user {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--dim);
-  font-size: var(--fs-md);
-}
-
-/* A strip's buttons, at its right end. */
+/* The appearance buttons, up to the strip's right end.  With the
+   refresh button the six take 178px in one row: a panel at its own
+   width, a fifth of the window, has that room in a window of 1050px
+   or more.  A narrower panel (one dragged, or the one of a smaller
+   window) gives the five a row of their own, and a narrower one
+   still wraps them. */
 .strip-tools {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--space-0-5);
-  min-width: 0;
   margin-left: auto;
 }
 
-/* The task-info strip has no name before its buttons: they start at
-   its left edge, and a row they wrap onto starts there too. */
-#meta-tools {
-  justify-content: flex-start;
-  margin-left: 0;
-}
-
-/* One size for every button of both strips: a 32px square around an
-   18px icon (36px for a finger, remote-codex.css). */
+/* One size for every button of the strip: a 28px square around a
+   16px icon (36px for a finger, remote-codex.css), in the colour of
+   the app's icons.  Its colours change at once, with no fade. */
 .sidebar-tool-btn {
   flex: none; display: flex; align-items: center; justify-content: center;
-  width: 32px; height: 32px; padding: 0;
-  border: none; border-radius: var(--radius-md); color: var(--dim);
+  width: 28px; height: 28px; padding: 0;
+  border: none; border-radius: var(--radius-md); color: var(--icon);
   background: none;
-  cursor: pointer; transition: color var(--dur-base), background var(--dur-base);
+  cursor: pointer;
 }
 .sidebar-tool-btn[hidden] { display: none; }
-.sidebar-tool-btn svg { width: 18px; height: 18px; }
+.sidebar-tool-btn svg { width: 16px; height: 16px; }
 
 /* Under a pointer that hovers.  A finger does not: there the hover of
    a tap stays on the button until the next tap, and a button just
@@ -4841,12 +5374,12 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 }
 
 /* A font button at its limit. */
-.sidebar-tool-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.sidebar-tool-btn:disabled { opacity: 0.35; cursor: default; }
 
-/* A button whose request is running (a commit, a pull request): it
-   cannot be pressed again, and pulses instead of looking switched
-   off. */
-.sidebar-tool-btn.is-busy {
+/* A line of the "..." menu whose request is running (a commit, a pull
+   request): it cannot be pressed again, and pulses instead of looking
+   switched off. */
+.more-menu-item.is-busy:disabled {
   opacity: 1;
   color: var(--accent);
   cursor: progress;
@@ -4854,7 +5387,7 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .sidebar-tool-btn.is-busy { animation: none; }
+  .more-menu-item.is-busy:disabled { animation: none; }
 }
 
 /* The branch the working tree is on: right after the "Changes" label
@@ -4942,6 +5475,8 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
   white-space: nowrap;
 }
 
+/* @@singularity:baby-tv-frame-css@@ */
+
 /* Explorer tree: one .explorer-row per entry, indented by depth via
    the --depth custom property (VS Code's 8px per level plus the
    chevron column).  A folder row carries a chevron that rotates when
@@ -4990,6 +5525,27 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 
 .explorer-tree:focus-within .explorer-row.is-selected {
   background: var(--selected);
+}
+
+/* The folder that takes what is dragged over it or over a file it
+   lists (main.js, showDropPlace). */
+.explorer-row.drop-target {
+  background: var(--selected);
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
+}
+
+/* The terminal that takes the paths of what is dragged over it. */
+.terminal-view.drop-target {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+
+/* The tab that opens under a drag that rests on it. */
+.chat-tab.drop-target {
+  background: var(--selected);
+  outline: 1px dashed var(--accent);
+  outline-offset: -1px;
 }
 
 .explorer-chevron {
@@ -5355,12 +5911,16 @@ body.remote-chat .tricks-item.editing:hover { background: none; filter: none; }
 }
 
 /* Sidebar context menu (Explorer rows, commits, changed files): label
-   left, shortcut right, greyed disabled items. */
+   left, shortcut right, greyed disabled items.  One longer than the
+   window (a phone held sideways) scrolls, so its last items are
+   reached too. */
 .tree-ctx-menu {
   position: fixed;
   z-index: var(--z-context);
   min-width: 220px;
+  max-height: calc(100vh - var(--space-4));
   padding: var(--space-1);
+  overflow: hidden auto;
   background: var(--menu-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -5818,6 +6378,53 @@ a.content-binary-note:hover { text-decoration: underline; }
 /* A page that cannot be drawn shows the note on the page's paper. */
 .pdf-page .content-binary-note { color: var(--ink); }
 
+/* A video or a sound file's player, centred in its tab. */
+.content-media-holder {
+  align-items: center;
+  justify-content: center;
+}
+
+.content-media {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+/* A file whose content no tab shows: what it is, and its actions. */
+.content-file-info {
+  margin: var(--space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.content-file-info-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.content-file-info-meta,
+.content-file-info-note { color: var(--dim); }
+
+.content-file-info-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.content-file-info-btn {
+  font: inherit;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--accent);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.content-file-info-btn:hover { background: var(--primary-hover-bg); }
+
 .scm-commit-meta {
   flex: 0 0 auto;
   font-size: var(--fs-md);
@@ -5844,14 +6451,19 @@ a.content-binary-note:hover { text-decoration: underline; }
   margin-bottom: var(--space-2-5);
 }
 
-/* The refresh row, the first of the panel: the app's refresh button at
-   its right end.  The drawer's absolute #sidebar-close (right: 12px,
-   ~28px wide) sits in this row's top-right corner, so the row keeps
-   that strip free (sidebar padding 16px + 32px reaches past the x);
-   remote-codex.css drops the padding where the x is hidden. */
-.sidebar-refresh-row { flex: none; display: flex; justify-content: flex-end; margin-bottom: var(--space-1); padding-right: var(--space-8); }
+/* The first row of the panel: the button that makes the panel fill
+   the window (media/panelExpand.js) at its right end, and the gap
+   under that button.  A row without the button (a phone,
+   remote-codex.css) is empty and takes no room.  The drawer's
+   absolute #sidebar-close (right: 12px, ~28px wide) sits in this
+   row's top-right corner, so the row keeps that strip free (sidebar
+   padding 16px + 32px reaches past the x); remote-codex.css drops
+   the padding where the x is hidden. */
+.sidebar-expand-row { flex: none; display: flex; justify-content: flex-end; padding-right: var(--space-8); }
 
-/* The rows under the refresh row (and so under the drawer's x), as
+.sidebar-expand-row > .kiss-expand-btn { margin-bottom: var(--space-1); }
+
+/* The rows under that row (and so under the drawer's x), as
    at the top of Claude Code's sidebar: "+ New" opens a new chat,
    Projects the Projects page and Settings the settings sheet.  Each
    is set as a row of the list is (a chat's header): the icon, the
@@ -5873,20 +6485,6 @@ a.content-binary-note:hover { text-decoration: underline; }
 .sidebar-nav-row svg { flex: none; color: var(--dim); }
 
 .sidebar-nav-row + .history-search-row { margin-top: var(--space-2); }
-
-/* The 2px margin centres the icon over the wider Filter and group
-   button (#history-filter-btn) of the search row.  The focus ring is drawn
-   inside the box: the button's top edge is the top edge of its
-   section, which clips (.sidebar-section). */
-#chats-refresh-btn {
-  flex: none; display: flex; align-items: center; justify-content: center;
-  width: 24px; height: 24px; padding: 0; margin-right: var(--space-0-5);
-  background: none; border: none;
-  border-radius: var(--radius-md); color: var(--dim);
-  font-size: var(--fs-lg); cursor: pointer; transition: color var(--dur-base), background var(--dur-base);
-}
-#chats-refresh-btn:hover { color: var(--fg); background: var(--hover-strong); }
-#chats-refresh-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 
 #history-search,
 #tricks-search,
@@ -5977,8 +6575,10 @@ a.content-binary-note:hover { text-decoration: underline; }
 .fg-menu.placing { visibility: hidden; }
 
 /* A submenu is a card of its own beside the menu, not a part of the
-   menu's column; it is narrower, and a long list scrolls. */
-.fg-submenu { min-width: 180px; max-height: min(420px, calc(100vh - var(--space-4))); }
+   menu's column; it is narrower, and a long list scrolls.  Beside the
+   menu main.js moves it and does not cut it: it is no taller than the
+   window less the room over it and --dropdown-gap under it. */
+.fg-submenu { min-width: 180px; max-height: min(420px, calc(100vh - var(--space-2) - var(--dropdown-gap))); }
 
 .fg-row,
 .fg-option,
@@ -6051,7 +6651,7 @@ a.content-binary-note:hover { text-decoration: underline; }
 
 /* A status option leads with the glyph the rows of the list wear, in
    the colour they wear it; the ring does not turn in a menu. */
-.fg-option > .status-spinner { color: var(--brand-clay); animation: none; }
+.fg-option > .status-spinner { color: var(--brand-cyan); animation: none; }
 .fg-option > .status-cross { color: var(--status-fail); }
 .fg-option > .status-tick { color: var(--status-ok); }
 
@@ -6232,13 +6832,10 @@ a.content-binary-note:hover { text-decoration: underline; }
   flex-direction: column;
 }
 
-/* The chat panel's header, laid out like a task panel: ONE line with
-   the chat's title (ellipsized) and, at its right end, the fold button
-   and the "…" button whose menu holds the row's other actions
-   (.sidebar-item-actions).  A plain row on the list's own background
-   (a list of many chats must not become a stack of bands).  No
-   tooltip: the line is all there is.  Clicking the row opens the chat;
-   only the fold button folds the task panels under it.
+/* The chat header's first line holds the title, the fold button and
+   the "…" menu. The second line shows the latest task's time and
+   machine. Clicking the row opens the chat; only the fold button
+   folds the task panels under it.
    A five-column grid: the first column is the slot of the last
    task's status icon (the icon's 12px and the 6px to the title), then
    the title, the mark of a shared chat (no width without one), then
@@ -6359,7 +6956,7 @@ a.content-binary-note:hover { text-decoration: underline; }
   color: var(--dim);
 }
 
-.history-project-icon.status-spinner { display: inline-block; color: var(--brand-clay); }
+.history-project-icon.status-spinner { display: inline-block; color: var(--brand-cyan); }
 
 /* The project of the chat on screen: the selected row's fill, as the
    chat's header has it, whether its panel is folded (the chat's own
@@ -6377,7 +6974,7 @@ a.content-binary-note:hover { text-decoration: underline; }
 .history-project.history-active-running > .history-project-header,
 .history-chat-group.history-active-running > .history-chat-header,
 .running-item.history-active-running {
-  box-shadow: inset 2px 0 0 var(--brand-clay);
+  box-shadow: inset 2px 0 0 var(--brand-cyan);
 }
 
 /* A chat is dragged over the list (main.js onHistoryDragOver): the
@@ -6390,11 +6987,11 @@ a.content-binary-note:hover { text-decoration: underline; }
 }
 
 .history-project.history-drop-target > .history-project-header {
-  outline: 1px dashed var(--brand-clay);
+  outline: 1px dashed var(--brand-cyan);
   outline-offset: -1px;
 }
 
-.history-drop-bar.history-drop-target { border-color: var(--brand-clay); }
+.history-drop-bar.history-drop-target { border-color: var(--brand-cyan); }
 
 /* The bar under the list, there while a chat that is in a project is
    dragged: dropped on it, the chat leaves its project. */
@@ -6420,7 +7017,7 @@ a.content-binary-note:hover { text-decoration: underline; }
   padding: var(--space-1) var(--space-2-5);
   overflow: hidden;
   transform: translate(-50%, calc(-100% - var(--space-5)));
-  border: 1px solid var(--brand-clay);
+  border: 1px solid var(--brand-cyan);
   border-radius: var(--radius-lg);
   background: var(--menu-bg);
   box-shadow: var(--shadow-sm);
@@ -6499,14 +7096,24 @@ a.content-binary-note:hover { text-decoration: underline; }
   flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
+/* The subtitle starts under the title and can use the space below
+   the buttons as well. Long machine names stay on a single line. */
+.sidebar-item-sub {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--fs-sm); line-height: 1.3; color: var(--dim);
+}
+
+.history-chat-header > .sidebar-item-sub { grid-column: 2 / -1; grid-row: 2; }
+.running-item > .sidebar-item-sub { order: 1; flex: 0 0 100%; }
+
 /* Row status icons (.status-cross / .status-spinner / .status-tick
-   shapes): red cross for a failed task, clay spinner while it runs
+   shapes): red cross for a failed task, cyan spinner while it runs
    (the working colour), green tick once it finished successfully, and
    the tab strip's pulsing "?" (.chat-tab-attention) in the spinner's
    place while the task waits for the user's answer. */
 .sidebar-item-failed { color: var(--status-fail); margin-right: var(--space-2); }
 
-.sidebar-item-running { color: var(--brand-clay); margin-right: var(--space-2); }
+.sidebar-item-running { color: var(--brand-cyan); margin-right: var(--space-2); }
 
 .sidebar-item-completed { color: var(--status-ok); margin-right: var(--space-2); }
 
@@ -6516,17 +7123,12 @@ a.content-binary-note:hover { text-decoration: underline; }
   animation: running-pulse 1.5s ease-in-out infinite;
 }
 
-/* A task panel, as a chat panel's header: ONE line with the task's
-   text (ellipsized) and the "…" button whose menu holds the row's
-   actions; nothing hangs under it.  The
-   header's line height and the same padding above and below the line
-   make the row as tall as a header, with the text in the middle of
-   its fill.  The left padding is the slot of the status icon, which
-   hangs there out of the flow so every text starts on the same edge:
-   the icon's 5px from the row's edge, its 12px and the 6px to the
-   text, as in a chat header. */
+/* Like a chat header, a task has its title and controls above the
+   subtitle. The left padding reserves 5px, the status icon's 12px
+   and the same 6px gap as in the chat header. */
 .running-item {
   position: relative;
+  flex-wrap: wrap;
   align-items: center;
   margin-bottom: var(--space-0-5);
   padding: var(--space-1-5) 3px;
@@ -6567,8 +7169,12 @@ body.remote-chat .running-item.history-active-task:hover {
 }
 
 /* The task's text keeps to one line (.sidebar-item-text ellipsizes
-   it); the row's tooltip shows all of it. */
+   it); the row's tooltip shows all of it.  Its 1px base keeps the
+   full-width subtitle off the title's line where the row shows no
+   "…" button: with a zero base the two would fit on one line and
+   leave the title no width. */
 .running-item > .sidebar-item-text {
+  flex-basis: 1px;
   min-width: 0;
   font-weight: 400;
 }
@@ -6660,6 +7266,17 @@ body.remote-chat .running-item.history-active-task:hover {
   .sidebar-item-more { opacity: 1; }
 }
 
+/* The fold button of a row of a panel's list (a machine's in the
+   Machines pane, media/machinesPane.js): always in sight there, in
+   the colour of the Delete button next to it, and its chevron is
+   turned over while the button says that the row is unfolded
+   (aria-expanded). */
+.sidebar-panel-list .sidebar-item-collapse { opacity: 1; color: var(--faint); }
+
+.sidebar-panel-list .sidebar-item-collapse:hover { color: var(--fg); }
+
+.sidebar-panel-list .sidebar-item-collapse[aria-expanded="true"] svg { transform: rotate(180deg); }
+
 /* A row's menu (main.js makeSidebarRowMenu): the row's action strip,
    which its "…" button shows as a popover in the top layer, where
    neither the sidebar's clip nor its width reaches it.  As the "…"
@@ -6700,8 +7317,8 @@ body.remote-chat .running-item.history-active-task:hover {
 .sidebar-item-actions.placing { visibility: hidden; }
 
 /* A browser without popovers (one from before 2024) cannot open a
-   row's menu: there a row is its line of text and, a header, its fold
-   button. */
+   row's menu: there a row is its title, the smaller line under it
+   where it has one and, a header, its fold button. */
 @supports not selector(:popover-open) {
   .sidebar-item-more,
   .sidebar-item-actions { display: none; }
@@ -7169,9 +7786,11 @@ code { font-family: var(--font-mono); }
    while the task's own panel is out of view.  .sticky-task-anchor is a
    row of no height right before #output in #app's column (in the
    remote desktop grid it shares the transcript's cell, at its top);
-   the bubble hangs from it over the transcript, where main.js gives
-   it the panel's width and right edge.  It is the user's bubble
-   (.ev.task-panel) with its text cut to three lines (to one in a
+   the bubble hangs from it over the transcript, under the room the
+   transcript keeps for the chat view's button (--corner-room, the S6
+   block), where main.js gives it the panel's width and right edge.
+   It is the user's bubble
+   (.ev.task-panel, hairline included) with its text cut to three lines (to one in a
    short chat: .sticky-task-brief), and opaque, for the transcript
    scrolls under it: the bubble's wash over the chat's canvas.  The
    row comes before the transcript, whose panels float their copy
@@ -7180,8 +7799,10 @@ code { font-family: var(--font-mono); }
 body.remote-chat.remote-desktop .sticky-task-anchor { grid-area: chat; align-self: start; }
 
 .sticky-task {
-  position: absolute; top: 0; right: 0;
-  display: block; margin: 0; padding: 0; border: 0;
+  position: absolute; top: var(--corner-room, 0); right: 0;
+  display: block; margin: 0; padding: 0;
+  border: 1px solid;
+  border-color: var(--border);
   border-radius: var(--radius-xl);
   background: linear-gradient(var(--bubble-user-tint), var(--bubble-user-tint)), var(--bg);
   color: var(--fg); font: inherit; text-align: left; cursor: pointer;
@@ -7190,6 +7811,13 @@ body.remote-chat.remote-desktop .sticky-task-anchor { grid-area: chat; align-sel
 }
 .sticky-task[hidden] { display: none; }
 .sticky-task:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+/* The panel the prompt stands for (holdTaskPanel in main.js) leaves
+   through the room over the prompt: it neither shows there a second
+   time nor takes a press.  It is clipped away, not hidden: its text
+   stays in a selection of the chat, and the fade a new panel comes
+   in with (.ev) does not show it. */
+.ev.task-panel.task-held { clip-path: inset(100%); }
 
 .sticky-task-h {
   display: block;
@@ -7481,12 +8109,12 @@ body.remote-chat.remote-desktop .sticky-task-anchor { grid-area: chat; align-sel
   padding: var(--space-4);
 }
 
-/* The shared ring's shape (see .status-spinner) in Claude's clay, the
+/* The shared ring's shape (see .status-spinner) in the brand cyan, the
    working colour: a faint track with one bright leading arc. */
 .kiss-server-loading-spinner {
   width: 28px;
   height: 28px;
-  color: var(--brand-clay);
+  color: var(--brand-cyan);
   border: 2px solid color-mix(in srgb, currentcolor 25%, transparent);
   border-top-color: currentcolor;
   border-radius: var(--radius-round);
@@ -8179,7 +8807,7 @@ body.remote-mobile .project-pin-btn::after { content: ''; position: absolute; in
    flow of the page, next to the control that asked, with no backdrop. */
 
 /* The two hosts of what opens in the flow of the chat pane
-   (chat.html): #chat-panels under the chat header, #composer-panels
+   (chat.html): #chat-panels at the top of the pane, #composer-panels
    right above the composer.  Each is a row of #app (of its column
    here, of its grid on the desktop page: remote-codex.css) that
    stacks its open panels, is as tall as they are and shrinks them
@@ -8250,8 +8878,8 @@ body.auth-view-open #app { margin: 0 !important; padding: 0 !important; }
 
 :is(#chat-panels, #composer-panels) > #folder-picker > .folder-picker-list { margin-right: calc(var(--space-4) + var(--folder-picker-rest)); }
 
-/* Under the chat header a hairline parts it from the transcript, as
-   the one under the settings does. */
+/* At the top of the chat pane a hairline parts it from the
+   transcript, as the one under the settings does. */
 #chat-panels > #folder-picker { border-bottom: 1px solid var(--settings-border, var(--border)); }
 
 /* Right above the composer the hairline is over it, as over the
@@ -8288,9 +8916,11 @@ body.auth-view-open #app { margin: 0 !important; padding: 0 !important; }
 /* ==== S9-machines ==== */
 
 /* The Machines pane (media/machinesPane.js): the machines as rows of
-   a sidebar list (the name, a state badge, the address under them),
-   what a row asks in the row itself, the form that adds a machine and
-   the forms of the /machine command. */
+   a sidebar list (a line each: the name, a state badge, the fold
+   button and the Delete button; under it, once unfolded, the address,
+   the key, the load and the other buttons), what a row asks in the
+   row itself, the form that adds a machine and the forms of the
+   /machine command. */
 .machines-pane {
   display: flex;
   flex-direction: column;
@@ -8316,6 +8946,102 @@ body.auth-view-open #app { margin: 0 !important; padding: 0 !important; }
 .machines-row:focus { outline: none; }
 
 .machines-row.down .machines-state { color: var(--status-fail); }
+
+/* The fold button of a row is the Chats sidebar's, as a panel's list
+   shows it (.sidebar-panel-list .sidebar-item-collapse).  The line's
+   own gap sets the Delete button off. */
+.machines-row .sidebar-item-delete { margin-left: 0; }
+
+/* The fold buttons of the list stand in one column, and stay there:
+   a row that has no Delete button (this machine's), in a list where
+   another row has one, keeps that button's place free (its 11px icon
+   and the line's gap), and the Delete button of a row that asks is
+   off show in its place. */
+.machines-list:has(.sidebar-item-delete:not([hidden]))
+  .sidebar-item-collapse:not(:has(+ .sidebar-item-delete:not([hidden]))) {
+  margin-right: calc(11px + var(--space-1-5));
+}
+
+.machines-row:has(.machines-question:not([hidden])) .sidebar-item-delete { visibility: hidden; }
+
+/* A busy row's Delete button is dimmed and keeps its resting look
+   under the pointer. */
+.machines-row .sidebar-item-delete:disabled {
+  opacity: 0.4;
+  cursor: default;
+  color: var(--faint);
+  background: none;
+  box-shadow: none;
+}
+
+/* What a row unfolds under its line. */
+.machines-details,
+.machines-load,
+.machines-load-chart {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+
+/* A machine's load over the last minutes: a line each for its
+   processors, its memory and its busiest disk on a graph that is 100
+   percent high and ruled at its quarters; under it the latest figure
+   of each after a dash in its line's colour, and at the right end the
+   time the graph spans. */
+.machines-load { padding: var(--space-0-5) 0; }
+
+.machines-load [data-series="cpu"] { --series: var(--cyan); }
+
+.machines-load [data-series="memory"] { --series: var(--purple); }
+
+.machines-load [data-series="io"] { --series: var(--yellow); }
+
+.machines-load-graph {
+  display: block;
+  width: 100%;
+  height: var(--space-10);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface2);
+}
+
+/* The graph is stretched to its box: its lines keep their width. */
+.machines-load-graph path,
+.machines-load-graph polyline {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+}
+
+.machines-load-graph path { stroke: var(--border); stroke-width: 1px; }
+
+.machines-load-graph polyline {
+  stroke: var(--series);
+  stroke-width: 1.5px;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.machines-load-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-2);
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+  color: var(--dim);
+}
+
+.machines-load-legend [data-series]::before {
+  content: '';
+  display: inline-block;
+  width: var(--space-2);
+  height: var(--space-0-5);
+  margin-right: var(--space-1);
+  border-radius: var(--radius-xs);
+  vertical-align: middle;
+  background: var(--series);
+}
+
+.machines-load-span { margin-left: auto; }
 
 /* The name's edit box, in the name's place: the Chats search field's
    colours, the row's own text. */
@@ -8424,10 +9150,11 @@ body.auth-view-open #app { margin: 0 !important; padding: 0 !important; }
    the short header of a sub panel of the right sidebar it is one of
    the row's small icon buttons: see below.)  It shows arrows that
    part.  While its panel fills the window it is the close button of
-   that corner: a cross, bigger still (40px, 44px under a finger),
-   with a frame and a ground of its own.  Such a panel lies over the
-   drawers and the docked panels (--z-expanded) and under what opens
-   over the page: dialogs, context menus, tooltips, notifications. */
+   that corner: the arrows turned round, so that they meet, bigger
+   still (40px, 44px under a finger), with a frame and a ground of
+   its own.  Such a panel lies over the drawers and the docked panels
+   (--z-expanded) and under what opens over the page: dialogs,
+   context menus, tooltips, notifications. */
 body.remote-mobile {
   --expand-btn-size: 40px;
   --expand-close-size: 44px;
@@ -8513,23 +9240,14 @@ body.remote-mobile .meta-section-hdr > .kiss-expand-btn[aria-expanded="false"] {
 
 body.remote-mobile .meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]::after { inset-inline: -9px; }
 
-/* Two of the buttons lie against an edge that cuts what is drawn
+/* Three of the buttons lie against an edge that cuts what is drawn
    outside them: the one of the Chats panel against the panel's
    clipped top, the chat view's against the window's top in the docked
-   layout.  Their keyboard-focus ring is drawn inside the button, like
-   the one of the Chats panel's refresh button. */
-.sidebar-refresh-row > .kiss-expand-btn:focus-visible,
-#app > .kiss-expand-btn:focus-visible { outline-offset: -1px; }
-
-/* One row holds smaller buttons than this one and says nothing of how
-   its buttons stand to each other (the refresh button of the Chats
-   panel): with the button in it all are level, centred on one
-   line. */
-
-/* @@singularity:call-expand-row@@ */
-.sidebar-refresh-row:has(> .kiss-expand-btn) { align-items: center; }
-
-/* @@singularity:call-expand-note@@ */
+   layout, the content pane's in its tab row, which clips what leaves
+   it.  Their keyboard-focus ring is drawn inside the button. */
+.sidebar-expand-row > .kiss-expand-btn:focus-visible,
+#app > .kiss-expand-btn:focus-visible,
+#content-tab-bar > .kiss-expand-btn:focus-visible { outline-offset: -1px; }
 
 /* Over a corner the button has a frame and a ground of its own,
    whatever lies under it (a picture, the transcript), and so has the
@@ -8538,17 +9256,14 @@ body.remote-mobile .meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]::
    already (`:where` adds no specificity, so the panel's own rule
    stands). */
 .kiss-expand-btn.kiss-expand-corner,
-/* @@singularity:call-expand-frame@@ */
 .kiss-expand-btn[aria-expanded="true"] {
   border: 1px solid var(--border-input);
   background: var(--surface2);
 }
 
 .kiss-expand-btn.kiss-expand-corner:hover,
-/* @@singularity:call-expand-frame-hover@@ */
 .kiss-expand-btn[aria-expanded="true"]:hover { border-color: var(--border-hover); background: var(--surface2); }
 
-/* @@singularity:call-expand-corner@@ */
 .kiss-expand-btn.kiss-expand-corner {
   position: absolute;
   top: var(--space-2);
@@ -8556,7 +9271,6 @@ body.remote-mobile .meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]::
   z-index: var(--z-float);
 }
 
-/* @@singularity:call-expand-host@@ */
 :where(.kiss-expand-host) { position: relative; }
 
 /* The panel that fills the window stays where it is in the document:
@@ -8653,10 +9367,11 @@ body.remote-mobile .meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]::
 #sidebar.kiss-expanded { border-bottom-width: 0 !important; }
 
 /* The chat view has no element of its own: #app shows it alone while
-   it wears the class.  The tab rows, the side panels and the content
-   pane go; the row of the chat's machine, the transcript and the
-   composer stay and fill the window, and what opens in the flow of
-   the chat (the panels under the machine's row, the settings, the
+   it wears the class.  The side panels and the content pane go; the
+   chat's tab row (the chat and its sub-agents, while it has any), the
+   transcript, the composer and the strip along the bottom of the
+   window stay and fill the window, and what opens in
+   the flow of the chat (the panels at its top, the settings, the
    panels over the composer) keeps its row between them: the areas
    are the ones of the chat pane's column in the grid of panes
    (remote-codex.css; layoutPanes in main.js writes them), row for
@@ -8667,53 +9382,176 @@ body.remote-mobile .meta-section-hdr > .kiss-expand-btn[aria-expanded="false"]::
    are.)  #app keeps clear of a notch and of a home indicator by
    itself. */
 #app.kiss-expanded {
+  --corner-room: calc(var(--expand-close-size) + var(--space-1));
+
   border-width: 0 !important;
   background: var(--bg);
 }
 
-#app.kiss-expanded > :is(#tab-bar, #content-tab-bar, #tab-status-bar, .pane-grip, .pane-handle) { display: none !important; }
+#app.kiss-expanded > :is(#tab-status-bar, .pane-grip, .pane-handle) { display: none !important; }
 
-body.remote-desktop #app.kiss-expanded > :is(#sidebar, #meta-panel, #content-tab-area) { display: none !important; }
+body.remote-desktop #app.kiss-expanded > :is(#sidebar, #meta-panel, #content-pane) { display: none !important; }
 
 body.remote-chat.remote-desktop #app.kiss-expanded {
   grid-template-columns: minmax(0, 1fr) !important;
   grid-template-areas:
     '.'
-    'machine'
+    'strip'
     'panels'
     'settings'
-    'strip'
     'chat'
     'sheet'
-    'composer' !important;
+    'composer'
+    'bottom' !important;
 }
 
-/* The chat view's button lies over the right end of the row that
-   heads the chat (the machine's row), which is as tall as the button
-   and keeps its own content clear of it.  A file shown in the chat's
-   place has no chat to expand; the button of a chat that fills the
-   window stays, to close it. */
-#app > .kiss-expand-btn { top: 0; right: var(--space-3); }
+/* The chat view's button stands over the top right corner of the
+   transcript, which keeps that room at its start (--corner-room: its
+   top padding): at rest the button covers no text, and what scrolls
+   passes under it.  What the page puts or holds at the chat's top (a
+   task's panel, the sticky task prompt) rests under that room, not
+   under the button: the room is the transcript's scroll padding too,
+   which main.js reads (chatRestTop).  In the column
+   of a stacked surface the button is the item right before the
+   transcript (remote-codex.css orders it) and takes no room of its
+   own; in the grid of the desktop page it has the transcript's cell.
+   A file shown in the chat's place has no chat to expand; the button
+   of a chat that fills the window stays, to close it. */
+#app:not(.kiss-expanded) { --corner-room: calc(var(--expand-btn-size) + var(--space-1)); }
 
-#app > #chat-header { min-height: var(--expand-btn-size); padding-right: calc(var(--space-3) + var(--expand-btn-size) + var(--space-2)); }
-
-#app.kiss-expanded > #chat-header { min-height: var(--expand-close-size); padding-right: calc(var(--space-3) + var(--expand-close-size) + var(--space-2)); }
-
-body.content-tab-open #app:not(.kiss-expanded) > .kiss-expand-btn { display: none; }
-
-@media (width < 900px) {
-  body.remote-chat #app > .kiss-expand-btn { top: calc(var(--space-3) + env(safe-area-inset-top, 0px)); }
-}
-
-body.remote-chat.remote-desktop #app > .kiss-expand-btn {
+#app > .kiss-expand-btn {
   position: relative;
   top: auto;
   right: auto;
-  grid-area: machine;
-  align-self: center;
-  justify-self: end;
-  margin-right: var(--space-3);
+  align-self: flex-end;
+  margin: 0 var(--space-3) calc(-1 * var(--expand-btn-size)) 0;
 }
+
+#app > .kiss-expand-btn[aria-expanded="true"] { margin-bottom: calc(-1 * var(--expand-close-size)); }
+
+#app > #output { padding-top: var(--corner-room); scroll-padding-top: var(--corner-room); }
+
+body.content-tab-open #app:not(.kiss-expanded) > .kiss-expand-btn { display: none; }
+
+body.remote-chat.remote-desktop #app > .kiss-expand-btn {
+  grid-area: chat;
+  align-self: start;
+  justify-self: end;
+  margin-bottom: 0;
+}
+
+/* While the content pane is open the chat's column has a row beside
+   the pane's tab row (remote-codex.css): the button stands at the
+   end of that row, the chat's own tab row keeps clear of it, and the
+   transcript needs no room for it. */
+body.remote-chat.remote-desktop.content-pane-open #app:not(.kiss-expanded) { --corner-room: 0px; }
+
+body.remote-chat.remote-desktop.content-pane-open #app:not(.kiss-expanded) > .kiss-expand-btn { grid-area: strip; align-self: center; }
+
+body.remote-chat.remote-desktop.content-pane-open #app:not(.kiss-expanded) > #tab-bar { padding-right: calc(var(--space-3) + var(--expand-btn-size) + var(--space-2)); }
+
+body.remote-chat.remote-desktop.content-pane-open #app:not(.kiss-expanded) > #output { padding-top: var(--space-3); }
+
+/* A phone (a touch device in a window narrower than the desktop
+   page's) has no button over its chat, which fills the screen
+   already (remote-codex.css): its transcript needs no room for one
+   either. */
+body.remote-chat.remote-mobile:not(.remote-desktop) #app:not(.kiss-expanded) { --corner-room: 0px; }
+
+body.remote-chat.remote-mobile:not(.remote-desktop) #app:not(.kiss-expanded) > #output { padding-top: var(--space-3); }
+
+/* The content pane's button is the last item of the pane's tab row,
+   at the pane's top right.  None of the row's height is the button's
+   (its margins take its own height back): the row is as tall as its
+   tabs make it and never too short for the button (its `min-height`,
+   with the row's other rules above).  The close button of the pane
+   that fills the window keeps its height, and the row grows to hold
+   it.
+
+   That pane is a column of its own: the row, which lists every file,
+   browser and terminal tab meanwhile on every layout
+   (renderContentTabBar in main.js), over the area of the tab on
+   screen.  (Among the other panes it has no box: `display:
+   contents`, as a sub panel of the right sidebar.)  It is that
+   column only while it is on the page: when its last tab closes it
+   is gone (the rule next to `display: contents`, above), which
+   panelExpand.js takes for the end of its time over the window. */
+#content-tab-bar > .kiss-expand-btn { margin-left: var(--space-1); }
+
+#content-tab-bar > .kiss-expand-btn[aria-expanded="false"] { margin-block: calc(var(--expand-btn-size) / -2); }
+
+/* The pane's close button (chat.html) stands before that button, at
+   the pane's top right too and clear of it: an "x" as large as the
+   button that takes none of the row's height either.  A press closes
+   every tab of the pane, and the pane with them (main.js,
+   onContentPaneClose).  Its keyboard-focus ring is drawn inside it,
+   as the button's is: the row clips what leaves it. */
+.content-pane-close {
+  flex: 0 0 auto;
+  width: var(--expand-btn-size);
+  height: var(--expand-btn-size);
+  margin: calc(var(--expand-btn-size) / -2) 0 calc(var(--expand-btn-size) / -2) var(--space-1);
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--dim);
+  font-size: var(--fs-2xl);
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--dur-base), color var(--dur-base);
+}
+
+.content-pane-close:hover { background: var(--hover-strong); color: var(--fg); }
+
+.content-pane-close:focus-visible { outline-offset: -1px; }
+
+body:is(.content-pane-open, .content-tab-open) #content-pane.kiss-expanded {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+#content-pane.kiss-expanded > #content-tab-bar { display: flex; }
+
+/* A stacked surface lists the tabs of what it shows in the chat's
+   place in the strip (#tab-bar), not in the pane's row, which has
+   neither tabs nor a height then: it is the first item of the page's
+   column, and its button hangs from it over the end of the strip,
+   level with the strip's tabs: their middle is 17px under the top of
+   the strip (its 4px of padding and half a 26px tab).  None of the
+   strip's height is the button's either: the strip is as tall with a
+   file's tabs as with a chat's.  Under a finger the strip is taller
+   than the button and begins at the window's top edge, the page's
+   top padding over the row (remote-codex.css): the middle of its
+   tabs is (--tab-touch-h - --space-3) / 2 under the row, 16px.  The
+   pane's close button hangs there beside the button, and the strip
+   keeps its tabs clear of the two. */
+#content-tab-list:empty { display: none; }
+
+body.content-tab-open #content-pane:not(.kiss-expanded) > #content-tab-bar {
+  display: flex;
+  order: -2;
+  align-items: flex-start;
+  justify-content: flex-end;
+  height: 0;
+  min-height: 0;
+  padding: 0 var(--space-2-5);
+  border: 0;
+  overflow: visible;
+}
+
+body.content-tab-open #content-pane:not(.kiss-expanded) > #content-tab-bar > :is(.kiss-expand-btn, .content-pane-close) {
+  position: relative;
+  z-index: var(--z-float);
+  margin-block: calc(17px - var(--expand-btn-size) / 2) 0;
+}
+
+body.remote-mobile.content-tab-open #content-pane:not(.kiss-expanded) > #content-tab-bar > :is(.kiss-expand-btn, .content-pane-close) {
+  margin-block: calc((var(--tab-touch-h) - var(--space-3) - var(--expand-btn-size)) / 2) 0;
+}
+
+body.content-tab-open #app > #tab-bar { padding-right: calc(var(--space-2-5) + 2 * (var(--expand-btn-size) + var(--space-1))); }
 
 /* @@singularity:call-expand-css@@ */
 

@@ -1132,6 +1132,11 @@ def main(argv: list[str] | None = None) -> int:
             session.url_shown = True
             if session.opened_in == BROWSER_TAB:
                 print("Sign in and click Allow in the Browser tab that just opened.")
+            elif session.opened_in:
+                print(
+                    "The sign-in page has opened in your browser: sign in and click "
+                    f"Allow there. If no browser window appeared, open:\n{session.auth_url}"
+                )
             else:
                 print(f"Open this URL, sign in, and click Allow:\n{session.auth_url}")
     answer = _session_answer(session)

@@ -19,6 +19,9 @@ them with ``save_recommendations`` in :func:`recommendations_file`
 ``/recommendations now`` keeps the file fresh.  The three listings tell
 every age from one clock, read when the run's tools are built
 (:class:`Readers`), so that ages of different listings compare.
+Between two runs the list takes the suggestions that are made
+elsewhere, ahead of its own (:func:`add_recommendations`); a run stores
+its list ahead of those and keeps them.
 
 A suggestion is never a task the user already ran:
 ``save_recommendations`` refuses a sentence that a task of the user's
@@ -46,6 +49,7 @@ from typing import Any
 from kiss.agents.seas.base.base_sea import WorkerSea
 from kiss.agents.seas.recommendations.feedback import (
     LOCK_TIMEOUT,
+    extend_list,
     forget_list,
     load_feedback,
     record_list,
@@ -71,6 +75,10 @@ MAX_DAYS = 30
 
 RECOMMENDATION_COUNT = 50
 """How many suggestions one run stores."""
+
+MAX_RECOMMENDATIONS = 2 * RECOMMENDATION_COUNT
+"""Most suggestions the stored list holds: a run's and as many added ones
+(:func:`add_recommendations`); the ones at its end give way to more."""
 
 APP_RECOMMENDATION_COUNT = 3
 """How many of them must combine the signed-in third-party apps (when any is signed in)."""
@@ -199,16 +207,44 @@ def _lock() -> contextlib.AbstractContextManager[bool]:
     return exclusive_file_lock(recommendations_file().with_suffix(".lock"), timeout=LOCK_TIMEOUT)
 
 
-def _publish(generated: float, tasks: list[str]) -> None:
+def _publish(generated: float, tasks: list[str], added: list[str]) -> None:
     """Write the list *tasks*, stored at *generated* (epoch seconds), to the file.
 
-    Staged in a temp file: the sidebar must never read a half-written file.
+    The ones of *added* that the list holds are stored as its ``added``:
+    the suggestions made between two runs (:func:`add_recommendations`),
+    one that a run made and that was suggested again then among them,
+    which the next run keeps.  A list without any is stored without the
+    key.  Staged in a temp file: the sidebar must never read a
+    half-written file.
     """
-    atomic_write_text(
-        recommendations_file(),
-        json.dumps({"generatedAt": generated, "tasks": tasks}, indent=2),
-        create_mode=0o644,
-    )
+    stored: dict[str, Any] = {"generatedAt": generated, "tasks": tasks}
+    kept = [task for task in tasks if task in added]
+    if kept:
+        stored["added"] = kept
+    atomic_write_text(recommendations_file(), json.dumps(stored, indent=2), create_mode=0o644)
+
+
+def _stored() -> dict[str, Any]:
+    """Return the stored list as :func:`load_recommendations` does, and its ``added``.
+
+    ``added`` is the suggestions of the list that were made between two
+    runs (:func:`add_recommendations`), in its order.
+    """
+    try:
+        data = json.loads(recommendations_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"generatedAt": 0.0, "tasks": [], "added": []}
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    if not isinstance(tasks, list):
+        return {"generatedAt": 0.0, "tasks": [], "added": []}
+    generated = data.get("generatedAt", 0.0)
+    added = data.get("added")
+    tasks = [str(task) for task in tasks if str(task).strip()]
+    return {
+        "generatedAt": float(generated) if isinstance(generated, (int, float)) else 0.0,
+        "tasks": tasks,
+        "added": [task for task in tasks if task in added] if isinstance(added, list) else [],
+    }
 
 
 def load_recommendations() -> dict[str, Any]:
@@ -216,22 +252,13 @@ def load_recommendations() -> dict[str, Any]:
 
     Returns:
         ``{"generatedAt": float, "tasks": list[str]}`` (epoch seconds of
-        the last run and its sentences), or ``{"generatedAt": 0.0,
-        "tasks": []}`` when no run has stored any yet or the file is
-        unreadable.
+        the last run; its sentences and the added ones), or
+        ``{"generatedAt": 0.0, "tasks": []}`` when none is stored yet or
+        the file is unreadable.
     """
-    try:
-        data = json.loads(recommendations_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"generatedAt": 0.0, "tasks": []}
-    tasks = data.get("tasks") if isinstance(data, dict) else None
-    if not isinstance(tasks, list):
-        return {"generatedAt": 0.0, "tasks": []}
-    generated = data.get("generatedAt", 0.0)
-    return {
-        "generatedAt": float(generated) if isinstance(generated, (int, float)) else 0.0,
-        "tasks": [str(task) for task in tasks if str(task).strip()],
-    }
+    stored = _stored()
+    del stored["added"]
+    return stored
 
 
 def _plain(text: str, limit: int) -> str:
@@ -400,7 +427,7 @@ def open_recommendations() -> dict[str, Any]:
         stored = load_recommendations()
         still_open = _still_open(stored)
         if still_open != stored:
-            _publish(still_open["generatedAt"], still_open["tasks"])
+            _publish(still_open["generatedAt"], still_open["tasks"], _stored()["added"])
     return still_open
 
 
@@ -627,7 +654,11 @@ def save_recommendations(tasks: list[str]) -> str:
     in the order they go on show, each dated when it is recorded, and
     the one on show is in the record.  The run compares its list with
     the user's tasks once its turn has come, and a list that cannot be
-    published leaves the record again: it was never on show.
+    published leaves the record again: it was never on show.  The
+    list of the run before gives way to this one; the suggestions that
+    were added to the stored list (:func:`add_recommendations`) stay,
+    after this run's, but for the ones this run makes too and for what
+    is more than :data:`MAX_RECOMMENDATIONS` in all.
 
     Args:
         tasks: Exactly fifty non-empty one-sentence task prompts of at most
@@ -668,16 +699,73 @@ def save_recommendations(tasks: list[str]) -> str:
                 "task that asked for it); replace them and call again with all "
                 f"{RECOMMENDATION_COUNT}: {', '.join(repeated)}."
             )
+        keys = {_key(task) for task in cleaned}
+        added = [task for task in _stored()["added"] if _key(task) not in keys]
         # Recorded before it is on show: a click on one of its rows finds the list.
         # The record dates it, after this run's wait for its turn: a task the user
-        # started in that wait was started beside the list on show then.
+        # started in that wait was started beside the list on show then.  The added
+        # suggestions are in the record already, with the list they joined.
         at = record_list(cleaned)
         try:
-            _publish(at, cleaned)
+            _publish(at, (cleaned + added)[:MAX_RECOMMENDATIONS], added)
         except BaseException:
             forget_list(at)
             raise
     return f"Saved {RECOMMENDATION_COUNT} recommendations."
+
+
+def add_recommendations(tasks: list[str]) -> int:
+    """Put the suggestions *tasks* first in the stored list, ahead of the others it holds.
+
+    For suggestions made between two runs, such as the tasks a model
+    suggests from what is said in the user chat: they are about what
+    the user does now, so the list shows them first, in their order,
+    and then what it held, in its order.  Each is put on one line; an
+    empty one and one given twice (the same but for case and spacing,
+    :func:`_key`) are left out.  One the list holds already leaves its
+    place for the front, in the wording the list has it in, and is an
+    added one from then on: suggested again, it is neither pushed off
+    the end of a full list by the others nor dropped by the next run.
+    The list keeps its first :data:`MAX_RECOMMENDATIONS` suggestions
+    and the time of its run; one that no run stored is dated now.  The
+    click report takes the suggestions as part of the list on show
+    (:func:`~kiss.agents.seas.recommendations.feedback.extend_list`),
+    once they are published: none is recorded that was never shown.
+    Nothing is written when the list stays as it is.  The next run
+    stores its own list ahead of the added suggestions and keeps them
+    (:func:`save_recommendations`): one leaves the list when the user
+    runs it (:func:`open_recommendations`) or when newer ones push it
+    off the end.
+
+    Args:
+        tasks: One-sentence task prompts.
+
+    Returns:
+        How many of them were new to the list.
+
+    Raises:
+        OSError: The store is another writer's for more than
+            :data:`~kiss.agents.seas.recommendations.feedback.LOCK_TIMEOUT`
+            seconds (a ``TimeoutError``), or the list or the click
+            record cannot be written.
+    """
+    with _lock():
+        stored = _stored()
+        # Of two stored sentences that are the same but for case and spacing, the first.
+        held = {_key(task): task for task in reversed(stored["tasks"])}
+        first: dict[str, str] = {}
+        for task in tasks:
+            key = _key(task)
+            if key and key not in first:
+                first[key] = held.get(key) or _WS_RE.sub(" ", task).strip()
+        leading = list(first.values())[:MAX_RECOMMENDATIONS]
+        rest = [task for task in stored["tasks"] if _key(task) not in first]
+        listed = (leading + rest)[:MAX_RECOMMENDATIONS]
+        added = [task for task in listed if task in leading or task in stored["added"]]
+        if (listed, added) != (stored["tasks"], stored["added"]):
+            _publish(stored["generatedAt"] or time.time(), listed, added)
+            extend_list(leading, MAX_RECOMMENDATIONS)
+    return len(first.keys() - held.keys())
 
 
 class RecommendationsSea(WorkerSea):

@@ -4,11 +4,11 @@
 # add your name here
 """End-to-end tests for KISS-agent-based voice transcription.
 
-The post-wake speech translation is done by a KISS (Sorcar) agent —
+Speech is written down by a KISS (Sorcar) agent —
 :class:`kiss.core.kiss_agent.KISSAgent` running the ``gpt-audio``
 model non-agentically with the utterance attached as audio — instead
 of a hand-rolled OpenAI client call.  The agent must return BOTH the
-English text and the language of the speech.
+words, in the language they were said in, and that language.
 
 Real audio, real speech models, real GPT calls — no mocks:
 
@@ -19,7 +19,7 @@ Real audio, real speech models, real GPT calls — no mocks:
 
 - ``TestTranscribeAgentDirect`` synthesizes speech with the macOS TTS
   engine and calls :func:`transcribe_pcm` directly, asserting the
-  returned English text and detected language for English and French
+  returned text and detected language for English and French
   speech, that questions are transcribed rather than answered, and
   that empty audio and a failing API degrade to empty results without
   raising.
@@ -108,8 +108,8 @@ def _sine_pcm(seconds: float, frequency: float = 440.0) -> bytes:
 class TestParseTranscriptionReply(unittest.TestCase):
     """Every branch of the transcription-agent reply parser.
 
-    The agent is asked for two lines (language tag, then English
-    text) — the empirically reliable format for gpt-audio — but the
+    The agent is asked for two lines (language tag, then the words
+    as said) — the empirically reliable format for gpt-audio — but the
     parser also accepts JSON object replies and degrades to plain
     text.  The two-line reply shapes below (trailing spaces on the
     tag line etc.) were observed in live gpt-audio probes.
@@ -332,7 +332,7 @@ class TestTranscribeAgentDirect(unittest.TestCase):
         self.assertIn("weather", result["text"].lower())
         self.assertEqual(result["language"], "en")
 
-    def test_french_speech_is_translated_and_detected(self) -> None:
+    def test_french_speech_is_written_in_french_and_detected(self) -> None:
         if not _has_mac_voice("Thomas"):
             self.skipTest("French macOS voice 'Thomas' not installed")
         with tempfile.TemporaryDirectory() as tmp:
@@ -345,8 +345,8 @@ class TestTranscribeAgentDirect(unittest.TestCase):
             result = transcribe_pcm(pcm)
         self.assertTrue(result["language"].startswith("fr"), result)
         text = result["text"].lower()
-        self.assertIn("window", text)
-        self.assertNotIn("fenêtre", text)
+        self.assertIn("fenêtre", text)
+        self.assertNotIn("window", text)
 
     def test_question_is_transcribed_not_answered(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

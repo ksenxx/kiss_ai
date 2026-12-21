@@ -6,7 +6,7 @@
 
 The webapp served by a local ``RemoteAccessServer`` is opened in a
 real headless Chromium under its normal autoplay policy (no flag): the
-user picks the registered machine "box" in the chat header, types a
+user picks the registered machine "box" in the bottom strip, types a
 task and presses Enter, as they would.  The page plays
 ``media/chat-send.mp3`` for the message it just sent
 (``playSendSound`` in ``main.js``).  "box" is a second daemon with
@@ -236,11 +236,16 @@ _CONTEXT: dict[str, Any] = {
     "ignore_https_errors": True, "service_workers": "block",
     "viewport": {"width": 1280, "height": 900},
 }
-# Whether the chat header offers the registered machine "box": the page has
+# Whether the bottom strip offers the registered machine "box": the page has
 # heard from its daemon.
 _BOX_LISTED_JS = (
     "() => [...document.querySelectorAll('#chat-machine option')].some(o => o.value === 'box')"
 )
+# The entry of "box" in the strip's machine list: its place and its text.
+_BOX_ENTRY_JS = """() => {
+  const option = [...document.getElementById('chat-machine').options].find(o => o.value === 'box');
+  return [option.index, option.textContent];
+}"""
 
 
 class MediaLog:
@@ -394,7 +399,11 @@ class TestChatSoundsLive(RemoteTabsHarness):
         on the harness connection, which addressed no tab and so gets
         every tab's frames (``_local_clients_for_tab``).
         """
-        await page.select_option("#chat-machine", "box")
+        machines = page.locator("#chat-machine-wrap")
+        await machines.locator(".strip-select-btn").click()
+        index, text = await page.evaluate(_BOX_ENTRY_JS)
+        await machines.locator(".search-select-search").fill(text)
+        await machines.locator(f'.search-select-item[data-index="{index}"]').click()
         await page.click("#task-input")
         await page.keyboard.type(prompt)
         await page.keyboard.press("Enter")

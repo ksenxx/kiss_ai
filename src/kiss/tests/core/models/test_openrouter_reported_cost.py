@@ -22,11 +22,13 @@ bodies, to the real OpenAI SDK, and a real ``KISSAgent`` runs one turn.
 from __future__ import annotations
 
 import json
+from functools import partial
 from typing import Any
 
 import pytest
 
 from kiss.core.kiss_agent import KISSAgent
+from kiss.core.models.model import openrouter_provider
 from kiss.core.models.model_info import calculate_cost
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
@@ -254,6 +256,7 @@ def _chat_stream_reply(usage_extra: dict[str, Any]) -> Reply:
                 {
                     **base,
                     "choices": [],
+                    "provider": "Google",
                     "usage": {
                         "prompt_tokens": 30,
                         "completion_tokens": 2,
@@ -290,6 +293,7 @@ class TestStreamedChatCompletionsCarryTheCost:
         assert content == "ok"
         assert model.extract_input_output_token_counts_from_response(response) == (20, 2, 10, 0)
         assert model.extract_cost_from_response(response) == pytest.approx(0.00042)
+        assert openrouter_provider(response) == "Google"
 
     def test_streamed_usage_without_cost_yields_none(self) -> None:
         def responder(request: Request) -> Reply:
@@ -377,6 +381,84 @@ class TestResponsesTransportCarriesTheCost:
             _OUTPUT_TOKENS,
         )
         assert model.extract_cost_from_response(response) == pytest.approx(0.0031)
+
+
+# OpenRouter's routing metadata of a reply that Azure served.
+_ROUTED_TO_AZURE = {
+    "endpoints": {
+        "available": [
+            {"provider": "Google", "selected": False},
+            {"provider": "Azure", "selected": True},
+        ]
+    }
+}
+
+
+def _named_finish_reply(named: dict[str, Any], request: Request) -> Reply:
+    """The ``finish`` turn of :func:`_finish_reply` with the fields of *named* in its body."""
+    return Reply(json_body={**(_finish_reply(request, {}).json_body or {}), **named})
+
+
+class TestTheServingProviderIsRecorded:
+    """A call's usage record names the upstream provider OpenRouter served it from."""
+
+    @pytest.mark.parametrize(
+        ("model_name", "responses", "named", "asked", "provider"),
+        [
+            # A Responses reply names its provider only in the routing
+            # metadata, which OpenRouter sends on request.
+            pytest.param(
+                _OPENROUTER_MODEL,
+                True,
+                {"openrouter_metadata": _ROUTED_TO_AZURE},
+                "enabled",
+                "Azure",
+                id="Responses",
+            ),
+            pytest.param(
+                _OPENROUTER_MODEL, False, {"provider": "Google"}, "enabled", "Google", id="Chat"
+            ),
+            pytest.param(_DIRECT_MODEL, True, {}, None, None, id="another provider is not asked"),
+        ],
+    )
+    def test_usage_names_the_provider(
+        self,
+        model_name: str,
+        responses: bool,
+        named: dict[str, Any],
+        asked: str | None,
+        provider: str | None,
+    ) -> None:
+        with ScriptedOpenAIServer(partial(_named_finish_reply, named)) as server:
+            agent = KISSAgent("provider")
+            agent.run(
+                model_name=model_name,
+                prompt_template="hi",
+                max_steps=3,
+                max_budget=1.0,
+                verbose=False,
+                model_config={
+                    "base_url": server.base_url,
+                    "api_key": "sk-test",
+                    "use_responses_api": responses,
+                },
+            )
+        assert server.requests[0].headers.get("x-openrouter-metadata") == asked
+        assert (agent.last_call_usage or {}).get("provider") == provider
+
+    def test_a_reply_that_names_no_provider_has_none(self) -> None:
+        unselected = {"endpoints": {"available": [{"provider": "Google", "selected": False}]}}
+        unnamed = {"endpoints": {"available": [{"selected": True}]}}
+        for reply in (
+            {},
+            {"provider": ""},
+            {"provider": 7},
+            {"openrouter_metadata": None},
+            {"openrouter_metadata": {"endpoints": {"available": "all"}}},
+            {"openrouter_metadata": unselected},
+            {"openrouter_metadata": unnamed},
+        ):
+            assert openrouter_provider(reply) is None, reply
 
 
 class TestCustomEndpointOnOpenRouterHost:

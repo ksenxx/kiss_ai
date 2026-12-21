@@ -9,21 +9,23 @@
 """The phone layout's four screens, stepped through by swiping.
 
 Below the desktop breakpoint the remote page's four side-by-side panes
-are four screens in the same order: the chats (history drawer), the
+are four screens in the same order, each a card that fills the window
+(how a card follows the finger: test_mobile_cards.py): the chats, the
 chat, the open file (a content tab in place of the chat) and the task
-info (right drawer).  A horizontal touch swipe moves one screen in the
-finger's direction and skips the file screen while no file is open.
+info.  A horizontal touch swipe moves one screen in the finger's
+direction and skips the file screen while no file is open.
 A drag that scrolled something sideways, a two-finger drag, a vertical
-drag, a short, a slow, or a selecting drag, one in the composer, or one
-that began on an open panel (the settings), is not a swipe; the same
-drag beside the panel is one.
+drag, a short one, a slow one that ends short of the middle of the
+screen, or a selecting drag, one in the composer, or one that began on
+an open panel (the settings), is not a swipe; the same drag beside the
+panel is one.
 
 The file screen's tab bar lists the open files, terminals and browser
 pages and nothing else, also when there is only one.  A swipe right
 from it goes back to the chat that was on screen before it (its machine
-in the header, its task in the transcript), whichever chat the tab was
-opened from.  Stop and "Save chat", which stay on the file screen, act
-on that same chat.
+in the strip under the composer, its task in the transcript), whichever
+chat the tab was opened from.  Stop and "Save chat", which stay on the
+file screen, act on that same chat.
 
 The swipes are real touch sequences dispatched through the Chrome
 DevTools protocol (``Input.dispatchTouchEvent``), so Chromium produces
@@ -49,6 +51,7 @@ from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
+from kiss.tests.webapp.test_phone_machine_dropdown import _open_phone_page
 from kiss.tests.webapp.test_workspace_sections import (
     _explorer_row,
     _open_page,
@@ -127,13 +130,33 @@ _FINGER_CLOCK_JS = """() => {
 # null before each drag), to that finger's time down and the screen
 # then on view (``%s``: the screen function).  A finger on a rendered
 # preview never reaches this document (the iframe's own detector posts
-# the swipe), so after a second the time down stays null.
+# the swipe), so after a second the time down stays null.  A swipe
+# between the chat and the file changes the screen only once the cover
+# card is in (``#card-cover.turning``): the screen is read after that,
+# or after five seconds (a cover that never gets in fails the test that
+# reads the screen, not the run).
 _LIFTED_JS = """new Promise(resolve => {
   const until = Date.now() + 1000;
-  const read = () => (window.__fingerDownMs === null && Date.now() < until)
+  const waiting = () =>
+    (window.__fingerDownMs === null && Date.now() < until) ||
+    (document.querySelector('#card-cover.turning') &&
+     Date.now() < until + 4000);
+  const read = () => waiting()
     ? setTimeout(read, 10) : resolve([window.__fingerDownMs, (%s)()]);
   read();
 })"""
+
+# Records in ``window.__cardsMoved`` the id of every card a finger
+# moves: main.js marks the card that follows a finger `card-dragged`.
+_WATCH_CARDS_JS = """() => {
+  window.__cardsMoved = [];
+  new MutationObserver(records => records.forEach(r => {
+    if (r.target.classList.contains('card-dragged')) {
+      window.__cardsMoved.push(r.target.id);
+    }
+  })).observe(document.body,
+              {attributes: true, attributeFilter: ['class'], subtree: true});
+}"""
 
 
 def _quick_drag(cdp, start: tuple[float, float], end: tuple[float, float],
@@ -150,9 +173,10 @@ def _quick_drag(cdp, start: tuple[float, float], end: tuple[float, float],
     So the screen decides: the finger is dragged again only when the
     screen did not change, never after a drag the detector took (that
     would swipe twice).  The detector turns the screen in the same
-    touchend dispatch, before the clock stops, so the two are read
-    together once the clock has the finger.  A finger this document
-    never saw (on a preview) is not judged."""
+    touchend dispatch, before the clock stops, or starts the cover
+    card that changes it, so the two are read together once the clock
+    has the finger and no cover is on its way in.  A finger this
+    document never saw (on a preview) is not judged."""
     before = cdp.send("Runtime.evaluate", {
         "expression": f"({_FINGER_CLOCK_JS})(), ({_SCREEN_JS})()",
         "returnByValue": True,
@@ -340,7 +364,7 @@ def test_an_open_file_is_the_third_screen(browser, harness):
 
 
 def test_mobile_chat_hides_editor_tabs_without_closing_them(browser, harness):
-    """Editor tabs belong to the file screen, not the mobile chat header."""
+    """Editor tabs belong to the file screen, not the phone's chat screen."""
     context, page, cdp = _open_mobile(browser, harness)
     try:
         _open_file_from_drawer(page, "feature.txt")
@@ -415,8 +439,9 @@ def test_drags_that_are_not_swipes_keep_the_screen(browser, harness):
         # Too short to be a swipe.
         _drag(cdp, (_LEFT_X, _Y), (_LEFT_X + 40, _Y))
         assert _settled_screen(page) == "chat"
-        # Too slow: a press-and-drag, not a swipe.
-        _drag(cdp, (_LEFT_X, _Y), (_RIGHT_X, _Y),
+        # Too slow, and lifted short of the middle of the screen: a
+        # press-and-drag, not a swipe.
+        _drag(cdp, (_LEFT_X, _Y), (_LEFT_X + 150, _Y),
               between=lambda: page.wait_for_timeout(1700))
         assert _settled_screen(page) == "chat"
         # Two fingers from the start (a pinch).
@@ -488,7 +513,7 @@ def test_drags_that_are_not_swipes_keep_the_screen(browser, harness):
         _swipe_right(cdp)
         _wait_screen(page, "chat")
         # The open settings panel keeps the gesture: the finger is on
-        # it (a row of the chat pane, under the chat header).  Settings
+        # it (a row of the chat pane, at its top).  Settings
         # is a row of the chats screen and leaves that screen for its
         # panel on the chat screen.
         _swipe_right(cdp)
@@ -535,6 +560,7 @@ def test_a_sideways_scroll_is_not_a_swipe(browser, harness):
               out.insertBefore(box, out.firstChild);
             }"""
         )
+        page.evaluate(_WATCH_CARDS_JS)
         box = page.locator("#swipe-probe-scroller").bounding_box()
         assert box is not None
         y = box["y"] + box["height"] / 2
@@ -543,14 +569,18 @@ def test_a_sideways_scroll_is_not_a_swipe(browser, harness):
             "document.getElementById('swipe-probe-scroller').scrollLeft"
         ) > 0
         assert _settled_screen(page) == "chat"
+        # The finger scrolled the block and nothing else: no card came
+        # along with it, not even for a moment.
+        assert page.evaluate("window.__cardsMoved") == []
         # The block scrolled to its end no longer moves: the next drag on
-        # it IS a swipe.
+        # it IS a swipe, and the next card follows that finger.
         page.evaluate(
             "() => { const b = document.getElementById('swipe-probe-scroller');"
             " b.scrollLeft = b.scrollWidth; }"
         )
         _quick_drag(cdp, (box["x"] + 250, y), (box["x"] + 20, y), steps=12)
         _wait_screen(page, "info")
+        assert set(page.evaluate("window.__cardsMoved")) == {"meta-panel"}
         _swipe_right(cdp)
         _wait_screen(page, "chat")
 
@@ -575,6 +605,7 @@ def test_a_sideways_scroll_is_not_a_swipe(browser, harness):
             ".getBoundingClientRect().left"
         )
         page.wait_for_timeout(600)
+        page.evaluate("window.__cardsMoved = []")
         # A right-to-left drag scrolls the long line under the finger
         # (to its end: the line is a little wider than the editor)...
         _drag(cdp, (before + 300, y), (before + 60, y), steps=12)
@@ -585,13 +616,121 @@ def test_a_sideways_scroll_is_not_a_swipe(browser, harness):
             + str(before) + " - 50; }",
             timeout=5000,
         )
-        # ...so the screen stays...
+        # ...so the screen stays, and no card moved with the finger...
         assert _settled_screen(page) == "file"
+        assert page.evaluate("window.__cardsMoved") == []
         # ...and with the editor at its end the same drag moves nothing:
         # it is a swipe.  Few steps: Monaco spends ~100ms on every
         # synthetic touchmove, and a swipe must finish within 1.5s.
         _quick_drag(cdp, (before + 300, y), (before + 60, y), steps=4)
         _wait_screen(page, "info")
+    finally:
+        context.close()
+
+
+# The box that scrolls a row of tabs sideways and the row it is in, as
+# [left, top, right, bottom] boxes, the row's hairline and how far the
+# tabs have scrolled.
+_TAB_ROW_JS = """sel => {
+  const box = el => {
+    const r = el.getBoundingClientRect();
+    return [r.left, r.top, r.right, r.bottom];
+  };
+  const list = document.querySelector(sel);
+  const row = list.parentElement;
+  return {
+    list: box(list), row: box(row), scrolled: list.scrollLeft,
+    hairline: parseFloat(getComputedStyle(row).borderBottomWidth),
+  };
+}"""
+
+# How tall a finger needs the box it scrolls (main.css --tab-touch-h).
+_FINGER = 44
+
+_DELIVER_JS = "data => window.dispatchEvent(new MessageEvent('message', {data}))"
+
+
+def _finger_scrolls_tabs(page, cdp, sel: str, x: float, y: float) -> bool:
+    """Whether a finger that goes down at (*x*, *y*) and moves 150px to
+    the left scrolls the tabs of the row *sel*, which it finds at their
+    start, and moves no card."""
+    page.evaluate(
+        "sel => { document.querySelector(sel).scrollLeft = 0; window.__cardsMoved = []; }", sel,
+    )
+    _drag(cdp, (x, y), (x - 150, y), steps=10)
+    page.wait_for_timeout(500)
+    scrolled = page.evaluate(_TAB_ROW_JS, sel)["scrolled"]
+    return bool(scrolled > 0 and page.evaluate("window.__cardsMoved") == [])
+
+
+def test_a_finger_scrolls_the_tabs_from_anywhere_in_their_row(browser, harness):
+    """On a phone or tablet the box that scrolls a row of tabs is as
+    tall as a finger needs, not as a tab.  On the phone it reaches from
+    the window's top edge to the row's hairline, on the chat screen and
+    on the file screen: a finger that goes down on its first or last
+    pixel rows, at its end, or right beside the button that lies
+    against it on the file screen, the "x" of the file's pane (Chromium
+    gives that button the touch), scrolls the tabs and turns no card.
+    Neither screen shows a button that would make it fill the window.
+    In a tablet's wide window the row of the chat's tabs and the row of
+    the content pane's are each such a box from top to hairline."""
+    context, page, _, _ = _open_phone_page(browser, harness)
+    try:
+        page.wait_for_selector("#task-input", state="visible", timeout=30000)
+        page.wait_for_function("document.body.classList.contains('remote-mobile')")
+        _dismiss_toasts(page)
+        cdp = _touch_session(page)
+        page.evaluate(_WATCH_CARDS_JS)
+        chat = page.evaluate("() => window._testApi.getActiveTabId()")
+        page.evaluate(_DELIVER_JS, {
+            "type": "status", "running": True, "tabId": chat, "startTs": 1700000000000,
+            "taskId": "parent",
+        })
+        for n in range(8):
+            page.evaluate(_DELIVER_JS, {
+                "type": "openSubagentTab", "tab_id": f"{chat}__sub{n}", "parent_tab_id": chat,
+                "description": f"child number {n}", "task_id": f"sub{n}", "isSubagentTab": True,
+            })
+        pad = page.evaluate(
+            "parseFloat(getComputedStyle(document.getElementById('app')).paddingTop)"
+        )
+        for screen in ("chat", "file"):
+            if screen == "file":
+                for n in range(8):
+                    page.evaluate(_DELIVER_JS, {
+                        "type": "fileContent", "name": f"file-number-{n}.txt",
+                        "path": f"/ws/file-number-{n}.txt", "content": "text\n",
+                    })
+            _wait_screen(page, screen)
+            seen = page.evaluate(_TAB_ROW_JS, "#tab-list")
+            left, top, right, bottom = seen["list"]
+            assert top == 0 and bottom - top >= _FINGER + pad, seen
+            assert bottom == pytest.approx(seen["row"][3] - seen["hairline"], abs=0.5), seen
+            fills = page.locator(":is(#app, #content-tab-bar) > .kiss-expand-btn:visible")
+            assert fills.count() == 0
+            # The row's end: its lowest rows on the chat screen; on the
+            # file screen right beside the pane's "x", which lies at the
+            # row's right, the gap between two buttons (4px) from where
+            # the tabs end.
+            end = (right - 3, bottom - 3)
+            if screen == "file":
+                near = page.locator("#content-tab-bar > .content-pane-close").bounding_box()
+                assert near["x"] == pytest.approx(right + 4, abs=0.5), (near, seen)
+                end = (right - 3, 5)
+            for x, y in ((right - 60, 2), (right - 60, bottom - 2), end):
+                assert _finger_scrolls_tabs(page, cdp, "#tab-list", x, y), (screen, x, y)
+            assert _screen(page) == screen
+
+        page.set_viewport_size({"width": 1180, "height": 820})
+        page.wait_for_selector("body.remote-desktop #content-tab-list .chat-tab.active")
+        page.wait_for_selector("#tab-bar", state="visible")
+        for sel in ("#tab-list", "#content-tab-list"):
+            seen = page.evaluate(_TAB_ROW_JS, sel)
+            left, top, right, bottom = seen["list"]
+            assert bottom - top >= _FINGER, seen
+            ends = [seen["row"][1], seen["row"][3] - seen["hairline"]]
+            assert [top, bottom] == pytest.approx(ends, abs=1), seen
+            assert _finger_scrolls_tabs(page, cdp, sel, right - 60, bottom - 2), sel
     finally:
         context.close()
 
@@ -657,9 +796,9 @@ def test_desktop_layout_ignores_swipes(browser, harness):
         assert not page.evaluate(
             "document.getElementById('meta-panel').classList.contains('open')"
         )
-        assert not page.evaluate(
-            "document.getElementById('sidebar-overlay').classList.contains('open')"
-        )
+        # No card moved, and none covers the panes.
+        assert page.locator(".card-dragged").count() == 0
+        assert not page.locator("#card-cover").is_visible()
     finally:
         context.close()
 
@@ -800,7 +939,7 @@ def _seed_chat(harness, chat_id: str, task: str) -> None:
 
 def _pick_chat(page, cdp, chat_id: str, task: str, machine: str = "") -> None:
     """Swipe to the Chats screen and pick *chat_id*: its task is on the
-    chat screen, under a header that names *machine* ('' = this one)."""
+    chat screen, over a strip that names *machine* ('' = this one)."""
     _swipe_right(cdp)
     _wait_screen(page, "chats")
     page.locator(
@@ -817,10 +956,11 @@ def _pick_chat(page, cdp, chat_id: str, task: str, machine: str = "") -> None:
 
 
 def _chat_on_screen(page) -> tuple[str, str]:
-    """The chat screen as the user reads it: the machine the header
-    names and the task the transcript opens with."""
-    assert page.locator("#chat-machine").is_visible()
-    machine = page.locator("#chat-machine option:checked").inner_text()
+    """The chat screen as the user reads it: the machine the strip under
+    the composer names and the task the transcript opens with."""
+    shown = page.locator("#chat-machine-wrap .strip-select-label")
+    assert shown.is_visible()
+    machine = shown.inner_text()
     task = page.locator("#output .task-panel .task-panel-text").first.inner_text()
     return machine, task
 

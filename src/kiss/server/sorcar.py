@@ -134,7 +134,15 @@ from kiss.core.config import machine_home
 from kiss.core.remote_password import password_accepted
 from kiss.core.user_config import load_config
 from kiss.core.utils import is_root_dir
-from kiss.server import access, machine_brand, machine_reboot, sidebar_panels, users
+from kiss.server import (
+    access,
+    machine_brand,
+    machine_load,
+    machine_reboot,
+    machine_specs,
+    sidebar_panels,
+    users,
+)
 from kiss.server.commands import (
     PROMPT_COMMANDS,
     broadcast_to_conn,
@@ -142,11 +150,12 @@ from kiss.server.commands import (
     refusal_event,
     request_generation,
     str_field,
+    task_budget_event,
 )
 from kiss.server.remote_tabs import ROUTED_COMMANDS, RemoteTabs
 from kiss.server.remote_views import VIEW_COMMANDS, RemoteViews, registered_machine
 from kiss.server.signin import SigninLogin
-from kiss.server.tab_registry import peer_user
+from kiss.server.tab_registry import NO_USER, peer_user
 from kiss.server.tips import TIPS_OPT_OUT_MARKER
 from kiss.server.user_browser import UserBrowser
 from kiss.server.vscode_retired import NOTICE_ID as VSCODE_RETIRED_NOTICE_ID
@@ -326,6 +335,9 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ),
     ApiCommand("getTaskTags", required=("taskId",), guest=True, needs=(_TASK_READ,)),
     ApiCommand("setTaskTags", required=("taskId", "tags"), guest=True, needs=(_TASK_OWNER,)),
+    # ``maxBudget`` is not required here: its handler answers a missing
+    # or malformed one with the ``taskBudget`` the page waits for.
+    ApiCommand("setTaskBudget", required=("taskId",), guest=True, needs=(_TASK_OWNER,)),
     ApiCommand("deleteTask", required=("taskId",), guest=True, needs=(_TASK_OWNER,)),
     ApiCommand("deleteChat", required=("chatId",), guest=True, needs=(_CHAT_OWNER,)),
     ApiCommand("getProjects", guest=True),
@@ -370,6 +382,13 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("editTrick", required=("text", "newText"), guest=True, store=True),
     # The link that shows KISS Office to the sender (``kiss.server.office``).
     ApiCommand("officeOpen", guest=True),
+    # The link that shows KISS Connect to the sender, and the sender's connectors brought in
+    # step with the accounts it has of the sender (``singularity.connect.hosted_client``).
+    ApiCommand("connectOpen", guest=True, store=True),
+    ApiCommand("connectSync", guest=True, store=True),
+    # A chat the office's page asks one of the owner's models, or what was said to the page for
+    # the owner's speech-to-text to write down (``kiss.server.office_ai``).
+    ApiCommand("officeAi", required=("op", "bridge")),
     ApiCommand("browserOpen"),
     ApiCommand("browserClose", required=("tab_id",)),
     ApiCommand("browserNavigate", required=("tab_id", "action")),
@@ -433,7 +452,9 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("getTaskUpdate", handler="get_task_update", guest=True),
     ApiCommand("getCronJobs", handler="get_cron_jobs"),
     ApiCommand("cronAction", required=("action",), handler="cron_action"),
-    ApiCommand("getMachines", handler="get_machines"),
+    # A guest's is answered by the daemon of several users, with that guest's own list.
+    ApiCommand("getMachines", handler="get_machines", guest=True),
+    ApiCommand("getMachineLoad", handler="get_machine_load"),
     ApiCommand("machineAction", required=("action", "name"), handler="machine_action"),
     # Sent by a machine over its link, never by a page: the machines it
     # has added since, and the end of the link.
@@ -1240,9 +1261,9 @@ class ServerApi:
     polls: frozenset[str] = frozenset({
         *sidebar_panels.MACHINE_PANEL_REPLIES,
         "getModels", "getClaudeCodeStatus", "getClaudeCodeUsage", "getCodexStatus",
-        "getTunnelStatus",
+        "getTunnelStatus", "getMachineLoad",
     })
-    ordered_actions: frozenset[str] = frozenset({"gitAction", "fsAction"})
+    ordered_actions: frozenset[str] = frozenset({"gitAction", "fsAction", "setTaskBudget"})
 
     def __init__(self, backend: ServerBackend) -> None:
         """Bind the API to its daemon backend.
@@ -1390,11 +1411,11 @@ class ServerApi:
            degenerated to the root can never make the daemon's single
            global working directory the whole disk, nor run a task
            there.  A task whose command names no ``workDir`` runs in
-           the folder picked in its chat's header (``pickWorkDir``: the
+           the folder picked for its chat in the bottom strip (``pickWorkDir``: the
            tab's alone, it changes no default), else in its project's,
            else in that global directory (``config.json`` ``work_dir``:
            the default the Settings sheet stores with ``saveConfig``;
-           ``setWorkDir`` sets it for API clients and for the header of
+           ``setWorkDir`` sets it for API clients and for the strip's pick for
            a chat of another daemon whose tasks run on this machine).
         9. Sends a task command of a tab bound to a remote machine to
            that machine (:class:`~kiss.server.remote_tabs.RemoteTabs`),
@@ -1408,7 +1429,7 @@ class ServerApi:
            Skills, Connectors, Spend and Recommendations subpanels
            shown for it:
            :data:`kiss.server.sidebar_panels.MACHINE_PANEL_REPLIES`)
-           or the task-info panel's ``getTaskUpdate`` stamped
+           or the Task Info line's ``getTaskUpdate`` stamped
            ``machine`` (the Task update of the task such a tab runs
            there:
            :func:`kiss.server.sidebar_panels.machine_task_update_reply`)
@@ -1454,7 +1475,7 @@ class ServerApi:
         await self._stamp_sender(cmd, ctx)
         # Refused before the command is forwarded anywhere, the settings
         # of a registered machine included.
-        refusal = self._guest_refusal(cmd)
+        refusal = self._guest_refusal(cmd, ctx)
         # Nobody names, and so steers or closes, the tab of another
         # user, and a tab that was nobody's is its sender's from then
         # on: a guest's, whose events would go to the owner's pages
@@ -1511,13 +1532,20 @@ class ServerApi:
         ``user`` is the user of the connection.  Another daemon's
         connection (``peer``: every one that a machine's key admitted,
         whatever it said it is for) forwards the commands of its own
-        users, each stamped by that daemon.  Nobody's (``""``) when
-        the scheduler, not a person, started the task.
+        users, each stamped by that daemon with a ``user`` field: the
+        user's address, or ``""`` for a user that daemon has no
+        address for (it is signed in nowhere, or its scheduler started
+        the task).  A command of that connection without the field is
+        no user's: it is that daemon's own (a ``ping``, a card it
+        introduces, the upkeep of its streams).  Nobody's (``""``)
+        when the scheduler, not a person, started the task, and when
+        another daemon forwards a command that is not the owner's here
+        for a user it names no address for.
 
         ``isOwner`` says whether the command is the owner's of this
-        machine.  A peer's stamped command: when the address it is
-        stamped with is the owner's (:meth:`_names_owner`).  Every
-        other connection of a daemon that serves one user: always.
+        machine.  A command that another daemon forwards for a user:
+        when that user is the owner here (:meth:`_names_owner`).  Every
+        other command of a daemon that serves one user: always.
 
         Only a program on this machine and another daemon, which
         dispatch sub-agents, are believed about a parent task
@@ -1536,40 +1564,58 @@ class ServerApi:
         state = ctx.conn_state
         peer = bool(state.get("peer"))
         cmd.pop("userEpoch", None)
+        forwarded = peer and "user" in cmd
         stamped = str_field(cmd, "user").strip().lower() if peer else ""
-        if not stamped:
-            cmd["user"] = "" if _sent_by_nobody(cmd, ctx) else state.get("user", "")
-        cmd["isOwner"] = not stamped or self._names_owner(stamped, cmd)
+        cmd["isOwner"] = not forwarded or self._names_owner(stamped, cmd)
+        if cmd["isOwner"] and _sent_by_nobody(cmd, ctx):
+            cmd["user"] = ""
+        elif stamped:
+            cmd["user"] = stamped
+        else:
+            cmd["user"] = state.get("user", "") if cmd["isOwner"] else ""
         if not (cmd["isOwner"] and (ctx.is_local or peer)):
             cmd.pop("parentTaskId", None)
             cmd.pop("parentTabId", None)
 
     def _names_owner(self, stamped: str, cmd: dict[str, Any]) -> bool:
-        """Whether *stamped*, the address another daemon stamped *cmd* with, is the owner's here.
+        """Whether *cmd*, which another daemon forwards for the user *stamped*, is the owner's here.
 
-        It is when it is the address of this machine's owner.  On a
-        machine that is signed in nowhere, which has no address to
-        compare with, it is when the command names no tab of a guest
-        of that daemon (``tabUser``), so that a machine registered
-        with a daemon keeps serving that daemon's owner.  Costs three
-        ``stat`` (:func:`users.owner_now <kiss.server.users.owner_now>`).
+        A machine that is signed in is its account's: the command is
+        the owner's when that daemon names the address of this
+        machine's owner, and no other.  Not one it names no address
+        for: the owner of a daemon that is signed in nowhere, or was
+        signed out since this machine was registered with it, is not
+        known here, and that daemon's scheduler works for its owner.
+
+        A machine that is signed in nowhere has no address to compare
+        with and no account of its own: it serves the owner of a
+        daemon that has it registered as its own owner.  So the
+        command is the owner's unless that daemon says it is not its
+        own owner's (``isOwner``, as that daemon stamped it: read
+        before this daemon's stamp replaces it) or names the tab of
+        one of its guests (``tabUser``).  Costs three ``stat``
+        (:func:`users.owner_now <kiss.server.users.owner_now>`).
 
         Args:
-            stamped: The address, lower-cased and not empty.
-            cmd: The validated command.
+            stamped: The address, lower-cased; ``""`` when that daemon
+                names none.
+            cmd: The validated command, as that daemon sent it.
         """
         owner = users.owner_now()
-        return stamped == owner or not (owner or str_field(cmd, "tabUser"))
+        if owner:
+            return stamped == owner
+        return cmd.get("isOwner") is not False and not str_field(cmd, "tabUser")
 
-    def _guest_refusal(self, cmd: dict[str, Any]) -> str:
+    def _guest_refusal(self, cmd: dict[str, Any], ctx: ApiContext) -> str:
         """Return why the sender of *cmd* may send nothing here; ``""`` for the owner's.
 
         This daemon serves one user: a command that is not the owner's
-        (another daemon stamped it with somebody else's address,
+        (another daemon forwards it for somebody else,
         :meth:`_names_owner`) is refused, whatever it asks for.
 
         Args:
             cmd: The validated, stamped command.
+            ctx: The transport context of the call.
         """
         return "" if cmd["isOwner"] else users.OWNER_ONLY
 
@@ -1591,15 +1637,21 @@ class ServerApi:
         page wrote.  A program on this machine that acts for a guest
         (:meth:`_stamp_sender`) makes and names that guest's tabs.
 
+        A command of that stream which is not the owner's here names
+        the tabs of the user it is stamped with, and no tab at all
+        when that daemon gives no address for its user
+        (:data:`~kiss.server.tab_registry.NO_USER`): never the owner's,
+        whose tab a refusal would else be sent to.
+
         Args:
             cmd: The validated, stamped command.
             ctx: The transport context of the call.
         """
         if ctx.conn_state.get("peer"):
             address = users.normalized_email(cmd.get("tabUser"))
-            if not address and not cmd["isOwner"]:
-                address = users.normalized_email(cmd["user"])
-            return peer_user(address)
+            if address or cmd["isOwner"]:
+                return peer_user(address)
+            return peer_user(users.normalized_email(cmd["user"])) or NO_USER
         if ctx.is_local and not cmd["isOwner"]:
             return str(cmd["user"])
         return str(ctx.conn_state.get("tabUser", ""))
@@ -1662,7 +1714,9 @@ class ServerApi:
         and carrying the reason (:func:`sidebar_panels.refused_panel_reply
         <kiss.server.sidebar_panels.refused_panel_reply>`): a page asks
         for every panel when it loads, and a guest's is not to open on
-        one error for each panel that is the owner's.
+        one error for each panel that is the owner's.  A refused change
+        of a task's budget (``setTaskBudget``) is answered with the
+        ``taskBudget`` its Task Info row waits for.
 
         Args:
             cmd: The validated, stamped command.
@@ -1682,6 +1736,8 @@ class ServerApi:
             return
         if cmd["type"] in sidebar_panels.MACHINE_PANEL_REPLIES:
             reply = sidebar_panels.refused_panel_reply(cmd, text)
+        elif cmd["type"] == "setTaskBudget":
+            reply = task_budget_event(cmd, None, text)
         else:
             reply = refusal_event(cmd, text)
         await self._backend._reply_direct(ctx.endpoint, reply, cmd["type"])
@@ -1748,7 +1804,7 @@ class ServerApi:
     async def _dispatch_in_turn(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Do what :meth:`_dispatch_now` does, in the command's turn (:meth:`_close_turn`)."""
         name = cmd["type"]
-        # A tab bound to a remote machine (chat header drop-down) sends
+        # A tab bound to a remote machine (bottom strip drop-down) sends
         # its task commands there; see ``kiss.server.remote_tabs``.
         if name in self.routed and await asyncio.to_thread(self.remote_tabs.route, cmd):
             return
@@ -1764,10 +1820,10 @@ class ServerApi:
         # its config, API keys and custom models, the model picker
         # lists and sets its models, and the Schedule, Skills,
         # Connectors, Spend and Recommendations subpanels show
-        # the machine the chat header has picked, and the task-info
-        # panel's task progress and Tags row report on the task
-        # the tab runs there: a workspace, settings, model, subpanel,
-        # task-update or task-tags command
+        # the machine the bottom strip has picked, and the task-info
+        # panel's task progress, Tags row and Max budget row are about
+        # the task the tab runs there: a workspace, settings, model,
+        # subpanel, task-update, task-tags or task-budget command
         # stamped ``machine`` is answered by that machine's daemon.  The
         # subpanels poll, and a machine's app probe takes
         # seconds, as does its Codex device login: their replies are
@@ -1846,19 +1902,22 @@ class ServerApi:
                 # switch to the machine, its tooltip's read of the Claude
                 # plan's usage, the settings sheet's CLI
                 # status probe (up to the machine's 20 s / 30 s CLI
-                # bound; the Codex login polls it every 5 s) or its
+                # bound; the Codex login polls it every 5 s), its
                 # tunnel status (polled every 2 s while a tunnel
-                # starts): a repeat while one is on its way is not
-                # asked again.  A poll that asks for a fresh reading
-                # (``refresh``: the Connectors subpanel's refresh
-                # button) is no repeat of one the machine may answer
-                # from its cache, only of another such.
+                # starts) or the Machines pane's read of the machine's
+                # load (every 3 s while its row is unfolded): a repeat
+                # while one is on its way is not asked again.  A poll
+                # that asks for a fresh reading (``refresh``: the
+                # Connectors subpanel's refresh button) is no repeat of
+                # one the machine may answer from its cache, only of
+                # another such.
                 kind = f"{name}:refresh" if cmd.get("refresh") else name
                 self._spawn_panel_reply((cmd["connId"], kind, machine), forwarded)
             elif name in self.ordered_actions or name in self.history_writes:
                 # A Source Control or Explorer action, waited for up to
                 # MACHINE_COMMIT_TIMEOUT (the machine may wait minutes
                 # for the repository's lock, or copy a whole folder),
+                # a new budget for a task running on the machine,
                 # or a write of the CHATS panel or of the Task Info
                 # panel's Tags row to the machine's history.db (every
                 # page then refetches the merged history, see
@@ -3029,9 +3088,9 @@ class ServerApi:
         daemon resolves the path (``~``, the tab's work dir, its pending
         worktree) and answers with the file's content (or a plain-text
         directory listing) for an in-page content tab.  A binary file
-        no tab can show is answered ``unsupported``: the client has it
-        opened by the default application (``openWithDefaultApp``) or
-        asks for its bytes to save (``download``).
+        no tab can show is answered ``unsupported``: the client says in
+        a tab what it is, with buttons that have it opened by the
+        default application (``openWithDefaultApp``) or download it.
 
         Args:
             cmd: The ``openFile`` command.
@@ -3084,10 +3143,11 @@ class ServerApi:
     async def open_with_default_app(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Open a file no tab can show with its default application on the daemon's machine.
 
-        A click on a link to a file that ``openFile`` answers
-        ``unsupported`` (binary, and neither a PDF nor an image) sends
-        this when the page runs on the daemon's own machine and the
-        daemon can start programs there.  The path is resolved like
+        The "Open with Default App" button of the tab of a file that
+        ``openFile`` answers ``unsupported`` (binary, and neither a
+        PDF, an image, a video nor a sound file, or past its cap)
+        sends this when the page runs on the daemon's own machine and
+        the daemon can start programs there.  The path is resolved like
         ``openFile`` resolves it and must name an existing regular
         file; the operating system's file association picks the
         application, and a program (a native executable, a type the
@@ -3195,19 +3255,23 @@ class ServerApi:
         await self._backend._handle_get_task_timeline(cmd, ctx.endpoint)
 
     async def get_task_update(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Report the ``/eta`` agent's task update to a task-info panel.
+        """Report the ``/eta`` agent's task update to a chat page.
 
-        The remote webapp's task-info panel (docked on desktop, a
-        drawer on mobile) polls this command while the visible tab's
-        task runs: the top of its Task Info section shows the
+        The webapp polls this command while the visible tab's task
+        runs and its update is on screen: the top of the chat's open
+        Task Info line (in compact mode, the Live card) shows the
         :mod:`~kiss.agents.seas.eta.eta_sea` agent's short answer to
         what that task has done so far, its partial results and the
-        time it has left.  The task's first poll runs the agent (as a
-        sub-agent of the task, in the task's chat; its cost counts
-        towards the task), later polls re-run it every 5 minutes
-        (sooner after an estimate of the time left), and a poll with
-        ``refresh: true`` (the panel's refresh button) re-runs it at
-        once.  The direct ``taskUpdate`` reply goes back
+        time it has left.  The agent runs as a sub-agent of the task,
+        in the task's chat, and its cost counts towards the task.  A
+        poll starts a run when the task has none yet or the last one
+        ended 30 minutes ago, and a poll with ``refresh: true`` (the
+        update's refresh button) starts one at once when none is in
+        flight and the sender may send the task a message (a reader's
+        refresh is answered like a plain poll).  The daemon polls
+        every running top-level task itself as well, so the page's
+        poll mostly fetches an update the daemon already has.  The
+        direct ``taskUpdate`` reply goes back
         to the asking endpoint, local or remote.  A poll stamped
         ``machine`` (the tab is bound to a registered machine, where
         its task runs) never reaches this handler: :meth:`dispatch`
@@ -3590,8 +3654,27 @@ class ServerApi:
         host = urlsplit(lan[0]).hostname if lan else "127.0.0.1"
         return host or "127.0.0.1", int(self._backend.port)
 
+    async def get_machine_load(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Send the asking client this machine's load over the last minutes.
+
+        The Machines pane asks while a machine's row is unfolded: this
+        daemon for its own machine, and for a registered one with
+        ``machine``, which :meth:`dispatch` forwards to that machine's
+        daemon (:func:`~kiss.server.sidebar_panels.machine_load_reply`).
+
+        Args:
+            cmd: The ``getMachineLoad`` command (no fields are used).
+            ctx: The transport context of the current call; the
+                ``machineLoad`` reply
+                (:func:`~kiss.server.machine_load.load_reply`) goes to
+                this sender only.
+        """
+        await self._backend._reply_direct(
+            ctx.endpoint, machine_load.load_reply(), "getMachineLoad",
+        )
+
     async def get_machines(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Send a client the machines that its chat header's drop-down offers.
+        """Send a client the machines that its bottom strip's drop-down offers.
 
         The rows come from :func:`kiss.server.sidebar_panels.machines_report`
         (the local machine first, then every registered one with its
@@ -4086,10 +4169,10 @@ class ServerApi:
     async def get_machine_work_dirs(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Send a client the working directories of a registered machine.
 
-        The chat header's WORKDIR drop-down of a tab bound to a machine
+        The bottom strip's WORKDIR drop-down of a tab bound to a machine
         lists that machine's directories: its daemon's working
         directory and the directories selected there so far; the
-        task-info panel shows the directory and the machine's default
+        Task Info line shows the directory and the machine's default
         task budget for a chat headed there whose task has no settings
         yet.  The direct reply is ``{"type": "machineWorkDirs",
         "machine": <name>, "workDir": <dir>, "recentWorkDirs":
@@ -4145,7 +4228,7 @@ class ServerApi:
 
         Without ``machine`` the backend adopts the directory
         (``_cmd_set_work_dir``: persisted, ``workDirChanged``
-        broadcast).  With ``machine`` (the chat header's pick for a tab
+        broadcast).  With ``machine`` (the bottom strip's pick for a tab
         bound to that machine) the directory is one of the machine's:
         its daemon adopts it, and the direct reply is the machine's
         fresh ``machineWorkDirs`` (as for ``getMachineWorkDirs``, with
@@ -4250,7 +4333,7 @@ class ServerApi:
         (:data:`kiss.server.explorer.DIR_SORT_ORDERS`).
 
         With ``machine`` (the Explorer, folder picker and the pick
-        check of the chat header's WORKDIR drop-down of a tab bound to
+        check of the bottom strip's WORKDIR drop-down of a tab bound to
         that machine) the listing is the machine's, from its daemon:
         :meth:`dispatch` forwards it, ``sort`` included, before this
         handler runs
@@ -4468,12 +4551,14 @@ class ServerApi:
     async def voice_transcribe(
         self, cmd: dict[str, Any], ctx: ApiContext,
     ) -> None:
-        """Transcribe a browser's post-wake utterance.
+        """Transcribe what a browser's microphone recorded.
 
         The chat page heard the "Hey Sorcar" wake word and captured the
-        utterance that followed.  The audio is translated by gpt-audio
-        (:func:`kiss.server.speech.transcribe_pcm`) and answered with
-        the ``voiceSpeech`` message ``voice.js`` handles.  The
+        utterance that followed, or one of its mics recorded speech to
+        type.  The words are written down in the language they were
+        said in (:func:`kiss.server.dictation.transcribe_command`; for a
+        mic, :func:`kiss.server.dictation.transcribe`) and answered
+        with the ``voiceSpeech`` message ``voice.js`` handles.  The
         transcription is a network round-trip (and, on first use, the
         speaker model's download), so it runs in the background: a
         ``stop`` or ``submit`` the page sends meanwhile is not held up
@@ -4922,17 +5007,37 @@ class ServerApi:
         and the brand installed here (``brand``,
         :func:`~kiss.server.machine_brand.brand_info`), which that
         daemon's pages greet with on the welcome screen of a chat
-        whose tasks run here.
+        whose tasks run here.  The name is the owner's to know: a
+        guest's page, which registers no machine, is answered without
+        it.  A ``ping`` of the owner's that asks for them is also told
+        what this machine is made of (``specs``,
+        :func:`~kiss.server.machine_specs.specs`: its ``cores``, and
+        its ``ram`` and ``disk`` in bytes), which ``/machine list``
+        of that daemon prints.  A guest's page needs the ``pong``
+        alone: what the machine is made of is the owner's.
+
+        The ``pong`` says whose command the ``ping`` was taken for
+        (``user``).  A daemon that has this machine registered pings
+        it for one of its own users to learn whether this machine
+        lets that user in (:func:`~kiss.server.sidebar_panels.ping_for`):
+        a ``ping`` of somebody it does not is refused as any command
+        is, and a machine from before it refused one answers every
+        ``ping``, and names nobody.
 
         Args:
-            cmd: The ``ping`` command (no fields are used).
+            cmd: The stamped ``ping`` command; ``specs: true`` asks
+                for this machine's specs.
             ctx: The transport context of the current call; the reply
                 goes to this sender only.
         """
-        pong = {
-            "type": "pong", "machine": local_machine_name(),
+        pong: dict[str, Any] = {
+            "type": "pong",
+            "machine": local_machine_name() if access.viewer_of(cmd).owner else "",
             "brand": machine_brand.brand_info(),
+            "user": cmd["user"],
         }
+        if cmd.get("specs") is True and cmd["isOwner"]:
+            pong["specs"] = await asyncio.to_thread(machine_specs.specs)
         await self._backend._reply_direct(ctx.endpoint, pong, "ping")
 
     async def auth(self, cmd: dict[str, Any], ctx: ApiContext) -> None:

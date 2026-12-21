@@ -131,7 +131,7 @@ class TestRemoteWorkDirs(IsolatedAsyncioTestCase):
             [str(self.box_work), str(self.box_other)],
         )
         # The machine's configured default task budget, for the
-        # task-info panel of a chat headed there (not this daemon's).
+        # Task Info line of a chat headed there (not this daemon's).
         self.assertEqual(reply["maxBudget"], 123.5)
         self.assertNotIn("set", reply)
 

@@ -2,12 +2,14 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests for the docked task-info panel of the remote webapp.
+"""End-to-end tests for the docked side panel of the remote webapp and
+for the Task Info line of its chat.
 
-Desktop mode (viewport >= 900px) docks a task-info panel on the RIGHT
-of the chat: the twin of the left task-history panel.  It lists the
-task meta information — tokens, cost, steps, time, workdir, max
-budget — as a bulleted list and REPLACES the
+Desktop mode (viewport >= 900px) docks a side panel on the RIGHT of
+the chat: the twin of the left task-history panel.  The task meta
+information — tokens, cost, steps, time, workdir, max budget — is a
+bulleted list in the Task Info line, which follows the task's text in
+the chat, folded until its header is clicked.  The list REPLACES the
 ``#tab-status-bar`` strip that used to render those values at the top
 of the chat panel.
 
@@ -21,21 +23,23 @@ Covered behavior:
 
 * The panel is docked at the right edge and takes one fifth of the
   browser window, and the chat ends at the panel's resize handle.
-* The meta values render as bullet items (a real ``<ul>`` with
+* The meta values are no part of the panel.  A chat that shows no
+  task shows no Task Info line; the line of the task on screen, once
+  opened, renders them as bullet items (a real ``<ul>`` with
   ``list-style-type: disc``): the live status values (Tokens / Cost /
   Steps / Time), the Machine row (the machine the chat's tasks run
   on: the tab's bound machine, else this daemon's), Workdir / Max
-  budget, then the task's own settings (Date / Base model / Chat id /
+  budget, then the task's own settings (Date / Model / Chat id /
   Task id / Parent task, the last hidden until a parent id arrives).
   The parallel mode is not a row.
 * Whatever the app writes into the status-bar spans (tokens, cost,
   steps, the running timer text and its color) is mirrored live into
-  the panel.
+  the line's rows.
 * The top status bar is hidden at EVERY width — below the 900px
-  breakpoint the panel becomes a right-slide drawer toggled by a
-  composer footer icon (``#meta-drawer-btn`` in ``#footer-tools``,
-  right after the burger, so it steals no chat space), dismissed by
-  its close button, the backdrop or Escape.
+  breakpoint the panel becomes a card that fills the window, slid in
+  from the right by a composer footer icon (``#meta-drawer-btn`` in
+  ``#footer-tools``, right after the burger, so it steals no chat
+  space) and dismissed by its close button or Escape.
 
 No mocks, patches or fakes: a real HTTP server serves the real assets
 to a real browser.
@@ -195,13 +199,40 @@ def _open_desktop_page(browser: Browser, url: str, width: int) -> Page:
     return page
 
 
+# A task on screen, as a run brings one: the daemon echoes the task's
+# text, and the run's `clear` opens the transcript with that text.
+_SHOW_TASK_JS = """
+() => {
+  const deliver = data => window.dispatchEvent(new MessageEvent('message', {data}));
+  deliver({type: 'setTaskText', text: 'Count the words of the README'});
+  deliver({type: 'clear'});
+}
+"""
+
+# The header of the Task Info line where it stands in the chat: straight
+# after the text of the task on screen.
+_TASK_INFO_HEADER = "#output > .task-panel + #task-info > .tc-h"
+
+
+def _open_task_info(page: Page) -> None:
+    """Put a task on screen and open its Task Info line, which comes
+    folded, by a click on the line's header."""
+    page.evaluate(_SHOW_TASK_JS)
+    header = page.locator(_TASK_INFO_HEADER)
+    assert header.get_attribute("aria-expanded") == "false"
+    assert page.locator("#meta-list").is_hidden()
+    header.click()
+    assert header.get_attribute("aria-expanded") == "true"
+    page.wait_for_selector("#meta-list", state="visible")
+
+
 @pytest.mark.parametrize("width", DESKTOP_WIDTHS)
 def test_meta_panel_docked_right_at_one_fifth(
     browser: Browser,
     remote_url: str,
     width: int,
 ) -> None:
-    """The task-info panel hugs the right edge at window width / 5 and
+    """The side panel hugs the right edge at window width / 5 and
     the chat column stops at the panel's resize handle, which ends
     where the panel begins."""
     page = _open_desktop_page(browser, remote_url, width)
@@ -211,7 +242,7 @@ def test_meta_panel_docked_right_at_one_fifth(
         assert layout["width"] == pytest.approx(
             width * PANEL_FRACTION, abs=1,
         ), (
-            f"the task-info panel must take one fifth of the {width}px "
+            f"the side panel must take one fifth of the {width}px "
             f"window, got {layout['width']}px"
         )
         assert layout["right"] == pytest.approx(width, abs=1), layout
@@ -223,18 +254,21 @@ def test_meta_panel_docked_right_at_one_fifth(
         page.close()
 
 
-def test_meta_panel_replaces_the_top_status_bar(
+def test_the_task_info_line_replaces_the_top_status_bar(
     browser: Browser,
     remote_url: str,
 ) -> None:
-    """Desktop hides #tab-status-bar; the panel carries the values."""
+    """Desktop hides #tab-status-bar; the Task Info line of the chat
+    carries the values, and the side panel none of them."""
     page = _open_desktop_page(browser, remote_url, 1280)
     try:
         layout = page.evaluate(_META_LAYOUT_JS)
         assert layout["statusBarHidden"] is True, (
-            "the meta values must move into the task-info panel INSTEAD "
+            "the meta values must be rows of the Task Info line INSTEAD "
             "of rendering at the top of the chat panel"
         )
+        assert page.locator("#task-info #meta-list").count() == 1
+        assert page.locator("#meta-panel").locator("#meta-list, .meta-item").count() == 0
     finally:
         page.close()
 
@@ -243,15 +277,20 @@ def test_meta_values_render_as_a_bulleted_list(
     browser: Browser,
     remote_url: str,
 ) -> None:
-    """The panel lists the live status values (Tokens / Cost / Steps /
-    Time), the Machine row, Workdir / Max budget, then the task's own
-    settings (User / Date / Base model / Chat id / Task id / Parent
-    task / Agent / Tags) as real ``<ul>`` bullet items, with no
+    """A chat with no task yet has the Task Info line folded at the head
+    of its welcome page.  The line of
+    the task on screen, opened, lists the live status values (Tokens /
+    Cost / Steps / Time), the Machine row, Workdir / Max budget, then
+    the task's own settings (User / Date / Model / Chat id / Task id /
+    Parent task / Agent / Tags) as real ``<ul>`` bullet items, with no
     Parallel mode row.  The User row starts hidden until a task names
     its user and the Parent-task row until a parent id arrives; the
     Agent row stays hidden for a plain run."""
     page = _open_desktop_page(browser, remote_url, 1280)
     try:
+        assert page.locator("#welcome > #task-info > .collapse-header").is_visible()
+        assert page.locator("#task-info-body").is_hidden()
+        _open_task_info(page)
         listing = page.evaluate(_META_LIST_JS)
         assert listing["tag"] == "UL"
         assert listing["listStyle"] == "disc", (
@@ -278,15 +317,15 @@ def test_meta_values_render_as_a_bulleted_list(
             "Max budget:",
             "User:",
             "Date:",
-            "Base model:",
+            "Model:",
             "Chat id:",
             "Task id:",
             "Parent task:",
             "Agent:",
             "Tags:",
         ], listing
-        # Before any task ran the numeric values show the em-dash
-        # placeholder and the time mirrors the "Ready" status.
+        # Before the task reports its usage the numeric values show the
+        # em-dash placeholder and the time mirrors the "Ready" status.
         assert listing["values"][:3] == ["\u2014"] * 3, listing
         assert listing["values"][3] == "Ready", listing
         # The Machine row names the machine the chat's tasks run on
@@ -294,26 +333,113 @@ def test_meta_values_render_as_a_bulleted_list(
         # daemon's replies); this static page gets no reply, so it
         # shows the placeholder.
         assert listing["values"][4] == "\u2014", listing
-        # And so does the Tags row while the panel shows no task.
+        # And so does the Tags row of a task that has no tag.
         assert listing["values"][-1] == "\u2014", listing
         # No value is bold.
         assert set(listing["weights"]) == {"400"}, listing
+        # A known id is a link-like button in the accent colour; a
+        # plain value is not.
+        colors = page.evaluate(_ID_COLORS_JS)
+        assert colors["chat"] == colors["accent"] == colors["task"], colors
+        assert colors["chat"] != colors["machine"], colors
     finally:
         page.close()
 
 
-def test_status_values_mirror_live_into_the_panel(
+_ID_COLORS_JS = """
+() => {
+  const tab = window._testApi.getActiveTabId();
+  window._testApi.processEvent({type: 'task_settings', tabId: tab,
+    taskId: 'feedbeef22', settings: {chat_id: 'c0ffee0011', task_id: 'feedbeef22'}});
+  const color = id => getComputedStyle(document.getElementById(id)).color;
+  const probe = document.createElement('span');
+  probe.style.color = 'var(--accent)';
+  document.body.appendChild(probe);
+  const accent = getComputedStyle(probe).color;
+  probe.remove();
+  return {chat: color('meta-chat-id'), task: color('meta-task-id'),
+          machine: color('meta-machine'), accent};
+}
+"""
+
+# Where characters start..end of the shown Task id are on screen: a
+# point just inside each end of the run, and its middle line.
+_ID_TEXT_SPAN_JS = """
+([start, end]) => {
+  const text = document.getElementById('meta-task-id').firstChild;
+  const range = document.createRange();
+  range.setStart(text, start);
+  range.setEnd(text, end);
+  const box = range.getBoundingClientRect();
+  return [box.left + 1, box.right - 1, box.top + box.height / 2];
+}
+"""
+
+_ID_GESTURE_RESULT_JS = """
+() => [String(window.getSelection()),
+       document.getElementById('task-input').value]
+"""
+
+
+def _drag_over_task_id(page: Page, start: int, end: int) -> list[str]:
+    """Drag the mouse over characters *start*..*end* of the shown Task id.
+
+    Returns the text selected and the message box's text after the release.
+    """
+    left, right, y = page.evaluate(_ID_TEXT_SPAN_JS, [start, end])
+    page.mouse.move(left, y)
+    page.mouse.down()
+    page.mouse.move(right, y, steps=4)
+    page.mouse.up()
+    result: list[str] = page.evaluate(_ID_GESTURE_RESULT_JS)
+    return result
+
+
+def test_a_drag_over_an_id_selects_text_and_a_click_inserts_the_id(
+    browser: Browser,
+    remote_url: str,
+) -> None:
+    """A gesture that selects text of the shown Task id (to copy it)
+    inserts nothing, whether or not text of the id was selected
+    before: a drag, a second drag elsewhere in the id, a Shift+click
+    that moves the selection's end.  A click on the selected text
+    inserts the id.
+
+    The page also compares the selected text, which guards a selection
+    of several ranges (Firefox's Ctrl+drag); Chromium's has one range,
+    so no gesture here changes the text and keeps both end points.
+    """
+    page = _open_desktop_page(browser, remote_url, 1280)
+    try:
+        _open_task_info(page)
+        page.evaluate(_ID_COLORS_JS)
+        assert _drag_over_task_id(page, 4, 7) == ["bee", ""]
+        assert _drag_over_task_id(page, 1, 3) == ["ee", ""]
+        left, right, y = page.evaluate(_ID_TEXT_SPAN_JS, [1, 6])
+        page.keyboard.down("Shift")
+        page.mouse.click(right, y)
+        page.keyboard.up("Shift")
+        assert page.evaluate(_ID_GESTURE_RESULT_JS) == ["eedbe", ""]
+        page.mouse.click((left + right) / 2, y)
+        assert page.evaluate(_ID_GESTURE_RESULT_JS) == ["", "feedbeef22"]
+    finally:
+        page.close()
+
+
+def test_status_values_mirror_live_into_the_task_info_line(
     browser: Browser,
     remote_url: str,
 ) -> None:
     """Writes to the status-bar spans (as the app does while a task
-    runs) appear in the panel's bullets, with labels stripped and the
-    timer color carried over.  The status bar's machine span is NOT
-    mirrored: the Machine row is painted from the daemon's configData
-    / tabMachine replies (taskPanelSettingsInfo.test.js), so a bare
-    DOM write to the span leaves the row alone."""
+    runs) appear in the bullets of the open Task Info line, with labels
+    stripped and the timer color carried over.  The status bar's
+    machine span is NOT mirrored: the Machine row is painted from the
+    daemon's configData / tabMachine replies
+    (taskPanelSettingsInfo.test.js), so a bare DOM write to the span
+    leaves the row alone."""
     page = _open_desktop_page(browser, remote_url, 1280)
     try:
+        _open_task_info(page)
         page.evaluate(_WRITE_STATUS_JS)
         page.wait_for_function(
             "() => document.getElementById('meta-tokens')"
@@ -330,6 +456,8 @@ def test_status_values_mirror_live_into_the_panel(
         )
         assert mirrored["machine"] == "\u2014", mirrored
         assert "build-host-42" not in mirrored["listText"], mirrored
+        for row in ("tokens", "cost", "steps", "time", "machine"):
+            assert page.locator(f"#meta-{row}").is_visible(), row
     finally:
         page.close()
 
@@ -371,9 +499,6 @@ _MOBILE_LAYOUT_JS = """
     btnSize: [btnRect.width, btnRect.height],
     menuBtnSize: [menuRect.width, menuRect.height],
     appWidth: app.width,
-    overlayOpen: document
-      .getElementById('meta-overlay')
-      .classList.contains('open'),
     focusedId: document.activeElement && document.activeElement.id,
   };
 }
@@ -398,8 +523,8 @@ def test_mobile_hides_status_bar_and_parks_the_drawer_offscreen(
     browser: Browser,
     remote_url: str,
 ) -> None:
-    """Below the 900px breakpoint the status bar STAYS hidden (the
-    drawer carries its values) and the panel waits off-screen right,
+    """Below the 900px breakpoint the status bar STAYS hidden (the Task
+    Info line carries its values) and the panel waits off-screen right,
     inert, behind a toggle that lives among the composer's footer icons
     (in #footer-tools right after the burger, on its row and sized like
     it, below the chat transcript) so it never shrinks the chat area."""
@@ -407,8 +532,8 @@ def test_mobile_hides_status_bar_and_parks_the_drawer_offscreen(
     try:
         layout = page.evaluate(_MOBILE_LAYOUT_JS)
         assert layout["statusBarHidden"] is True, (
-            "the top status bar must stay hidden on mobile; the drawer "
-            f"shows those values instead: {layout}"
+            "the top status bar must stay hidden on mobile; the Task Info "
+            f"line shows those values instead: {layout}"
         )
         assert layout["position"] == "fixed", layout
         assert layout["panelLeft"] >= layout["viewport"] - 1, (
@@ -425,8 +550,10 @@ def test_mobile_hides_status_bar_and_parks_the_drawer_offscreen(
         assert layout["btnSameRowAsMenuBtn"] is True, (
             f"the toggle must share the burger's footer row: {layout}"
         )
-        assert layout["btnSize"] == layout["menuBtnSize"] == [36, 36], (
-            f"the toggle must be a 36px footer icon like the burger: {layout}"
+        # The window is narrow but a mouse's (no touch): the composer's
+        # icons are 28px for a mouse at any width, 36px for a finger.
+        assert layout["btnSize"] == layout["menuBtnSize"] == [28, 28], (
+            f"the toggle must be a 28px footer icon like the burger: {layout}"
         )
         assert layout["btnBelowTranscript"] is True, (
             f"the toggle must not steal space from the chat transcript: {layout}"
@@ -442,8 +569,8 @@ def test_mobile_drawer_slides_in_from_the_right_and_dismisses(
     browser: Browser,
     remote_url: str,
 ) -> None:
-    """The footer button slides the drawer in over the chat (backdrop
-    up, focus on the close button); close button, Escape and backdrop
+    """The footer button slides the card in over the chat, which it
+    covers (focus on the close button); the close button and Escape
     each dismiss it, handing focus back to the toggle."""
     page = _open_mobile_page(browser, remote_url)
     try:
@@ -457,11 +584,10 @@ def test_mobile_drawer_slides_in_from_the_right_and_dismisses(
         assert layout["panelRight"] == pytest.approx(
             _MOBILE_WIDTH, abs=1,
         ), f"the open drawer must hug the right edge: {layout}"
-        assert layout["panelWidth"] < _MOBILE_WIDTH, (
-            f"the drawer overlays, not replaces, the chat: {layout}"
+        assert layout["panelWidth"] == pytest.approx(_MOBILE_WIDTH, abs=1), (
+            f"the open card fills the window: {layout}"
         )
         assert layout["btnExpanded"] == "true", layout
-        assert layout["overlayOpen"] is True, layout
         assert layout["focusedId"] == "meta-close", layout
 
         # Dismissal 1: the drawer's own close button.
@@ -472,7 +598,6 @@ def test_mobile_drawer_slides_in_from_the_right_and_dismisses(
         )
         layout = page.evaluate(_MOBILE_LAYOUT_JS)
         assert layout["inert"] is True, layout
-        assert layout["overlayOpen"] is False, layout
         assert layout["focusedId"] == "meta-drawer-btn", (
             f"closing must hand focus back to the toggle: {layout}"
         )
@@ -484,18 +609,6 @@ def test_mobile_drawer_slides_in_from_the_right_and_dismisses(
             ".classList.contains('open')"
         )
         page.keyboard.press("Escape")
-        page.wait_for_function(
-            "() => !document.getElementById('meta-panel')"
-            ".classList.contains('open')"
-        )
-
-        # Dismissal 3: the backdrop.
-        page.click("#meta-drawer-btn")
-        page.wait_for_function(
-            "() => document.getElementById('meta-panel')"
-            ".classList.contains('open')"
-        )
-        page.click("#meta-overlay", position={"x": 5, "y": 450})
         page.wait_for_function(
             "() => !document.getElementById('meta-panel')"
             ".classList.contains('open')"

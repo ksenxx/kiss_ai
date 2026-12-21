@@ -29,20 +29,20 @@ _MEDIA_DIR = (
 class TestGitCommitButtonWiring(unittest.TestCase):
     """The page carries the button and posts the command."""
 
-    def test_button_markup_on_the_task_info_strip(self) -> None:
+    def test_button_markup_in_the_more_menu(self) -> None:
         html = (_MEDIA_DIR / "chat.html").read_text(encoding="utf-8")
-        i_strip = html.find('id="meta-footer"')
+        i_menu = html.find('id="more-menu"')
         i_btn = html.find('id="autocommit-btn"')
-        i_resizer = html.find('id="meta-resizer"')
-        self.assertGreater(i_strip, -1)
+        i_menu_end = html.find("</div>", i_menu)
+        self.assertGreater(i_menu, -1)
         self.assertTrue(
-            i_strip < i_btn < i_resizer,
-            "button must be on the strip under the task-info panel",
+            i_menu < i_btn < i_menu_end,
+            "button must be a line of the composer's ... menu",
         )
         tag = html[html.rfind("<button", 0, i_btn) : html.index(">", i_btn) + 1]
         self.assertIn('data-tooltip="Git commit"', tag)
         self.assertIn('aria-label="Git commit"', tag)
-        self.assertIn('class="sidebar-tool-btn"', tag)
+        self.assertIn('class="more-menu-item"', tag)
 
     def test_main_js_posts_autocommit_action(self) -> None:
         # Since 81905ace3 (editor-title git-commit button) the click

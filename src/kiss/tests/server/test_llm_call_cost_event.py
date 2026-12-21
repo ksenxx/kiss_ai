@@ -44,6 +44,7 @@ class _ScriptedModel:
     clears_tool_uses_in_bulk = Model.clears_tool_uses_in_bulk
     keeps_reasoning_turns = Model.keeps_reasoning_turns
     compacts_whole_turns = Model.compacts_whole_turns
+    response: Any = object()  # what a call returns as the provider's response
 
     def __init__(
         self, usage: tuple[int, ...], raise_partial: bool = False, raise_unbilled: bool = False
@@ -68,7 +69,7 @@ class _ScriptedModel:
             raise RuntimeError("truncated after billing")
         if self.raise_unbilled:
             raise RuntimeError("connection reset before any usage")
-        return [{"name": "finish", "arguments": {"result": "ok"}}], "done", object()
+        return [{"name": "finish", "arguments": {"result": "ok"}}], "done", self.response
 
     def take_partial_usage_response(self) -> Any:
         partial, self._partial = self._partial, None
@@ -129,6 +130,8 @@ class TestAgentEmitsLlmCall:
         assert call["output_tokens"] == 100
         assert call["cache_read"] == 300
         assert call["cache_write"] == 20 and "cache_write_long" not in call
+        assert "provider" not in call  # the response names none
+        assert "ping" not in call  # the step's own call, not a keep-alive ping
         assert call["cost"] == pytest.approx(expected_cost)
         assert call["cost"] == pytest.approx(agent.budget_used)
         assert isinstance(call["duration_ms"], int) and call["duration_ms"] >= 0
@@ -157,6 +160,16 @@ class TestAgentEmitsLlmCall:
         assert call["cost"] == pytest.approx(calculate_cost("gpt-4o-mini", 1000, 100, 300, 20, 500))
         assert agent.last_call_usage is not None
         assert agent.last_call_usage["cache_write_long"] == 500
+
+    def test_the_provider_a_response_names_is_recorded(self) -> None:
+        # OpenRouter serves one model id from several upstream providers,
+        # each with a prompt cache of its own.
+        printer = _recording_printer()
+        model = _ScriptedModel((1000, 100, 300, 20))
+        model.response = {"provider": "Google"}
+        _agent(model, printer)._execute_step()
+        (call,) = [e for e in printer.stop_recording() if e["type"] == "llm_call"]
+        assert call["provider"] == "Google"
 
     def test_seven_field_usage_and_no_printer(self) -> None:
         agent = _agent(_ScriptedModel((10, 5, 0, 0, 0, 7, 3)), None)

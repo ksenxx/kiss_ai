@@ -13,7 +13,7 @@ const {installTokenisedCss} = require('./designTokens');
 const MEDIA = path.join(__dirname, '..', 'media');
 
 // The page scripts in the order chat.html loads them.  makePage evals the
-// three the chat always needs plus whatever `extraScripts` names, in this
+// four the chat always needs plus whatever `extraScripts` names, in this
 // order, so a suite gets the same globals the browser page has.  A suite
 // of a part of the page that not every installation has names the
 // scripts of that part with addPageScripts.
@@ -37,11 +37,13 @@ const PAGE_SCRIPTS = [
   'kissSounds.js',
   'machinesPane.js',
   'textAutocomplete.js',
+  'searchSelect.js',
+  'dragDrop.js',
   'main.js',
   'panelExpand.js',
   'voice.js',
 ];
-const DEFAULT_SCRIPTS = ['panelCopy.js', 'api.js', 'main.js'];
+const DEFAULT_SCRIPTS = ['panelCopy.js', 'api.js', 'dragDrop.js', 'main.js'];
 
 /**
  * Name further page scripts, which chat.html loads in this order right
@@ -97,7 +99,10 @@ function chatHtml(opts) {
  *   (jsdom ignores its own `userAgent` option, so it is defined on the
  *   navigator) and a jsdom `VirtualConsole` to receive the page's
  *   console output and jsdom errors (a `location.reload()` surfaces
- *   there as a "Not implemented: navigation" error).
+ *   there as a "Not implemented: navigation" error).  `compactMode`
+ *   is the Compact mode setting the browser kept (default `'off'`:
+ *   the suites read the transcript without the mode, which is on by
+ *   default; `null` keeps nothing, as a new browser does).
  * @returns {object} The window.
  */
 function newDom(opts) {
@@ -107,12 +112,16 @@ function newDom(opts) {
     url = 'https://localhost/',
     userAgent,
     virtualConsole,
+    compactMode = 'off',
   } = opts || {};
   const domOpts = {runScripts, pretendToBeVisual: true};
   if (url) domOpts.url = url;
   if (virtualConsole) domOpts.virtualConsole = virtualConsole;
   const dom = new JSDOM(chatHtml(opts), domOpts);
   const win = dom.window;
+  if (url && compactMode !== null) {
+    win.localStorage.setItem('kissCompactMode', compactMode);
+  }
   if (userAgent) {
     Object.defineProperty(win.navigator, 'userAgent', {
       value: userAgent,
@@ -150,7 +159,7 @@ function installRecordingTransport(win, initialState) {
 
 /**
  * Build a jsdom chat page running the real panelCopy.js + api.js +
- * main.js over a recording transport.
+ * dragDrop.js + main.js over a recording transport.
  *
  * @param {{bodyClass?: string, modelName?: string, placeholders?: object,
  *   url?: string|null, userAgent?: string, initialState?: object,
@@ -202,7 +211,7 @@ function makePage(opts) {
   return {win, posted, getState};
 }
 
-/** Eval panelCopy.js, api.js and main.js into *win*, in that order. */
+/** Eval panelCopy.js, api.js, dragDrop.js and main.js into *win*, in that order. */
 function loadPageScripts(win) {
   for (const name of DEFAULT_SCRIPTS) {
     win.eval(fs.readFileSync(path.join(MEDIA, name), 'utf8'));
@@ -725,6 +734,26 @@ function pickMachine(win, value) {
 }
 
 /**
+ * The button of a drop-down of the bottom strip: what the user sees
+ * and presses in place of the select `#selectId`, which is never shown
+ * (`chat-machine`, `chat-workdir` or `chat-project`).
+ */
+function stripButton(win, selectId) {
+  const button = byId(win, selectId + '-wrap').querySelector(
+    '.strip-select-btn',
+  );
+  assert.ok(button, `#${selectId} has a button`);
+  return button;
+}
+
+/** The entry that button shows: the text of its `.strip-select-label`. */
+function stripLabel(win, selectId) {
+  const label = stripButton(win, selectId).querySelector('.strip-select-label');
+  assert.ok(label, `the button of #${selectId} has a label`);
+  return label.textContent;
+}
+
+/**
  * Open a chat on a running `task` the way the daemon does when the user
  * submits a prompt, up to the prompt echo: an empty `task_events` for the
  * chat, then `status running`.  `posted` is the page's ledger (for its
@@ -1148,8 +1177,8 @@ function sendTabsState(win, entries) {
 /**
  * Give `win` the xterm.js stand-ins terminalTab.js drives (jsdom has
  * neither xterm nor ResizeObserver): a `Terminal` that keeps the options
- * it was made with, what it is written, its focus count, its key / data
- * / resize callbacks and its disposal; a `FitAddon` that counts its
+ * it was made with, what it is written and pasted, its focus count, its
+ * key / data / resize callbacks and its disposal; a `FitAddon` that counts its
  * fits; a `ResizeObserver` that keeps its callback and its
  * disconnection.
  *
@@ -1166,6 +1195,7 @@ function installXtermStub(win) {
       this.rows = 24;
       this.options = Object.assign({}, options);
       this.written = '';
+      this.pasted = [];
       this.focused = 0;
       this.disposed = false;
       terminals.push(this);
@@ -1177,6 +1207,9 @@ function installXtermStub(win) {
     }
     write(text) {
       this.written += text;
+    }
+    paste(text) {
+      this.pasted.push(text);
     }
     onData(cb) {
       this.dataCb = cb;
@@ -1218,9 +1251,12 @@ function installXtermStub(win) {
 /**
  * Lay out #output, which jsdom does not: a `viewH` px tall, 400 px wide
  * scroller whose element children stack from its top, `heightOf(child)`
- * px each, shifted up by its scrollTop.  It is installed on the element
- * prototype, so it works before or after the page scripts run; every
- * other element keeps jsdom's empty geometry.
+ * px each, shifted up by its scrollTop.  The task panel that opens a
+ * neighbour's container (`.adjacent-task`: its first child) starts
+ * 20 px under the container's top, as in the app (the container's
+ * border and padding, the panel's margin), and is 40 px tall.  It is
+ * installed on the element prototype, so it works before or after the
+ * page scripts run; every other element keeps jsdom's empty geometry.
  */
 function stackOutputLayout(win, heightOf, viewH) {
   const proto = win.Element.prototype;
@@ -1248,14 +1284,22 @@ function stackOutputLayout(win, heightOf, viewH) {
   });
   proto.getBoundingClientRect = function () {
     if (isOutput(this)) return rect(0, viewH);
-    const O = this.parentElement;
+    const parent = this.parentElement;
+    const opensNeighbour =
+      !!parent &&
+      parent.classList.contains('adjacent-task') &&
+      parent.firstElementChild === this;
+    const own = opensNeighbour ? parent : this;
+    const O = own.parentElement;
     if (!O || !isOutput(O)) return jsdomRect.call(this);
     let top = 0;
     for (const row of O.children) {
-      if (row === this) break;
+      if (row === own) break;
       top += heightOf(row);
     }
-    return rect(top - O.scrollTop, heightOf(this));
+    return opensNeighbour
+      ? rect(top - O.scrollTop + 20, 40)
+      : rect(top - O.scrollTop, heightOf(own));
   };
 }
 
@@ -1394,6 +1438,8 @@ module.exports = {
   rowsByTitle,
   answering,
   pickMachine,
+  stripButton,
+  stripLabel,
   lastMsg,
   snapshotEntry,
   nextFrames,

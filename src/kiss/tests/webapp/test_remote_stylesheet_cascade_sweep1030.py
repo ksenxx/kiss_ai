@@ -309,8 +309,8 @@ _UNREACHABLE_JS = """
 """
 
 
-# Where the sign-in panel lies in the window: the chat header, the
-# panel's row, its box, the transcript and the composer, each as
+# Where the sign-in panel lies in the window: the panel's row, its box,
+# the transcript, the composer and the strip under it, each as
 # [top, bottom], and how much of the panel's content its row scrolls.
 _SIGNIN_PANEL_JS = """
 () => {
@@ -320,9 +320,9 @@ _SIGNIN_PANEL_JS = """
   };
   const panel = document.getElementById('signin-modal');
   return {
-    window: innerHeight, header: span('#chat-header'), panel: span('#signin-modal'),
+    window: innerHeight, panel: span('#signin-modal'),
     box: span('#signin-modal .auth-modal-content'),
-    transcript: span('#output'), composer: span('#input-area'),
+    transcript: span('#output'), composer: span('#input-area'), strip: span('#bottom-strip'),
     scrolls: panel.scrollHeight - panel.clientHeight,
   };
 }
@@ -334,12 +334,12 @@ def test_sign_in_panel_in_a_short_window_stays_inside_it_and_scrolls_to_its_butt
 ) -> None:
     """With its paste row open the sign-in panel's box is taller than a
     phone held sideways (568x320, the text three steps up at 16px).
-    The panel is a row under the chat header, in the flow of the page:
-    it stays inside the window, over the transcript and the composer,
-    which stay there too, and scrolls its box: the provider button at
-    its top and "Not now" at its bottom can both be brought under the
-    pointer.  "Not now" closes it, and the transcript has its room
-    back."""
+    The panel is the first row of the chat pane, in the flow of the page:
+    it stays inside the window, over the transcript, the composer and
+    the strip, which stay there too, and scrolls its box: the provider
+    button at its top and "Not now" at its bottom can both be brought
+    under the pointer.  "Not now" closes it, and the transcript has its
+    room back."""
     for _ in range(3):
         page.click('[data-font-step="1"]')
     page.set_viewport_size({"width": 568, "height": 320})
@@ -356,13 +356,14 @@ def test_sign_in_panel_in_a_short_window_stays_inside_it_and_scrolls_to_its_butt
     })
     page.wait_for_selector("#signin-modal-paste", state="visible")
     got = page.evaluate(_SIGNIN_PANEL_JS)
-    header, panel, transcript, composer = (
-        got[key] for key in ("header", "panel", "transcript", "composer")
+    panel, transcript, composer, strip = (
+        got[key] for key in ("panel", "transcript", "composer", "strip")
     )
     assert got["box"][1] - got["box"][0] > got["window"] == 320, got
     assert got["scrolls"] > 0, got
-    assert 0 <= header[0] < header[1] <= panel[0] < panel[1] <= transcript[0], got
-    assert transcript[0] < transcript[1] <= composer[0] < composer[1] <= 320, got
+    assert 0 <= panel[0] < panel[1] <= transcript[0], got
+    assert transcript[0] < transcript[1] <= composer[0] < composer[1] <= strip[0], got
+    assert strip[0] < strip[1] == 320, got
     assert page.evaluate(_UNREACHABLE_JS, [
         "#signin-modal-buttons button", "#signin-modal-paste-input",
         "#signin-modal-paste-btn", "#signin-modal-later",
@@ -496,9 +497,9 @@ def test_inline_form_save_is_the_primary_button_not_the_delete_red(
 
 # Elements whose classes meet in main.js, as computed: a promptlet row
 # (`sidebar-item tricks-item`, its editor `editing`) with its copy
-# button, the prompt toast's field (`kiss-notification-input
-# explorer-input`), a tab of the strip, the Stop button and the folder
-# picker's buttons.
+# button, the text box of a question asked in place, built as main.js
+# builds it (`inline-question-input explorer-input`), a tab of the
+# strip, the Stop button and the folder picker's buttons.
 _MET_CLASSES_JS = """
 () => {
   const wrap = document.createElement('div');
@@ -507,8 +508,10 @@ _MET_CLASSES_JS = """
     '<span class="sidebar-item-text">a promptlet</span>' +
     '<button id="probe-copy" class="sidebar-item-copy"></button></div>' +
     '<div id="probe-trick-edit" class="sidebar-item tricks-item editing"></div>' +
-    '<div class="kiss-notification-field">' +
-    '<input id="probe-prompt" class="kiss-notification-input explorer-input"></div>' +
+    '<div class="inline-question">' +
+    '<div class="inline-question-text">a question</div>' +
+    '<input id="probe-prompt" class="inline-question-input explorer-input">' +
+    '<div class="inline-question-actions"></div></div>' +
     '<div class="folder-picker-actions">' +
     '<button id="probe-cancel" class="folder-picker-cancel">Cancel</button>' +
     '<button id="probe-select" class="folder-picker-select">Select Folder</button>' +
@@ -543,8 +546,8 @@ _MET_CLASSES_JS = """
 
 def test_met_classes_render_as_the_winning_rules_say(page: Page) -> None:
     """Where two classes meet on one element, the later equally specific
-    rule wins: a promptlet row is laid out as a sidebar item, the prompt
-    toast's field as an explorer input, the strip's tabs as the chat
+    rule wins: a promptlet row is laid out as a sidebar item, the text
+    box of a question as an explorer input, the strip's tabs as the chat
     page's, the Stop button has no border, the folder picker's Select
     button takes the primary fill and its Cancel the raised secondary
     one, and a promptlet row's copy button keeps the pointer."""

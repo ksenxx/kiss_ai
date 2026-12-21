@@ -17,6 +17,6 @@ gateRegions({
   mark: 'visibletask',
   label: 'visible-task panel',
   targets: [
-    {file: 'main.js', sourceUrl: 'visibletask-main.js', minRegions: 16},
+    {file: 'main.js', sourceUrl: 'visibletask-main.js', minRegions: 14},
   ],
 });

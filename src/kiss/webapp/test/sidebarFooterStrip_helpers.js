@@ -3,10 +3,10 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// What the suites of the strip under the Chats list and the one under
-// the task-info panel share (sidebarFooterStrip*.test.js): the buttons
-// of the two strips, the tiles of the task-info panel's Apps tab, the
-// rows over the Chats list and the page.
+// What the suites of the strip under the sections of the task-info
+// panel share (sidebarFooterStrip*.test.js): the buttons of the strip,
+// the tiles of that panel's Apps tab, the rows over the Chats list and
+// the page.
 
 'use strict';
 
@@ -20,16 +20,16 @@ const {
   installXtermStub,
 } = require('./simplify2_harness');
 
-// The buttons of the two strips, left to right: each by its id, a font
-// button, which has none, by its step.
-const CHATS_STRIP = [
+// The buttons of the strip (#meta-footer), left to right: each by its
+// id, a font button, which has none, by its step.
+const STRIP_BUTTONS = [
+  'app-refresh-btn',
   'theme-btn',
   'contrast-btn',
   'theme-auto-btn',
   'font-step -1',
   'font-step 1',
 ];
-const INFO_STRIP = ['autocommit-btn', 'create-pr-btn'];
 // The tiles of the Apps tab (#meta-launcher) and the rows over the
 // Chats list, in document order.
 const APP_TILES = ['terminal-btn', 'browser-btn', 'office-btn'];
@@ -82,14 +82,13 @@ function stripButtons(win, id) {
   return Array.from(byId(win, id).querySelectorAll('button'));
 }
 
-/** What CHATS_STRIP and INFO_STRIP call the strip button `btn`. */
+/** What STRIP_BUTTONS calls the strip button `btn`. */
 function buttonName(btn) {
   return btn.id || 'font-step ' + btn.dataset.fontStep;
 }
 
 module.exports = {
-  CHATS_STRIP,
-  INFO_STRIP,
+  STRIP_BUTTONS,
   APP_TILES,
   CHATS_ROWS,
   windows,

@@ -8,7 +8,8 @@ Features on the remote webapp (served by ``RemoteAccessServer``):
 
 1. The inline task panel (``.ev.task-panel``, the first event of a
    task's thread) inherits main.css's look verbatim (the page
-   foreground over the user bubble's neutral wash, with no outline;
+   foreground over the user bubble's neutral wash, under a subtle 1px
+   hairline;
    the remote page merely swaps the palette variables), its text the
    transcript's 14px reading size (``--fs-lg`` of the page's injected
    13px root size).  The event panels likewise keep main.css's
@@ -21,14 +22,10 @@ Features on the remote webapp (served by ``RemoteAccessServer``):
    the Filter and group menu, whose button sits right of the search
    box) is the same flat rows, newest first.  The chat-panel headers
    of the grouped view are plain rows on the list background (the
-   neutral ``--hover`` fill only under the pointer), show one line of
-   text and carry no tooltip.
-3. A chat header and a task panel show ONE line of text, cut with an
-   ellipsis, that ends in the row's buttons (a header's fold chevron
-   and the "…" button, a task panel's "…" button alone); the row's
-   actions are the lines of the "…" button's menu.  A task panel has
-   no fold button and nothing hangs under its text: a task's metadata
-   is in the Task Info panel.
+   neutral ``--hover`` fill only under the pointer) and carry no tooltip.
+3. A chat header and a task panel show an ellipsized title and the
+   row's buttons above a smaller line with the time and machine. Only
+   chat headers have a fold button. The other actions are in a menu.
 
 Static (regex) tests pin the CSS/JS wiring; the live tests boot the
 production ``RemoteAccessServer`` + headless Chromium and assert the
@@ -674,9 +671,8 @@ def test_live_task_panel_typography_and_history_rows(
                     "server-pushed history refresh clobbered the "
                     "injected history row despite the dispatch shield"
                 )
-                # A history panel is the one line of task text: it has
-                # no fold button, there being nothing to unfold.  A
-                # finished task's row carries one delete button (its
+                # Only chat headers have a fold button. A finished
+                # task's row carries one delete button (its
                 # inline Delete / Cancel confirmation stays hidden), in
                 # its "…" menu.
                 buttons_probe = page.evaluate(
@@ -711,6 +707,7 @@ def test_live_task_panel_typography_and_history_rows(
                         const text = row.querySelector(
                             '.sidebar-item-text'
                         );
+                        const sub = row.querySelector('.sidebar-item-sub');
                         const actions = row.querySelector(
                             '.sidebar-item-actions'
                         );
@@ -725,7 +722,7 @@ def test_live_task_panel_typography_and_history_rows(
                             ),
                             spaceAbove: textBox.top - rowBox.top,
                             spaceBelow:
-                                rowBox.bottom - textBox.bottom,
+                                rowBox.bottom - sub.getBoundingClientRect().bottom,
                             actionsOpen:
                                 actions.matches(':popover-open'),
                             actionsHeight:
@@ -750,10 +747,10 @@ def test_live_task_panel_typography_and_history_rows(
                 assert spacing_probe["spaceAbove"] <= 12, (
                     "extra space above the task text in a history panel: " + repr(spacing_probe)
                 )
-                # Nothing lies under the task text: the action strip
-                # is the row's "…" menu, closed and out of the row's
-                # flow, so the same small band is all that remains
-                # below the text.
+                # Nothing lies under the task text and its small line:
+                # the action strip is the row's "…" menu, closed and
+                # out of the row's flow, so the same small band is all
+                # that remains below them.
                 assert spacing_probe["spaceBelow"] <= 12, (
                     "extra space below the task text in a history panel: " + repr(spacing_probe)
                 )
@@ -833,8 +830,8 @@ def test_live_task_panel_typography_and_history_rows(
     )
     # The thinking text is plain text inside the Thoughts panel, with no
     # tint of its own; the task panel alone sits on the user bubble's
-    # neutral wash (--bubble-user-tint: the page foreground at 7%), with
-    # no outline.
+    # neutral wash (--bubble-user-tint: the page foreground at 7%), under
+    # a subtle 1px hairline in the panel border colour.
     assert _alpha_of(probes["thinkBg"]) == 0, (
         "the thinking text paints no background of its own: " + repr(probes)
     )
@@ -844,9 +841,12 @@ def test_live_task_panel_typography_and_history_rows(
     assert 0.06 <= _alpha_of(probes["taskPanelBg"]) <= 0.08, (
         "the task panel wash is 7% of the page foreground: " + repr(probes)
     )
-    assert probes["taskPanelBorderStyle"] == "none", probes
-    assert probes["taskPanelBorderWidth"] == "0px", (
-        "the task panel carries no outline: " + repr(probes)
+    assert probes["taskPanelBorderStyle"] == "solid", probes
+    assert probes["taskPanelBorderWidth"] == "1px", (
+        "the task panel carries a 1px hairline: " + repr(probes)
+    )
+    assert 0 < _alpha_of(probes["taskPanelBorderColor"]) <= 0.3, (
+        "the task panel's hairline is subtle, a faint line: " + repr(probes)
     )
 
     row = probes["row"]
@@ -862,10 +862,10 @@ def test_live_task_panel_typography_and_history_rows(
         f"row background must not be the per-chat pastel; row: {row}"
     )
     # A flat row: no fill of its own; the page's editor.foreground (the
-    # light palette's #0b0b0b, the default theme) rather than a colour
+    # light palette's #0b0f14, the default theme) rather than a colour
     # of its own.
     assert row["backgroundColor"] == "rgba(0, 0, 0, 0)", row
-    assert row["color"] == probes["fgColor"] == "rgb(11, 11, 11)", (
+    assert row["color"] == probes["fgColor"] == "rgb(11, 15, 20)", (
         f"row text must be the editor foreground; row: {row}"
     )
 
@@ -877,20 +877,27 @@ _LONG_TASK = (
 )
 
 # A row of the Chats panel (a chat header or a task panel): its text's
-# line, its "…" button and its menu.
+# line, the small line under it, its "…" button and its menu.
 _PROBE_ROW_LINE_JS = r"""row => {
   const text = row.querySelector(
     ':scope > .sidebar-item-text, :scope > .history-chat-title');
+  const sub = row.querySelector(':scope > .sidebar-item-sub');
   const more = row.querySelector(':scope > .sidebar-item-more');
   const menu = row.querySelector(':scope > .sidebar-item-actions');
   const rowBox = row.getBoundingClientRect();
   const textBox = text.getBoundingClientRect();
+  const subBox = sub.getBoundingClientRect();
   const moreBox = more.getBoundingClientRect();
   return {
     textLines: textBox.height / parseFloat(getComputedStyle(text).lineHeight),
     ellipsized: text.scrollWidth > text.clientWidth
       && getComputedStyle(text).textOverflow === 'ellipsis',
-    aroundText: rowBox.height - textBox.height,
+    aroundText: rowBox.height - textBox.height - subBox.height,
+    subText: sub.textContent,
+    subLines: subBox.height / parseFloat(getComputedStyle(sub).lineHeight),
+    subUnderText: subBox.top >= textBox.bottom - 0.5 && subBox.left === textBox.left,
+    subSmaller: parseFloat(getComputedStyle(sub).fontSize)
+      < parseFloat(getComputedStyle(text).fontSize),
     moreOnTextLine: moreBox.top < textBox.bottom && moreBox.bottom > textBox.top,
     moreAfterText: moreBox.left >= textBox.right - 0.5,
     moreInsideRow: moreBox.right <= rowBox.right,
@@ -953,12 +960,16 @@ def _open_row_menu(row: Locator) -> dict[str, Any]:
     return menu
 
 
-def _assert_one_line_row(line: dict[str, Any], what: str) -> None:
+def _assert_two_line_row(line: dict[str, Any], what: str) -> None:
     """*line* (``_PROBE_ROW_LINE_JS``) is one ellipsized line of text
-    ending in the "…" button, with the row's menu closed."""
+    ending in the "…" button, over one smaller line, with the row's
+    menu closed."""
     assert line["textLines"] == pytest.approx(1, abs=0.1), f"{what}: {line}"
     assert line["ellipsized"] is True, f"{what}: a long text is cut with an ellipsis: {line}"
-    assert line["aroundText"] <= 16, f"{what}: the row is as tall as its line of text: {line}"
+    assert line["subLines"] == pytest.approx(1, abs=0.1), f"{what}: {line}"
+    assert line["subUnderText"] is True, f"{what}: the small line is under the text: {line}"
+    assert line["subSmaller"] is True, f"{what}: the small line's font is smaller: {line}"
+    assert line["aroundText"] <= 16, f"{what}: the row is as tall as its two lines: {line}"
     assert line["moreOnTextLine"] and line["moreAfterText"] and line["moreInsideRow"], (
         f'{what}: the "…" button ends the text\'s line: {line}'
     )
@@ -995,13 +1006,13 @@ def _assert_row_menu(
 
 
 @pytest.mark.timeout(180)
-def test_live_history_rows_are_one_line_with_their_actions_in_a_menu(
+def test_live_history_rows_show_time_and_machine_below_the_title(
     tmp_path: Path,
 ) -> None:
     """Served page + real Chromium: a chat header and a task panel of
-    the task history show ONE line - the text, cut with an ellipsis,
-    and at its right end the "…" button, after the fold chevron on a
-    header.  The "…" button opens the row's menu under it: one named
+    the task history show the time and machine under one ellipsized
+    title line. Its right end holds the "…" button, after the fold
+    chevron on a header.  The "…" button opens the row's menu under it: one named
     line per action, the destructive one last, then when the task was
     launched and the machine it ran on (the daemon's own for a task
     that ran here).  Choosing a line closes the menu and acts on the
@@ -1090,6 +1101,26 @@ def test_live_history_rows_are_one_line_with_their_actions_in_a_menu(
                     local_machine_name(), timeout=10000,
                 )
                 local_menu = _open_row_menu(header)
+                # A running task's line counts down the newest estimate
+                # of its time left in days, hours and minutes.
+                page.keyboard.press("Escape")
+                eta_at = page.evaluate("Date.now()") + (26 * 60 + 3) * 60_000 + 30_000
+                page.evaluate(
+                    _INJECT_HISTORY_JS,
+                    {"is_running": True, "machine": "gpu-box", "etaAt": eta_at},
+                )
+                expect(task.locator(".sidebar-item-sub")).to_have_text(
+                    "1d 2h 4m left · gpu-box", timeout=10000,
+                )
+                expect(header.locator(".sidebar-item-sub")).to_have_text(
+                    "1d 2h 4m left · gpu-box", timeout=10000,
+                )
+                # A running row without an estimate (a daemon of an earlier
+                # release sends none) promises none.
+                page.evaluate(_INJECT_HISTORY_JS, {"is_running": True})
+                expect(task.locator(".sidebar-item-sub")).to_have_text(
+                    f"running · {local_machine_name()}", timeout=10000,
+                )
             finally:
                 browser.close()
     finally:
@@ -1100,7 +1131,8 @@ def test_live_history_rows_are_one_line_with_their_actions_in_a_menu(
     if isinstance(thread_error, BaseException):
         raise AssertionError("RemoteAccessServer thread failed") from thread_error
 
-    _assert_one_line_row(header_line, "chat header")
+    _assert_two_line_row(header_line, "chat header")
+    assert re.fullmatch(r"done .+ ago · gpu-box", header_line["subText"]), header_line
     _assert_row_menu(
         header_menu,
         "Chat actions",
@@ -1108,7 +1140,8 @@ def test_live_history_rows_are_one_line_with_their_actions_in_a_menu(
         [r"Last task .+ ago", r"on gpu-box"],
     )
     assert header_menu_left_open is False, "choosing a line closes the menu"
-    _assert_one_line_row(task_line, "task panel")
+    _assert_two_line_row(task_line, "task panel")
+    assert re.fullmatch(r"done .+ ago · gpu-box", task_line["subText"]), task_line
     _assert_row_menu(
         task_menu,
         "Task actions",

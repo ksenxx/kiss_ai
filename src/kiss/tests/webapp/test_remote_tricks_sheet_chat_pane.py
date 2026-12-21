@@ -10,16 +10,16 @@
   promptlet" in the composer's "..." menu) opens in the flow of the
   chat pane, as a row right above the composer: the transcript ends
   where it starts, it stops at the docked history panel on the left
-  and at the docked task-info panel (or, with a file open, the content
+  and at the docked side panel (or, with a file open, the content
   pane) on the right, and nothing dims or covers the page.
 * The Settings panel (``#settings-panel``, opened by the Settings
   row of the Chats panel) opens in the flow of the chat pane too, on
-  the desktop and on the phone layout: a row under the chat header
-  that pushes the transcript down.  The page beside it still takes
+  the desktop and on the phone layout: a row at the top of the chat
+  pane that pushes the transcript down.  The page beside it still takes
   presses, nothing is modal or laid over the window, and the question
   that "Reset Server" asks while a task runs unfolds right under the
   row of that button.
-* Every section header of the task-info panel (Task Info, Explorer,
+* Every section header of the side panel (Machines, Explorer,
   Source Control, Schedule, Apps, Spend ...) is a short row: as tall
   as its 14px icon buttons (the refresh and folder buttons, and the
   expand button of ``media/panelExpand.js``, which is one of them and
@@ -51,12 +51,13 @@ from kiss.tests.webapp.test_workspace_sections import (
 )
 
 _RECT_JS = "sel => document.querySelector(sel).getBoundingClientRect().toJSON()"
+_APP_PADDING_TOP_JS = "parseFloat(getComputedStyle(document.getElementById('app')).paddingTop)"
 
 # A section header's row: its icon buttons (the refresh / folder
 # buttons and the expand button the row ends with) set its height, or
 # its title's line where it shows no button but the expand button
-# (Task Info without a running task), which adds nothing to the row.
-# Under the row is a short gap.
+# (Machines, where its header shows none), which adds nothing to the
+# row.  Under the row is a short gap.
 _ICON_BUTTON_PX = 14.0
 _TITLE_LINE_PX = 12.0
 _HEADER_GAP_PX = 4.0
@@ -97,7 +98,7 @@ def _open_promptlet_sheet(page) -> None:
 def _assert_row_of_chat_pane(page, sheet: str, right_edge: float) -> None:
     """*sheet* is a row of the chat pane, in the flow of the page: right
     of the history panel, left of *right_edge* (the handle of the pane
-    that follows the chat: the task-info panel or, with a file open,
+    that follows the chat: the side panel or, with a file open,
     the content pane), between the transcript, which ends where it
     starts, and the composer, which starts where it ends.  Nothing dims
     the pane: the sheet has no scrim."""
@@ -128,7 +129,7 @@ def test_promptlet_sheet_stays_inside_the_chat_beside_the_docked_panels(browser,
         handle = _rect(page, "#meta-resizer")
         _open_promptlet_sheet(page)
         _assert_row_of_chat_pane(page, "#tricks-panel", handle["left"])
-        # The task-info panel is neither dimmed nor shielded: its
+        # The side panel is neither dimmed nor shielded: its
         # refresh button still works.
         hit = page.evaluate(
             "() => { const b = document.getElementById('meta-apps-refresh');"
@@ -136,7 +137,7 @@ def test_promptlet_sheet_stays_inside_the_chat_beside_the_docked_panels(browser,
             " return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)"
             " === b || b.contains(document.elementFromPoint(r.left + 2, r.top + 2)); }"
         )
-        assert hit, "the Task Info panel must stay reachable while the sheet is open"
+        assert hit, "the side panel must stay reachable while the sheet is open"
         # The sheet's own close button still closes it.
         page.locator("#tricks-panel-close").click()
         page.wait_for_selector("#tricks-panel:not(.open)", state="attached", timeout=5000)
@@ -188,8 +189,8 @@ _TAKES_PRESS_JS = """sel => {
 # What is laid over the page, in the document and in its open shadow
 # trees: the elements marked modal (aria-modal), and the elements that
 # span the whole window without being one of the page's own boxes around
-# the transcript.  A closed drawer's scrim, which a narrow window keeps
-# laid out, neither shows nor takes a press: it covers nothing.
+# the transcript.  One that neither shows nor takes a press covers
+# nothing.
 _LAID_OVER_JS = """() => {
   const transcript = document.getElementById('output');
   const found = {modal: [], covering: []};
@@ -217,18 +218,17 @@ _TASK_RUNS_JS = """() => window.dispatchEvent(new MessageEvent('message', {data:
   type: 'status', tabId: window._testApi.getActiveTabId(), running: true, startTs: Date.now(),
 }}))"""
 
-# The Chats drawer of a narrow window has slid out of it and its scrim has faded.
+# The Chats card of a narrow window has slid out of it.
 _DRAWER_GONE_JS = """() =>
-  document.getElementById('sidebar').getBoundingClientRect().right <= 0
-  && getComputedStyle(document.getElementById('sidebar-overlay')).opacity === '0'"""
+  document.getElementById('sidebar').getBoundingClientRect().right <= 0"""
 
 
 def _open_settings(page, drawer: bool) -> None:
     """Press Settings, a row of the Chats panel, and wait for the settings panel.
 
     *drawer*: the window is narrower than the desktop layout, where the
-    Chats panel is a drawer: its button opens it first, and the press
-    on Settings slides it away again with its scrim.
+    Chats panel is a card over the chat: its button opens it first, and
+    the press on Settings slides it away again.
     """
     if drawer:
         page.locator("#menu-btn").click()
@@ -249,21 +249,27 @@ def _assert_nothing_covers(page, selectors: list[str]) -> None:
 
 @pytest.mark.parametrize("layout", ["desktop", "phone"])
 def test_settings_open_in_the_flow_of_the_chat_pane(browser, harness, layout):
-    """Settings is a row of the chat pane under the chat header, the page
-    beside it stays in use, and the restart question unfolds right under
-    the row of its button.  Nothing is modal or laid over the window."""
+    """Settings is a row at the top of the chat pane, the page beside it
+    stays in use, and the restart question unfolds right under the row
+    of its button.  Nothing is modal or laid over the window."""
     desktop = layout == "desktop"
     context, page, _ = (_open_page if desktop else _open_page_mobile)(browser, harness)
     try:
         closed_chat = _rect(page, "#output")
         _open_settings(page, drawer=not desktop)
-        header, hosts = _rect(page, "#chat-header"), _rect(page, "#chat-panels")
+        hosts, bottom = _rect(page, "#chat-panels"), _rect(page, "#bottom-strip")
         panel, strip = _rect(page, "#settings-panel"), _rect(page, "#tab-status-bar")
         chat, composer = _rect(page, "#output"), _rect(page, "#input-area")
         window_height = page.evaluate("innerHeight")
-        # Under the chat header: only the row of #chat-panels, as tall
-        # as what it shows, lies between them.
-        assert hosts["top"] == pytest.approx(header["bottom"], abs=1), (header, hosts)
+        # At the top of the chat pane, which starts under the row of
+        # the panes' grips on the desktop and under #app's top padding
+        # on the phone: only the row of #chat-panels, as tall as what
+        # it shows, lies over it.
+        pane_top = (
+            _rect(page, '.pane-grip[data-pane="chat"]')["bottom"] if desktop
+            else page.evaluate(_APP_PADDING_TOP_JS)
+        )
+        assert hosts["top"] == pytest.approx(pane_top, abs=1), (pane_top, hosts)
         assert panel["top"] == pytest.approx(hosts["bottom"], abs=1), (hosts, panel)
         # Above the transcript (only the status strip of a running task
         # lies between them), which it pushed down by its own height.
@@ -279,15 +285,18 @@ def test_settings_open_in_the_flow_of_the_chat_pane(browser, harness, layout):
             assert panel["left"] >= _rect(page, "#sidebar")["right"] - 1, panel
             assert panel["right"] <= _rect(page, "#meta-panel")["left"] + 1, panel
         # It leaves the transcript a strip of its own and the composer
-        # its place at the bottom of the window.
+        # its place over the strip that ends the window.
         assert panel["height"] <= 0.6 * window_height + 1, panel
         assert chat["height"] >= 90, chat
         assert chat["bottom"] == pytest.approx(composer["top"], abs=1), (chat, composer)
-        assert composer["bottom"] <= window_height + 1, composer
+        assert composer["bottom"] == pytest.approx(bottom["top"], abs=1), (composer, bottom)
+        assert bottom["bottom"] == pytest.approx(window_height, abs=1), bottom
         beside = ["#output", "#task-input", "#send-btn"]
         if desktop:
-            # A button of each docked panel.
-            beside += ["#chats-refresh-btn", "#autocommit-btn"]
+            # A row of the docked Chats panel; of the docked task-info
+            # panel the first section's toggle and the refresh button
+            # of its strip.
+            beside += ["#new-chat-row", "#meta-users .meta-section-toggle", "#app-refresh-btn"]
         else:
             # The buttons of the two drawers that the panels are here.
             beside += ["#menu-btn", "#meta-drawer-btn"]
@@ -384,19 +393,22 @@ def test_closed_drawers_are_out_of_the_tab_order(browser, harness):
         context.close()
 
 
-def test_task_info_section_headers_are_short_rows_their_expand_button_adds_nothing_to(
+def test_side_panel_section_headers_are_short_rows_their_expand_button_adds_nothing_to(
     browser, harness,
 ):
     context, page, _ = _open_page(browser, harness)
     try:
-        page.wait_for_selector("#meta-panel", state="visible")
+        page.wait_for_selector("#meta-recommendations", state="visible", timeout=30000)
         bands = page.evaluate(_HEADER_BANDS_JS)
         ids = {b["id"] for b in bands}
-        assert {"meta-section-info", "meta-explorer", "meta-apps"} <= ids, bands
-        # Task Info shows no button but its expand button; of the other
-        # sections only Machines (#meta-users) may show none.
+        assert {"meta-users", "meta-explorer", "meta-apps", "meta-recommendations"} <= ids, bands
+        # Task Info is no section of the panel.  Of its sections only
+        # Machines (#meta-users) and Recommendations, which the daemon's
+        # answer brought on show, may show no button but their expand
+        # button.
+        assert "meta-section-info" not in ids, bands
         bare = {b["id"] for b in bands if not b["hasButton"]}
-        assert {"meta-section-info"} <= bare <= {"meta-section-info", "meta-users"}, bands
+        assert bare <= {"meta-users", "meta-recommendations"}, bands
         for band in bands:
             row = _ICON_BUTTON_PX if band["hasButton"] else _TITLE_LINE_PX
             assert band["row"] == pytest.approx(row, abs=0.01), (

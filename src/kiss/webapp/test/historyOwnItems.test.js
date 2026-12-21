@@ -61,7 +61,7 @@ function ownerButtons(win, chatId) {
   };
 }
 
-/** The Tags row of the Task Info panel: its chips and its controls, by name. */
+/** The Tags row of the Task Info line: its chips and its controls, by name. */
 function tagsRow(win) {
   const row = byId(win, 'meta-tags');
   return {

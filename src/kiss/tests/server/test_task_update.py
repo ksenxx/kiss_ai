@@ -2,12 +2,12 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests of the task-info panel's task update
+"""End-to-end tests of the Task Info line's task update
 (:mod:`kiss.server.task_update` and the ``getTaskUpdate`` command).
 
 * :class:`TaskUpdateRunner` is driven through ``poll`` with a scripted
   agent runner whose completion the test controls, so the first update
-  that a task's first poll runs, the lazy five-minute schedule, the
+  that a task's first poll runs, the half-hour schedule, the
   refresh path, the single-run-in-flight rule, the instant each run
   is asked at, the failure path and pruning are all observed from the
   outside.
@@ -21,7 +21,7 @@
   cut out of the answer however it is written, the three finish times
   (the ones the SEA made of the child's numbers, as the history
   records them, counted from the instant the run was asked at) and
-  the sooner refresh they bring.
+  the shared deadline for the next automatic update.
 * ``getTaskUpdate`` is exercised over a live WSS connection and over
   the local channel of a real :class:`RemoteAccessServer`: from the
   start of a task, before its history row is allocated, and never for
@@ -54,6 +54,7 @@ from kiss.agents.sorcar.persistence import (
     _add_task,
     _get_db,
     _rw_lock,
+    _save_task_extra,
 )
 from kiss.agents.sorcar.sea_commands import load_sea
 from kiss.agents.sorcar.sorcar_agent import _agent_usage
@@ -196,9 +197,9 @@ class TestTaskUpdateRunner(unittest.TestCase):
         self.assertEqual(done.sig, f"{done.finished_at:.3f}:0")
         self.assertEqual(done.payload()["updatedAt"], int(done.finished_at * 1000))
         # A fresh report is served from the cache: no new run before
-        # five minutes have passed since this one ended.
+        # thirty minutes have passed since this one ended.
         self.assertEqual(len(sea.calls), 1)
-        self.assertEqual(done.due_at, done.finished_at + 300.0)
+        self.assertEqual(done.due_at, done.finished_at + 1800.0)
         self.assertEqual(done.payload()["dueAt"], int(done.due_at * 1000))
 
     def test_refresh_reruns_and_a_failure_keeps_the_previous_report(self) -> None:
@@ -858,21 +859,16 @@ def _due_in(upd: task_update.TaskUpdate) -> float:
 
 
 @pytest.mark.usefixtures("empty_history")
-def test_real_update_with_an_estimate_is_due_after_half_of_the_time_left(tmp_path: Path) -> None:
-    """Near the task's end the update is refreshed sooner than every five minutes.
+def test_task_updates_keep_the_half_hour_interval_for_every_estimate(tmp_path: Path) -> None:
+    """Even an imminent finish must not trigger an extra automatic call.
 
-    One task's updates, each run through the real child; ``due_at`` is
-    the time before which no unforced poll starts the next run.
-
-    The SEA corrects the child's numbers with the scored estimates of
-    the history, which is that of every test of the process: after one
-    that leaves scored estimates there, the eight minutes of the third
-    answer became eighteen, too far away for a sooner run.
+    Only an explicit refresh can start another run before the deadline.
+    Use an empty history so earlier scored estimates do not change the
+    child's short and long forecasts.
     """
     parent, task_id = _update_parent(tmp_path)
     runner = TaskUpdateRunner()
-    interval = pytest.approx(300.0, abs=0.001)
-    shortest = pytest.approx(task_update.MIN_UPDATE_INTERVAL_S, abs=0.001)
+    interval = pytest.approx(1800.0, abs=0.001)
     script = _child_replies(task_id, [
         "<p>A.</p>",
         "<p>A. Time left: 60-120 min, most likely 90 min.</p>",
@@ -891,12 +887,10 @@ def test_real_update_with_an_estimate_is_due_after_half_of_the_time_left(tmp_pat
         assert far.eta_at > far.finished_at + 2 * task_update.UPDATE_INTERVAL_S
         assert _due_in(far) == interval
 
-        # A few minutes left when the question was asked (the SEA makes
-        # its own estimate of the eight the child stated): the next run is
-        # due after half of what is left of them when the answer is in.
+        # Even a short estimate is not a reason to ask again early.
         near = _run_update(runner, task_id, parent)[2]
-        assert _due_in(near) == pytest.approx((near.eta_at - near.finished_at) / 2, abs=0.001)
-        assert task_update.MIN_UPDATE_INTERVAL_S < _due_in(near) < task_update.UPDATE_INTERVAL_S
+        assert near.finished_at < near.eta_at < near.due_at
+        assert _due_in(near) == interval
         assert near.payload()["dueAt"] == int(near.due_at * 1000)
         # The fingerprint changed with the estimate.
         assert near.eta_at != far.eta_at
@@ -917,18 +911,17 @@ def test_real_update_with_an_estimate_is_due_after_half_of_the_time_left(tmp_pat
         assert failed.sig != near.sig
 
         # About to finish (the SEA's range of "now" ends 0.01 min later, the
-        # least its sentence states): no sooner than the shortest wait
-        # between runs.
+        # least its sentence states): the same interval still applies.
         ending = _run_update(runner, task_id, parent)[2]
         assert (ending.text, ending.error) == ("<p>C.</p>", "")
         assert 0.0 < ending.eta_low_at == ending.eta_at
         assert ending.eta_high_at - ending.eta_at == pytest.approx(0.6, abs=1e-6)
-        assert _due_in(ending) == shortest
+        assert _due_in(ending) == interval
         # An answer that is nothing but the sentence keeps the text and
         # brings its estimate ...
         bare = _run_update(runner, task_id, parent)[2]
         assert bare.text == "<p>C.</p>"
-        assert bare.eta_at > ending.eta_at + 2 * task_update.UPDATE_INTERVAL_S
+        assert bare.eta_at > ending.eta_at + 10 * 60
         assert _due_in(bare) == interval
         # ... and an empty answer keeps the text too, but drops the
         # estimate: it is always the last answer's.
@@ -1091,7 +1084,10 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
         )
         self.sea = _ScriptedSea()
         self._agents: dict[str, Any] = {}
-        self.server._task_updates = TaskUpdateRunner(run_sea=self.sea)
+        agent_server = self.server._agent_server
+        agent_server.task_updates = TaskUpdateRunner(
+            run_sea=self.sea, on_update=agent_server._notify_history_changed,
+        )
         await self.server.start_async()
 
     async def asyncTearDown(self) -> None:
@@ -1252,7 +1248,7 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
             self.sea.release(("<p>Started.</p>", 0.0))
             await asyncio.to_thread(
                 _wait_until,
-                lambda: not self.server._task_updates.poll(task_id, agent).running,
+                lambda: not self.server._agent_server.task_updates.poll(task_id, agent).running,
             )
             now_ms = int(time.time() * 1000)
             _save_subtask_extra(state, task_id, MODEL, "", now_ms - 1000, now_ms)
@@ -1290,6 +1286,22 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
                 "parent_task_id": "the-parent-task", "parent_tab_id": "t-parent",
                 "reviewer": False, "side_channel": side_channel,
             }
+        # Unlike an explicit panel request, a sweep ignores children,
+        # other servers' tasks, and a worker whose row already ended.
+        self._register_task("t-elsewhere")
+        ended = self._register_task("t-ended")
+        _save_task_extra({"endTs": int(time.time() * 1000)}, task_id=ended)
+        self._register_task("t-idle", active=False)
+        self._register_task("t-starting", state_key="not-yet-allocated")
+        for tab in ("t-side", "t-worker", "t-ended", "t-idle", "t-starting"):
+            state = agent_state.find_by_tab(tab)
+            assert state is not None
+            state.admitted_by = self.server._agent_server._admission
+            if tab == "t-worker":
+                state.parent_task_id = "the-parent-task"
+        await asyncio.to_thread(self.server._sweep_task_estimates)
+        self.assertIsNone(self.server._agent_server.task_updates.kept(worker_id))
+        self.assertEqual(self.sea.calls, [])
         ws = await self._connect()
         try:
             polled = await self._poll(ws, {"tabId": "t-side", "token": "5"})
@@ -1307,10 +1319,24 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
         self.assertEqual(self.sea.calls[0][1], worker_id)
 
     async def test_running_task_is_reported_polled_and_refreshed(self) -> None:
+        """An unwatched task gets one update shared by Chats and Task Progress.
+
+        The sweep is the one the daemon runs on its timer. A failure of
+        the notification transport or the worker pool cannot be induced
+        through this connection without replacing those services.
+        """
         task_id = self._register_task("t-run")
+        state = agent_state.find_by_tab("t-run")
+        assert state is not None
+        state.admitted_by = self.server._agent_server._admission
+        state.task_thread = threading.current_thread()
         ws = await self._connect()
         try:
-            # The task has just started: its first poll runs its first update.
+            self.assertNotIn("etaAt", await self._history_row(ws, task_id))
+            # Nobody has opened Task Progress. The first sweep starts it.
+            await asyncio.to_thread(self.server._sweep_task_estimates)
+            await asyncio.to_thread(_wait_until, lambda: len(self.sea.calls) == 1)
+            # Opening the panel during the run must not start a second one.
             first = await self._poll(ws, {"tabId": "t-run", "token": "7"})
             self.assertIs(first["exists"], True)
             self.assertIs(first["running"], True)
@@ -1321,7 +1347,6 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
             self.assertEqual(first["tabId"], "t-run")
             self.assertEqual(first["sig"], "0.000:1")
             self.assertEqual((first["etaLowAt"], first["etaAt"], first["etaHighAt"]), (0, 0, 0))
-            await asyncio.to_thread(_wait_until, lambda: len(self.sea.calls) == 1)
             self.assertEqual(self.sea.calls[0][1], task_id)
             self.assertIs(self.sea.calls[0][0], self._agents[task_id])
 
@@ -1336,12 +1361,12 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
                 "<h4>Progress</h4><p>read 3 files</p>"
                 "<p>Time left: 4-12 min, most likely 8 min.</p>", 0.07,
             ))
-            await asyncio.to_thread(
-                _wait_until,
-                lambda: not self.server._task_updates.poll(
-                    task_id, self._agents[task_id],
-                ).running,
-            )
+            # The history nudge is sent only after the new estimate is available.
+            async with asyncio.timeout(5):
+                while json.loads(await ws.recv()).get("type") != "tasks_updated":
+                    pass
+            row = await self._history_row(ws, task_id)
+            await asyncio.to_thread(self.server._sweep_task_estimates)
             done = await self._poll(
                 ws, {"tabId": "t-run", "knownSig": first["sig"], "token": "7"},
             )
@@ -1354,17 +1379,18 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
             self.assertNotEqual(done["sig"], first["sig"])
             # The answer's time-left sentence arrives as three finish times:
             # the instant the run was asked at plus its 4, 8 and 12 minutes,
-            # to the millisecond.  That is about 8 minutes ahead, and brings
-            # the next run forward to half of that.
+            # to the millisecond. Even with 8 minutes left, the next
+            # automatic update waits half an hour.
             asked_ms = round(self.sea.asked[0] * 1000)
             self.assertEqual(
                 (done["etaLowAt"], done["etaAt"], done["etaHighAt"]),
                 (asked_ms + 4 * 60_000, asked_ms + 8 * 60_000, asked_ms + 12 * 60_000),
             )
+            self.assertEqual(row["etaAt"], done["etaAt"])
             left_ms = done["etaAt"] - done["updatedAt"]
             self.assertGreater(left_ms, 7 * 60_000)
             self.assertLessEqual(left_ms, 8 * 60_000)
-            self.assertLessEqual(abs(done["dueAt"] - done["updatedAt"] - left_ms / 2), 1)
+            self.assertEqual(done["dueAt"] - done["updatedAt"], 30 * 60_000)
             # Still fresh: no new run.
             self.assertEqual(len(self.sea.calls), 1)
 
@@ -1379,7 +1405,7 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
             self.sea.release(("<h4>Progress</h4><p>read 5 files</p>", 0.02))
             await asyncio.to_thread(
                 _wait_until,
-                lambda: self.server._task_updates.poll(
+                lambda: self.server._agent_server.task_updates.poll(
                     task_id, self._agents[task_id],
                 ).text.endswith("5 files</p>"),
             )
@@ -1390,11 +1416,22 @@ class TestGetTaskUpdateOverWss(IsolatedAsyncioTestCase):
             )
             self.assertNotIn("unchanged", last)
             self.assertEqual((last["etaLowAt"], last["etaAt"], last["etaHighAt"]), (0, 0, 0))
+            self.assertEqual((await self._history_row(ws, task_id))["etaAt"], 0)
             # ... and the next run waits the whole interval (whole milliseconds).
             wait_ms = last["dueAt"] - last["updatedAt"]
             self.assertLessEqual(abs(wait_ms - task_update.UPDATE_INTERVAL_S * 1000), 1)
         finally:
+            state.task_thread = None
             await ws.close()
+
+    async def _history_row(self, ws: Any, task_id: str) -> dict[str, Any]:
+        """Send one ``getHistory`` and return *task_id*'s row of its reply."""
+        await ws.send(json.dumps({"type": "getHistory"}))
+        while True:
+            ev: dict[str, Any] = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            if ev.get("type") == "history":
+                rows: dict[str, dict[str, Any]] = {s["task_id"]: s for s in ev["sessions"]}
+                return rows[task_id]
 
 
 class TestGetTaskUpdateOverLocalChannel(unittest.TestCase):
