@@ -97,7 +97,9 @@ for a catalog entry that carries a ``thinking`` level (see
 :func:`_effort_level_for`)."""
 
 
-def _effort_level_for(model_name: str, model_config: dict[str, Any]) -> str | None:
+def _effort_level_for(
+    model_name: str, model_config: dict[str, Any], own_info: ModelInfo | None = None
+) -> str | None:
     """Return the ``output_config.effort`` level to send for *model_name*.
 
     Resolution order:
@@ -118,11 +120,16 @@ def _effort_level_for(model_name: str, model_config: dict[str, Any]) -> str | No
        default because the two differ on Opus 5.5 and Haiku 5.5
        (``medium`` when omitted) and the request must match the catalog.
        Entries that reject the parameter (Haiku 4.5, Sonnet 4.5) carry no
-       ``thinking`` and get none.
+       ``thinking`` and get none.  A Claude model the catalog lists only
+       under its ``bedrock/`` names (one newer than the catalog, added
+       under Custom Models) has no ``claude-*`` entry: *own_info* is
+       read instead.
 
     Args:
         model_name: The catalog model name as passed to the adapter.
         model_config: The adapter's model configuration.
+        own_info: The entry the model itself is registered with, for a
+            *model_name* the catalog does not list.
 
     Returns:
         The effort level string, or ``None`` when nothing selects one.
@@ -135,7 +142,7 @@ def _effort_level_for(model_name: str, model_config: dict[str, Any]) -> str | No
     native = model_config.get("output_config")
     if isinstance(native, dict) and native.get("effort") is not None:
         return str(native["effort"])
-    info = MODEL_INFO.get(model_name)
+    info = MODEL_INFO.get(model_name) or own_info
     if info is not None and info.thinking in ANTHROPIC_EFFORT_LEVELS:
         return str(info.thinking)
     return None
@@ -272,6 +279,9 @@ def _claude_profile(model_name: str) -> ClaudeProfile:
     A generated effort alias (``claude-opus-5-5-medium``) is judged by its
     base id: the alias name itself falls outside the version grammar of
     :func:`_parse_claude_version` and has no catalog flags of its own.
+    So is a name the catalog lacks, whose suffix no ``alias_of`` marker
+    declares (``claude-opus-5-6-medium``, read off a ``bedrock/`` name of
+    a model newer than the catalog): no Claude model id ends in a level.
 
     Args:
         model_name: The catalog model name (``claude-*``, possibly an
@@ -286,6 +296,9 @@ def _claude_profile(model_name: str) -> ClaudeProfile:
     from kiss.core.models.model_info import MODEL_INFO, _strip_thinking_alias
 
     model_name = _strip_thinking_alias(model_name)
+    base, _, level = model_name.rpartition("-")
+    if level in ANTHROPIC_EFFORT_LEVELS and model_name not in MODEL_INFO:
+        model_name = base
     return MODEL_INFO.get(model_name), _parse_claude_version(model_name)
 
 
@@ -1534,6 +1547,8 @@ class AnthropicModel(Model):
         Returns:
             dict[str, Any]: The keyword arguments for the API call.
         """
+        from kiss.core.models.model_info import _name_and_info
+
         kwargs = {
             key: value
             for key, value in self.model_config.items()
@@ -1543,7 +1558,9 @@ class AnthropicModel(Model):
         # the OpenAI adapters); the Messages API wants it as
         # ``output_config.effort`` (precedence: see ``_effort_level_for``).
         kwargs.pop("reasoning_effort", None)
-        effort_level = _effort_level_for(self._catalog_model_name, self.model_config)
+        effort_level = _effort_level_for(
+            self._catalog_model_name, self.model_config, _name_and_info(self)[1]
+        )
         if effort_level is not None:
             output_config = kwargs.get("output_config")
             output_config = dict(output_config) if isinstance(output_config, dict) else {}

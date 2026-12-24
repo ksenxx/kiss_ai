@@ -501,7 +501,8 @@ def _model_and_effort(
         thinking = adapter._model_thinking_level(name, registered)
         base = bedrock_claude_name(base) or bedrock_openai_name(base) or base
     else:
-        entry = info if alias == built else _lookup_model_info(alias, registered)
+        # A Claude model listed only under its Bedrock names has the level of its own entry.
+        entry = (None if alias == built else _lookup_model_info(alias, registered)) or info
         thinking = entry.thinking if entry else None
     # The factory's order: an endpoint of the run's, an OpenAI-compatible vendor, a native route.
     if "base_url" in config or _match_openai_compatible_provider(name):

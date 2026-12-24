@@ -25,15 +25,20 @@ call is made.  The catalog checks run against the bundled ``MODEL_INFO``.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from kiss.core import config as config_module
+from kiss.core.models import model_info
 from kiss.core.models.anthropic_model import (
     ANTHROPIC_EFFORT_LEVELS,
     AnthropicModel,
     _effort_level_for,
 )
+from kiss.core.models.model_families import same_model_and_effort
 from kiss.core.models.model_info import MODEL_INFO, calculate_cost
 
 _PROMPT = "Say hello in one word."
@@ -135,6 +140,45 @@ def test_bedrock_bare_base_sends_the_claude_catalog_level() -> None:
     m.initialize(_PROMPT)
     kw = m._build_create_kwargs()
     assert kw["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("loaded", [True, False], ids=["after restart", "just added"])
+def test_bedrock_model_newer_than_the_catalog_runs_at_its_levels(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, loaded: bool
+) -> None:
+    """A Claude model registered only under ``bedrock/`` names thinks at the level of each.
+
+    Regression: Opus 5.6 in ``MY_MODELS.json`` has no ``claude-*`` entry, so
+    its ``-low`` / ``-medium`` / ``-high`` / ``-max`` names were taken for a
+    model that cannot think and got a forced ``tool_choice``, which it
+    answers with HTTP 400; ``-xhigh`` and the bare name ran at the vendor
+    default.
+    """
+    base = "bedrock/global.anthropic.claude-opus-9-9"
+    prices = {"context_length": 500000, "input_price_per_1M": 4.0, "output_price_per_1M": 20.0}
+    entries: dict[str, dict[str, Any]] = {base: {**prices, "thinking": "high"}}
+    for level in ANTHROPIC_EFFORT_LEVELS:
+        entries[f"{base}-{level}"] = {**prices, "thinking": level, "alias_of": base}
+    path = tmp_path / "MY_MODELS.json"
+    path.write_text(json.dumps(entries))
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", path)
+    if loaded:
+        monkeypatch.setattr(model_info, "MODEL_INFO", model_info._load_model_info())
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "AWS_BEARER_TOKEN_BEDROCK", "bearer")
+
+    for name, entry in entries.items():
+        m = model_info.model(name)
+        assert isinstance(m, AnthropicModel)
+        m.initialize(_PROMPT)
+        kw = m._build_create_kwargs(tools=[{"name": "finish", "input_schema": {"type": "object"}}])
+        assert kw["model"] == "global.anthropic.claude-opus-9-9", name
+        assert kw["thinking"] == {"type": "adaptive", "display": "summarized"}, name
+        assert kw["output_config"] == {"effort": entry["thinking"]}, name
+        assert kw["max_tokens"] == 65536, name
+        assert "tool_choice" not in kw, name
+    # The sub-agent dispatch check compares the level that is sent.
+    assert same_model_and_effort(base, f"{base}-high")
+    assert not same_model_and_effort(base, f"{base}-medium")
 
 
 def test_explicit_reasoning_effort_on_base() -> None:
