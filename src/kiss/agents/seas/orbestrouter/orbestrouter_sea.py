@@ -7,7 +7,7 @@
 Same protocol as :mod:`kiss.agents.seas.bestrouter.bestrouter_sea` (one
 frontier model does the work, a second one reviews it read-only through
 a non-blocking ``run_agent`` on at most 75% of the budget), with every model taken from
-the OpenRouter vendor: :data:`SIMPLE_MODEL` is Claude Opus 5.5 (medium effort) for
+the OpenRouter vendor: :data:`SIMPLE_MODEL` is Claude Opus 5.6 (high effort) for
 simple questions, :data:`PRIMARY_MODEL` is Claude Fable 5.2 (max effort) and
 :data:`REVIEW_MODEL` is GPT-6.2 Astra, all as ``openrouter/...`` catalog
 entries, so one OpenRouter key runs the whole session.
@@ -29,8 +29,8 @@ from typing import Any
 from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.seas.bestrouter.bestrouter_sea import routing_prompt
 
-SIMPLE_MODEL = "openrouter/anthropic/claude-opus-5.5-high"
-"""The model a tab starts on: Claude Opus 5.5 at medium effort via OpenRouter."""
+SIMPLE_MODEL = "openrouter/anthropic/claude-opus-5.6-high"
+"""The model a tab starts on: Claude Opus 5.6 at high effort via OpenRouter."""
 
 PRIMARY_MODEL = "openrouter/anthropic/claude-fable-5.2-max"
 """The model for every other task: Claude Fable 5.2 at max effort via OpenRouter."""

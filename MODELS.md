@@ -1,6 +1,6 @@
 # Models in the bundled catalog
 
-KISS Sorcar ships a catalog of **1304 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
+KISS Sorcar ships a catalog of **1308 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
 
 The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, such as `bedrock/us.anthropic.claude-opus-4-6-v1`, `bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0` or `bedrock/us.openai.gpt-6-astra`) are the Claude and OpenAI GPT ids the updater found in its AWS region (`AWS_REGION`, default `us-east-1`): the system-defined cross-region inference profiles and any Claude foundation model id that accepts on-demand calls there. Each one is a copy of its `claude-*` or `gpt-*` entry (same context length, capabilities and effort suffixes: `-low`/`-medium`/`-high`/`-max` for Claude, `-low`/`-medium`/`-high`/`-xhigh` for GPT) with the prices scaled by Bedrock's regional premium: a `global.` profile costs the same as the direct entry, a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region (`anthropic.`, `openai.`) id of a Claude 4.5-or-later model or of a GPT model 10% more. GPT-5.5 and GPT-5.4 have one Bedrock on-demand rate (the 10%-higher one) on every profile, `global.` included. In AWS GovCloud (US), Claude costs 20% more and OpenAI GPT 32% more than the direct entry. Configure `AWS_BEARER_TOKEN_BEDROCK` or an `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` pair, plus `AWS_REGION`, to use them; re-running the updater on a machine in another region relists the ids that region serves. An id the region serves that is not in the catalog can still be used by name or added under Settings → Custom Models.
 
@@ -10,14 +10,14 @@ The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, s
 | Anthropic | 92 |
 | Amazon Bedrock (`bedrock/*`) | 299 |
 | Gemini | 77 |
-| OpenRouter | 585 |
+| OpenRouter | 589 |
 | Claude Code CLI (`cc/*`) | 90 |
 | Codex CLI (`codex/*`) | 14 |
 
 Current catalog capability totals:
 
-- **1248** generation-capable models
-- **1125** function-calling-capable models
+- **1252** generation-capable models
+- **1129** function-calling-capable models
 - **6** embedding models
 - **44** decision models
 
@@ -663,7 +663,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>OpenRouter (585)</strong></summary>
+<summary><strong>OpenRouter (589)</strong></summary>
 
 - `openrouter/aion-labs/aion-2.0`
 - `openrouter/aion-labs/aion-3.0`
@@ -954,6 +954,10 @@ Full model list:
 - `openrouter/moonshotai/kimi-k3-low`
 - `openrouter/moonshotai/kimi-k3-max`
 - `openrouter/moonshotai/kimi-k3.1-pro`
+- `openrouter/moonshotai/kimi-k3.2-flash`
+- `openrouter/moonshotai/kimi-k3.2-flash-high`
+- `openrouter/moonshotai/kimi-k3.2-flash-low`
+- `openrouter/moonshotai/kimi-k3.2-flash-max`
 - `openrouter/morph/morph-v3-fast`
 - `openrouter/morph/morph-v3-large`
 - `openrouter/morph/reflex`

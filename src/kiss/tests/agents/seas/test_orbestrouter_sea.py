@@ -48,7 +48,7 @@ def test_both_models_are_openrouter_twins_of_the_bestrouter_models() -> None:
     """Fable 5.2 works, Astra 6.3 (max effort) reviews, Neon (xhigh effort) writes, all as
     priced ``openrouter/`` catalog entries; the bestrouter runs its own two at xhigh and high
     effort."""
-    assert orbestrouter_sea.SIMPLE_MODEL == "openrouter/anthropic/claude-opus-5.5-high"
+    assert orbestrouter_sea.SIMPLE_MODEL == "openrouter/anthropic/claude-opus-5.6-high"
     assert orbestrouter_sea.PRIMARY_MODEL == "openrouter/anthropic/claude-fable-5.2-max"
     assert orbestrouter_sea.REVIEW_MODEL == "openrouter/openai/gpt-6.3-astra-max"
     assert orbestrouter_sea.WRITER_MODEL == "openrouter/google/gemini-4-neon-xhigh"
@@ -83,7 +83,7 @@ def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None
     )
     flat = " ".join(protocol.split())
     for phrase in (
-        "Use 'openrouter/anthropic/claude-opus-5.5-high' for simple questions and queries.",
+        "Use 'openrouter/anthropic/claude-opus-5.6-high' for simple questions and queries.",
         "Use 'openrouter/google/gemini-4-neon-xhigh' for writing any documents, papers, "
         "reports, results which will be read by a human.",
         "Use 'openrouter/anthropic/claude-fable-5.2-max' model for all other tasks, "

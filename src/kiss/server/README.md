@@ -8770,7 +8770,7 @@ event of which carries a cost.
   `agent_job`), `/orbestrouter`
   (the bestrouter with every candidate taken from the OpenRouter vendor:
   it starts on
-  `openrouter/anthropic/claude-opus-5.5-high`, works on
+  `openrouter/anthropic/claude-opus-5.6-high`, works on
   `openrouter/anthropic/claude-fable-5.2-max`, writes on
   `openrouter/google/gemini-4-neon-xhigh` and is reviewed by
   `openrouter/openai/gpt-6.3-astra-max`), `/ccxbestrouter` (the bestrouter on

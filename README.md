@@ -32,7 +32,7 @@
   <sub>64-bit Linux &middot; x86-64 and ARM64 &middot; <a href="#linux-installer">how to install it</a></sub>
 </p>
 
-[![Version](https://img.shields.io/badge/version-2026.12.10-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
+[![Version](https://img.shields.io/badge/version-2026.12.11-blue?style=flat-square)](https://pypi.org/project/kiss-agent-framework/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.15-blue?style=flat-square)](https://www.python.org/)
 [![Website](https://img.shields.io/badge/website-kisssorcar.github.io-1976d2?style=flat-square)](https://kisssorcar.github.io/)
@@ -226,10 +226,10 @@ export OPENROUTER_API_KEY=...
 
 The default and fast models follow the first provider with a configured credential, in the priority order below, so an installation with a key for a single provider never starts with "No model":
 
-1. **Anthropic**: `claude-opus-5-5-medium` (default) and `claude-haiku-5-5` (fast).
-2. **OpenAI**: `gpt-6.2-sol-medium` (default) and `gpt-6-luna-medium` (fast).
-3. **Gemini**: `gemini-4-neon-medium` (default) and `gemini-4-hydrogen-medium` (fast).
-4. **OpenRouter**: `openrouter/anthropic/claude-opus-5.5-medium` (default) and `openrouter/anthropic/claude-haiku-5.5-medium` (fast).
+1. **Anthropic**: `claude-opus-5-6-high` (default) and `claude-haiku-5-5` (fast).
+2. **OpenAI**: `gpt-6.3-astra-medium` (default) and `gpt-6-luna-medium` (fast).
+3. **Gemini**: `gemini-4-neon-high` (default) and `gemini-4-hydrogen-medium` (fast).
+4. **OpenRouter**: `openrouter/anthropic/claude-opus-5.6-high` (default) and `openrouter/anthropic/claude-haiku-5.5-medium` (fast).
 5. **Bedrock**: The cheapest registered `bedrock/` ID of that Anthropic model, or else the dearest (default) or cheapest (fast) registered `bedrock/` model by output price (see Amazon Bedrock below).
 6. **Claude Code CLI**: `cc/opus` (default) and `cc/haiku` (fast).
 7. **Codex CLI**: `codex/default` (default) and `codex/gpt-6-luna` (fast).
@@ -308,7 +308,7 @@ The model picker lists six bundled router agents under the `Router` group. These
   - Runs `gpt-6.3-astra-high` to review the work of both models read-only through a non-blocking `run_agent` call on at most 75% of the budget.
 - **`orbestrouter`**:
   - Restricts `bestrouter` to the OpenRouter vendor so a single OpenRouter key runs it.
-  - Starts on `openrouter/anthropic/claude-opus-5.5-high`, works on `openrouter/anthropic/claude-fable-5.2-max`, writes on `openrouter/google/gemini-4-neon-xhigh`, and reviews with `openrouter/openai/gpt-6.3-astra-max`.
+  - Starts on `openrouter/anthropic/claude-opus-5.6-high`, works on `openrouter/anthropic/claude-fable-5.2-max`, writes on `openrouter/google/gemini-4-neon-xhigh`, and reviews with `openrouter/openai/gpt-6.3-astra-max`.
 - **`ccxbestrouter`**:
   - Runs `bestrouter` on the Claude Code and Codex CLIs so a Claude subscription and a ChatGPT subscription run it without API tokens.
   - Starts on `cc/claude-opus-5-5-medium`, works on `cc/claude-fable-5-2-max`, writes on `cc/claude-opus-5-5-max`, and reviews with `codex/gpt-6-astra-xhigh` (`codex/gpt-6-astra` at `xhigh` reasoning effort).
@@ -887,7 +887,7 @@ KISS Sorcar includes 44 third-party agents that act on messaging services, mailb
 
 ## Models Supported
 
-KISS Sorcar ships a catalog of **1304 models** across **7 provider categories**:
+KISS Sorcar ships a catalog of **1308 models** across **7 provider categories**:
 
 - **Catalog metadata**:
   - **Built-in prices**: Standard token rates, plus `image_output_price_per_1M` for generated image tokens on image-generation models (Gemini image models bill generated image tokens well above their text output rate; models without `image_output_price_per_1M` bill image tokens at their text output rate).

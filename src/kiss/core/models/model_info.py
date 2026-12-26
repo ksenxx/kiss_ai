@@ -4632,7 +4632,7 @@ def _output_price(model_name: str, registered: dict[str, Any] | None = None) -> 
     return info.output_price_per_1M if info is not None else 0.0
 
 
-_ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5-medium"
+_ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-6-high"
 _ANTHROPIC_FAST_MODEL = "claude-haiku-5-5"
 
 
@@ -4702,9 +4702,9 @@ are offered."""
 
 _DEFAULT_MODELS = {
     "Anthropic": _ANTHROPIC_DEFAULT_MODEL,
-    "OpenAI": "gpt-6.2-sol-medium",
-    "Gemini": "gemini-4-neon-medium",
-    "OpenRouter": "openrouter/anthropic/claude-opus-5.5-medium",
+    "OpenAI": "gpt-6.3-astra-medium",
+    "Gemini": "gemini-4-neon-high",
+    "OpenRouter": "openrouter/anthropic/claude-opus-5.6-high",
     "Claude Code CLI": "cc/opus",
     "Codex CLI": "codex/default",
 }
